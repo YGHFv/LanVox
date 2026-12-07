@@ -12,15 +12,25 @@ export interface DockerAccount {
   loggedInAt: number;
 }
 
+export interface DockerRoomMember {
+  username: string;
+  displayName: string;
+  role: "owner" | "member";
+  online: boolean;
+  invitedBy: string | null;
+  joinedAt: number;
+}
+
 export interface DockerLobbyRoom {
   roomId: string;
   roomName: string;
   mode: NetworkMode;
   hostName: string;
-  memberCount: number;
   maxMembers: number;
   ticketUri: string;
   assistedRelay: boolean;
+  persistent: boolean;
+  members: DockerRoomMember[];
 }
 
 export interface DockerServerConnectOptions {
@@ -155,7 +165,7 @@ function tickDemo() {
   emitDemo();
 }
 
-function encodeDemoTicket(roomName: string, mode: NetworkMode) {
+export function encodeDemoTicket(roomName: string, mode: NetworkMode) {
   const data = JSON.stringify({ demo: true, roomName, mode });
   const bytes = new TextEncoder().encode(data);
   return `lanvox://v1/${btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}`;
@@ -226,6 +236,7 @@ export const lanvoxApi = {
     const assistTailscaleControlUrl = /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`;
     const sfuEndpoint = `${host}:5000`;
 
+    const now = Date.now();
     return {
       serverUrl: cleanUrl,
       account: {
@@ -233,7 +244,7 @@ export const lanvoxApi = {
         username,
         displayName: username,
         role: options.mode === "register" ? "member" : "owner",
-        loggedInAt: Date.now(),
+        loggedInAt: now,
       },
       assistEasyTierRelay,
       assistTailscaleControlUrl,
@@ -241,33 +252,49 @@ export const lanvoxApi = {
       lobbyRooms: [
         {
           roomId: "guild-apex-squad",
-          roomName: "公会一号房 · Apex 上分车队",
+          roomName: "常驻一号房 · Apex 车队",
           mode: "easytier",
           hostName: "Kuro",
-          memberCount: 3,
           maxMembers: 6,
-          ticketUri: encodeDemoTicket("公会一号房 · Apex 上分车队", "easytier"),
+          ticketUri: encodeDemoTicket("常驻一号房 · Apex 车队", "easytier"),
           assistedRelay: true,
+          persistent: true,
+          members: [
+            { username: "kuro", displayName: "Kuro", role: "owner", online: true, invitedBy: null, joinedAt: now - 86_400_000 },
+            { username: "echo", displayName: "Echo", role: "member", online: true, invitedBy: "kuro", joinedAt: now - 43_200_000 },
+            { username: "nova", displayName: "Nova", role: "member", online: false, invitedBy: "echo", joinedAt: now - 7_200_000 },
+            { username, displayName: username, role: "member", online: false, invitedBy: "kuro", joinedAt: now - 3_600_000 },
+          ],
         },
         {
           roomId: "guild-val-scrim",
-          roomName: "瓦罗兰特 5 排 · 战术复盘",
+          roomName: "瓦罗兰特 5 排 · 常驻房",
           mode: "tailscale",
           hostName: "Nova",
-          memberCount: 4,
           maxMembers: 8,
-          ticketUri: encodeDemoTicket("瓦罗兰特 5 排 · 战术复盘", "tailscale"),
+          ticketUri: encodeDemoTicket("瓦罗兰特 5 排 · 常驻房", "tailscale"),
           assistedRelay: true,
+          persistent: true,
+          members: [
+            { username: "nova", displayName: "Nova", role: "owner", online: true, invitedBy: null, joinedAt: now - 172_800_000 },
+            { username: "orbit", displayName: "Orbit", role: "member", online: false, invitedBy: "nova", joinedAt: now - 21_600_000 },
+            { username, displayName: username, role: "member", online: false, invitedBy: "nova", joinedAt: now - 5_400_000 },
+          ],
         },
         {
           roomId: "guild-raid-sfu",
-          roomName: "12 人团本高清观战厅",
+          roomName: "团本观战大厅 · SFU",
           mode: "docker",
           hostName: "Echo",
-          memberCount: 7,
           maxMembers: 24,
-          ticketUri: encodeDemoTicket("12 人团本高清观战厅", "docker"),
+          ticketUri: encodeDemoTicket("团本观战大厅 · SFU", "docker"),
           assistedRelay: true,
+          persistent: true,
+          members: [
+            { username: "echo", displayName: "Echo", role: "owner", online: true, invitedBy: null, joinedAt: now - 259_200_000 },
+            { username: "kuro", displayName: "Kuro", role: "member", online: true, invitedBy: "echo", joinedAt: now - 108_000_000 },
+            { username: "orbit", displayName: "Orbit", role: "member", online: true, invitedBy: "kuro", joinedAt: now - 14_400_000 },
+          ],
         },
       ],
       simulated: true,

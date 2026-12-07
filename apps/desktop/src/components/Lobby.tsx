@@ -1,8 +1,22 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ChevronDown, ClipboardPaste, Container, Globe2, LogOut, Server, Waypoints } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ClipboardPaste,
+  Container,
+  Copy,
+  Globe2,
+  LogOut,
+  Plus,
+  Server,
+  Trash2,
+  UserPlus,
+  Users,
+  Waypoints,
+} from "lucide-react";
 import { type DockerLobbyRoom, type NetworkMode } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
-import { Spinner, Tag, modeLabels } from "./ui";
+import { IconButton, Spinner, Tag, modeLabels } from "./ui";
 
 const modes = [
   { id: "easytier", name: "EasyTier", hint: "P2P 主力", icon: Waypoints },
@@ -10,16 +24,142 @@ const modes = [
   { id: "docker", name: "纯 Docker SFU", hint: "中心转发", icon: Container },
 ] as const;
 
+function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
+  const {
+    busy,
+    initialized,
+    joinDockerRoom,
+    inviteMemberToDockerRoom,
+    removeDockerRoom,
+    notify,
+  } = useLanVoxStore();
+  const [expanded, setExpanded] = useState(false);
+  const [inviteTarget, setInviteTarget] = useState("");
+  const [inviteError, setInviteError] = useState("");
+  const [copied, setCopied] = useState(false);
+
+  const onlineCount = room.members.filter((m) => m.online).length;
+
+  function handleInvite(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setInviteError("");
+    const result = inviteMemberToDockerRoom(room.roomId, inviteTarget);
+    if (!result.ok) {
+      setInviteError(result.message);
+      return;
+    }
+    setInviteTarget("");
+  }
+
+  async function copyRoomTicket() {
+    if (!room.ticketUri) return;
+    try {
+      await navigator.clipboard.writeText(room.ticketUri);
+      setCopied(true);
+      notify(`已复制「${room.roomName}」邀请码，外部访客也可直接加入`);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      notify("剪贴板不可用，请入房后在右侧网络诊断中复制邀请码");
+    }
+  }
+
+  return (
+    <div className="docker-room-card">
+      <div className="docker-room-head">
+        <div className="docker-room-title">
+          <span className={`dot ${onlineCount > 0 ? "green" : ""}`} />
+          <span className="lobby-row-name">{room.roomName}</span>
+          <Tag tone={room.mode === "docker" ? "amber" : "neutral"}>
+            {modeLabels[room.mode]}
+            {room.assistedRelay && room.mode !== "docker" ? " + 辅助" : ""}
+          </Tag>
+        </div>
+
+        <div className="docker-room-actions">
+          <span className="mono muted room-count-text" title="在线人数 / 已记忆成员数">
+            {onlineCount} 在线 · {room.members.length} 成员
+          </span>
+          <button
+            type="button"
+            className={`btn btn-subtle btn-sm ${expanded ? "is-active" : ""}`}
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+          >
+            <Users size={12} /> 成员 / 邀请
+          </button>
+          <IconButton label="复制房间邀请码" onClick={() => void copyRoomTicket()}>
+            {copied ? <Check size={13} className="text-green" /> : <Copy size={13} />}
+          </IconButton>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={Boolean(busy) || !initialized}
+            onClick={() => void joinDockerRoom(room.roomId)}
+          >
+            加入
+          </button>
+          <IconButton label="移除常驻房间" onClick={() => removeDockerRoom(room.roomId)}>
+            <Trash2 size={13} />
+          </IconButton>
+        </div>
+      </div>
+
+      {!expanded && room.members.length > 0 && (
+        <div className="docker-room-preview">
+          <span className="muted">记忆成员：</span>
+          {room.members.slice(0, 6).map((m) => (
+            <span key={m.username} className={`member-mini ${m.online ? "is-online" : ""}`}>
+              <span className={`dot ${m.online ? "green" : ""}`} />
+              {m.displayName}
+            </span>
+          ))}
+          {room.members.length > 6 && <span className="muted">+{room.members.length - 6}</span>}
+        </div>
+      )}
+
+      {expanded && (
+        <div className="docker-room-detail">
+          <div className="member-chip-list">
+            {room.members.map((member) => (
+              <span className={`member-chip ${member.online ? "is-online" : ""}`} key={member.username}>
+                <span className={`dot ${member.online ? "green" : ""}`} />
+                <strong>{member.displayName}</strong>
+                <span className="mono muted">@{member.username}</span>
+                {member.role === "owner" && <span className="self-tag">房主</span>}
+                {member.invitedBy && <span className="chip-meta">由 @{member.invitedBy} 邀请</span>}
+              </span>
+            ))}
+          </div>
+
+          <form className="invite-inline-form" onSubmit={handleInvite}>
+            <UserPlus size={13} className="muted-icon" />
+            <input
+              value={inviteTarget}
+              onChange={(e) => {
+                setInviteTarget(e.target.value);
+                if (inviteError) setInviteError("");
+              }}
+              placeholder="输入服务器用户名邀请加入此房（如 @alex）"
+              maxLength={32}
+            />
+            <button type="submit" className="btn btn-subtle btn-sm">
+              邀请成员
+            </button>
+          </form>
+          {inviteError && <p className="field-error">{inviteError}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function DockerServerBar() {
   const {
     dockerServer,
     dockerBusy,
-    displayName,
-    busy,
-    initialized,
     connectDockerServer,
     disconnectDockerServer,
-    joinRoom,
+    createPersistentDockerRoom,
     setSettingsOpen,
   } = useLanVoxStore();
   const [open, setOpen] = useState(false);
@@ -28,6 +168,11 @@ function DockerServerBar() {
   const [username, setUsername] = useState(dockerServer.account?.username ?? "");
   const [password, setPassword] = useState("");
   const [validation, setValidation] = useState("");
+
+  const [newRoomOpen, setNewRoomOpen] = useState(false);
+  const [newRoomName, setNewRoomName] = useState("");
+  const [newRoomMode, setNewRoomMode] = useState<NetworkMode>("easytier");
+  const [newRoomError, setNewRoomError] = useState("");
 
   useEffect(() => {
     setServerUrl(dockerServer.serverUrl);
@@ -60,9 +205,16 @@ function DockerServerBar() {
     }
   }
 
-  async function quickJoin(room: DockerLobbyRoom) {
-    const nickname = displayName.trim() || dockerServer.account?.displayName || "Player One";
-    await joinRoom({ ticketUri: room.ticketUri, displayName: nickname });
+  function submitNewRoom(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setNewRoomError("");
+    const result = createPersistentDockerRoom(newRoomName, newRoomMode);
+    if (!result.ok) {
+      setNewRoomError(result.message);
+      return;
+    }
+    setNewRoomName("");
+    setNewRoomOpen(false);
   }
 
   if (dockerServer.connected && dockerServer.account) {
@@ -73,9 +225,16 @@ function DockerServerBar() {
             <Server size={15} className="text-green" />
             <strong>@{dockerServer.account.username}</strong>
             <span className="mono muted">{dockerServer.serverUrl}</span>
-            <Tag tone="green">与 EasyTier / Tailscale 共存</Tag>
+            <Tag tone="green">常驻多房 · 记忆成员</Tag>
           </div>
           <div className="server-bar-actions">
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm"
+              onClick={() => setNewRoomOpen((v) => !v)}
+            >
+              <Plus size={12} /> 新建常驻房
+            </button>
             <button type="button" className="link-btn" onClick={() => setSettingsOpen(true, "server")}>
               协同设置
             </button>
@@ -90,34 +249,48 @@ function DockerServerBar() {
           <span>SFU 兜底: {dockerServer.sfuFallbackEnabled ? dockerServer.sfuEndpoint : "关闭"}</span>
         </div>
 
-        {dockerServer.lobbyRooms.length > 0 && (
-          <div className="lobby-table">
-            <div className="lobby-table-head">
-              <span>服务器房间列表</span>
-              <span className="muted">免邀请码直接加入</span>
-            </div>
-            {dockerServer.lobbyRooms.map((room) => (
-              <div className="lobby-row" key={room.roomId}>
-                <span className="lobby-row-name">{room.roomName}</span>
-                <Tag tone={room.mode === "docker" ? "amber" : "neutral"}>
-                  {modeLabels[room.mode]}
-                  {room.assistedRelay && room.mode !== "docker" ? " + 辅助" : ""}
-                </Tag>
-                <span className="mono muted">
-                  {room.memberCount}/{room.maxMembers} · {room.hostName}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-subtle btn-sm"
-                  disabled={Boolean(busy) || !initialized}
-                  onClick={() => void quickJoin(room)}
-                >
-                  加入
-                </button>
-              </div>
-            ))}
-          </div>
+        {newRoomOpen && (
+          <form className="new-room-inline" onSubmit={submitNewRoom}>
+            <input
+              value={newRoomName}
+              onChange={(e) => {
+                setNewRoomName(e.target.value);
+                if (newRoomError) setNewRoomError("");
+              }}
+              placeholder="输入新常驻房间名称（如：CS2 深夜车队）"
+              maxLength={64}
+              required
+            />
+            <select
+              value={newRoomMode}
+              onChange={(e) => setNewRoomMode(e.target.value as NetworkMode)}
+              aria-label="常驻房间组网模式"
+            >
+              <option value="easytier">EasyTier + 辅助</option>
+              <option value="tailscale">Tailscale + 辅助</option>
+              <option value="docker">Docker SFU</option>
+            </select>
+            <button type="submit" className="btn btn-primary btn-sm">
+              保存房间
+            </button>
+            <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNewRoomOpen(false)}>
+              取消
+            </button>
+            {newRoomError && <p className="field-error new-room-err">{newRoomError}</p>}
+          </form>
         )}
+
+        <div className="lobby-table">
+          <div className="lobby-table-head">
+            <span>已保留的常驻房间（{dockerServer.lobbyRooms.length}）</span>
+            <span className="muted">离开房间不销毁，记忆成员可一键回房并邀请他人</span>
+          </div>
+          {dockerServer.lobbyRooms.length > 0 ? (
+            dockerServer.lobbyRooms.map((room) => <DockerRoomRow key={room.roomId} room={room} />)
+          ) : (
+            <div className="sidebar-empty">暂无常驻房间，可点击右上角「新建常驻房」或在下方创建房间自动保存。</div>
+          )}
+        </div>
       </section>
     );
   }
@@ -128,7 +301,7 @@ function DockerServerBar() {
         <div className="server-bar-info">
           <Server size={15} className="muted-icon" />
           <strong>自建 Docker 服务器</strong>
-          <span className="muted">可选 · 负责账户登录、房间目录与 EasyTier / Tailscale 辅助组网</span>
+          <span className="muted">可选 · 支持保留多个常驻房间、记忆成员、成员互邀与辅助组网</span>
         </div>
         <button type="button" className="btn btn-subtle btn-sm" onClick={() => setOpen((v) => !v)}>
           {open ? "收起" : "登录 / 挂载"} <ChevronDown size={13} className={open ? "rotate-180" : ""} />
@@ -271,7 +444,9 @@ function CreateRoomPanel() {
     <form className="panel form-panel" onSubmit={(event) => void submit(event)}>
       <div className="panel-head">
         <h2>创建房间</h2>
-        <span className="muted">No-TUN 用户态 · 免管理员</span>
+        <span className="muted">
+          {dockerServer.connected ? "创建后自动保留为常驻房" : "No-TUN 用户态 · 免管理员"}
+        </span>
       </div>
 
       <fieldset disabled={Boolean(busy) || !initialized} className="form-body">
@@ -341,7 +516,7 @@ function CreateRoomPanel() {
           <div className="inline-note">
             使用 tsnet 用户态栈，不安装系统驱动。
             {dockerServer.connected
-              ? `已关联 @${dockerServer.account?.username} 账户用于房间同步。`
+              ? `已关联 @${dockerServer.account?.username} 账户用于常驻房间同步。`
               : "首次连接需在浏览器完成账号授权。"}
           </div>
         )}

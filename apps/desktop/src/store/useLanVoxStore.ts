@@ -1,60 +1,24 @@
 import { create } from "zustand";
 import {
   emptySnapshot,
+  encodeDemoTicket,
   lanvoxApi,
   type AudioState,
   type CreateRoomOptions,
   type DockerAccount,
   type DockerLobbyRoom,
+  type DockerRoomMember,
   type DockerServerConnectOptions,
   type JoinRoomOptions,
+  type NetworkMode,
   type RoomSnapshot,
 } from "../lib/lanvoxApi";
 
-export type SettingsTab = "audio" | "server" | "security" | "overlay";
-
-export interface DockerAssistState {
-  connected: boolean;
-  serverUrl: string;
-  account: DockerAccount | null;
-  assistEasyTierRelay: string | null;
-  assistTailscaleControlUrl: string | null;
-  sfuEndpoint: string | null;
-  autoInjectRelay: boolean;
-  sfuFallbackEnabled: boolean;
-  lobbyRooms: DockerLobbyRoom[];
-  simulated: boolean;
-}
-
-const defaultDockerAssist: DockerAssistState = {
-  connected: false,
-  serverUrl: "https://voice.myguild.gg:8443",
-  account: null,
-  assistEasyTierRelay: null,
-  assistTailscaleControlUrl: null,
-  sfuEndpoint: null,
-  autoInjectRelay: true,
-  sfuFallbackEnabled: true,
-  lobbyRooms: [],
-  simulated: false,
-};
-
-function savedDockerAssist(): DockerAssistState {
-  try {
-    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:docker:v1") ?? "null");
-    if (typeof raw !== "object" || raw === null) return defaultDockerAssist;
-    const data = raw as Partial<DockerAssistState>;
-    return {
-      ...defaultDockerAssist,
-      ...data,
-      lobbyRooms: Array.isArray(data.lobbyRooms) ? data.lobbyRooms : [],
-    };
-  } catch {
-    return defaultDockerAssist;
-  }
-}
+export type ThemePreset = "dark" | "light";
+export type SettingsTab = "audio" | "appearance" | "server" | "security" | "overlay";
 
 export interface Preferences {
+  theme: ThemePreset;
   inputDevice: string;
   outputDevice: string;
   inputGain: number;
@@ -69,23 +33,147 @@ export interface Preferences {
   loopback: "process" | "exclude";
 }
 
+export interface DockerAssistState {
+  connected: boolean;
+  serverUrl: string;
+  account: DockerAccount | null;
+  assistEasyTierRelay: string | null;
+  assistTailscaleControlUrl: string | null;
+  sfuEndpoint: string | null;
+  autoInjectRelay: boolean;
+  sfuFallbackEnabled: boolean;
+  lobbyRooms: DockerLobbyRoom[];
+  activeRoomId: string | null;
+  simulated: boolean;
+}
+
 const defaultPreferences: Preferences = {
-  inputDevice: "default", outputDevice: "default", inputGain: 100,
-  aec: true, agc: true, fec: true, dtx: true, overlay: false,
-  resolution: "1080p", fps: "60", codec: "AV1", loopback: "process",
+  theme: "dark",
+  inputDevice: "default",
+  outputDevice: "default",
+  inputGain: 100,
+  aec: true,
+  agc: true,
+  fec: true,
+  dtx: true,
+  overlay: false,
+  resolution: "1080p",
+  fps: "60",
+  codec: "AV1",
+  loopback: "process",
 };
+
+const defaultDockerAssist: DockerAssistState = {
+  connected: false,
+  serverUrl: "https://voice.myguild.gg:8443",
+  account: null,
+  assistEasyTierRelay: null,
+  assistTailscaleControlUrl: null,
+  sfuEndpoint: null,
+  autoInjectRelay: true,
+  sfuFallbackEnabled: true,
+  lobbyRooms: [],
+  activeRoomId: null,
+  simulated: false,
+};
+
+function applyTheme(theme: ThemePreset) {
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", theme === "light" ? "#f3f4f7" : "#111214");
+}
+
+function normalizeLobbyRoom(raw: Partial<DockerLobbyRoom>): DockerLobbyRoom {
+  const rawMembers: DockerRoomMember[] = Array.isArray(raw.members)
+    ? raw.members.filter((m): m is DockerRoomMember => Boolean(m && typeof m.username === "string"))
+    : [
+        {
+          username: (raw.hostName ?? "host").toLowerCase(),
+          displayName: raw.hostName ?? "Host",
+          role: "owner",
+          online: true,
+          invitedBy: null,
+          joinedAt: Date.now(),
+        },
+      ];
+  const seen = new Set<string>();
+  const members: DockerRoomMember[] = [];
+  for (const m of rawMembers) {
+    const key = m.username.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    members.push(m);
+  }
+  return {
+    roomId: raw.roomId ?? `room-${Date.now()}`,
+    roomName: raw.roomName ?? "未命名房间",
+    mode: raw.mode ?? "easytier",
+    hostName: raw.hostName ?? "Host",
+    maxMembers: typeof raw.maxMembers === "number" ? raw.maxMembers : 8,
+    ticketUri: raw.ticketUri ?? "",
+    assistedRelay: raw.assistedRelay ?? true,
+    persistent: raw.persistent ?? true,
+    members,
+  };
+}
+
+function loadSavedServerRooms(serverUrl: string): DockerLobbyRoom[] | null {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:docker-rooms:v1") ?? "null");
+    if (typeof raw !== "object" || raw === null) return null;
+    const map = raw as Record<string, Partial<DockerLobbyRoom>[]>;
+    const list = map[serverUrl];
+    if (!Array.isArray(list) || list.length === 0) return null;
+    return list.map((item) => normalizeLobbyRoom(item));
+  } catch {
+    return null;
+  }
+}
+
+function saveServerRooms(serverUrl: string, rooms: DockerLobbyRoom[]) {
+  if (!serverUrl) return;
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:docker-rooms:v1") ?? "{}");
+    const map = typeof raw === "object" && raw !== null ? (raw as Record<string, DockerLobbyRoom[]>) : {};
+    map[serverUrl] = rooms;
+    localStorage.setItem("lanvox:docker-rooms:v1", JSON.stringify(map));
+  } catch {
+    /* ignore storage restrictions */
+  }
+}
 
 function savedProfile(): { displayName: string; preferences: Preferences } {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem("lanvox:preferences:v1") ?? "null");
     if (typeof raw !== "object" || raw === null) throw new Error("No saved preferences");
     const profile = raw as { displayName?: unknown; preferences?: Partial<Preferences> };
+    const theme: ThemePreset = profile.preferences?.theme === "light" ? "light" : "dark";
     return {
       displayName: typeof profile.displayName === "string" ? profile.displayName.slice(0, 32) : "Player One",
-      preferences: { ...defaultPreferences, ...profile.preferences },
+      preferences: { ...defaultPreferences, ...profile.preferences, theme },
     };
   } catch {
     return { displayName: "Player One", preferences: defaultPreferences };
+  }
+}
+
+function savedDockerAssist(): DockerAssistState {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:docker:v1") ?? "null");
+    if (typeof raw !== "object" || raw === null) return defaultDockerAssist;
+    const data = raw as Partial<DockerAssistState>;
+    return {
+      ...defaultDockerAssist,
+      ...data,
+      lobbyRooms: Array.isArray(data.lobbyRooms)
+        ? data.lobbyRooms.map((item) => normalizeLobbyRoom(item))
+        : [],
+      activeRoomId: typeof data.activeRoomId === "string" ? data.activeRoomId : null,
+    };
+  } catch {
+    return defaultDockerAssist;
   }
 }
 
@@ -118,7 +206,13 @@ interface LanVoxStore {
   refresh: () => Promise<void>;
   connectDockerServer: (options: DockerServerConnectOptions) => Promise<boolean>;
   disconnectDockerServer: () => void;
-  updateDockerAssistConfig: (patch: Partial<Pick<DockerAssistState, "serverUrl" | "autoInjectRelay" | "sfuFallbackEnabled">>) => void;
+  updateDockerAssistConfig: (
+    patch: Partial<Pick<DockerAssistState, "serverUrl" | "autoInjectRelay" | "sfuFallbackEnabled">>,
+  ) => void;
+  joinDockerRoom: (roomId: string) => Promise<void>;
+  createPersistentDockerRoom: (roomName: string, mode: NetworkMode) => { ok: boolean; message: string; roomId?: string };
+  inviteMemberToDockerRoom: (roomId: string, targetUsername: string) => { ok: boolean; message: string };
+  removeDockerRoom: (roomId: string) => void;
   createRoom: (options: CreateRoomOptions) => Promise<void>;
   joinRoom: (options: JoinRoomOptions) => Promise<void>;
   leaveRoom: () => Promise<void>;
@@ -129,6 +223,8 @@ interface LanVoxStore {
 
 const profile = savedProfile();
 const initialDocker = savedDockerAssist();
+applyTheme(profile.preferences.theme);
+
 let audioQueue: Promise<void> = Promise.resolve();
 let mutedBeforeDeafen = false;
 let mutedBeforePtt = false;
@@ -136,7 +232,11 @@ let mutedBeforePtt = false;
 export function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
-  try { return JSON.stringify(error); } catch { return "发生未知错误，请重试。"; }
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return "发生未知错误，请重试。";
+  }
 }
 
 export const useLanVoxStore = create<LanVoxStore>((set, get) => {
@@ -147,13 +247,57 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     try {
       const { displayName, preferences } = get();
       localStorage.setItem("lanvox:preferences:v1", JSON.stringify({ displayName, preferences }));
-    } catch { /* Restricted WebViews may not offer persistent storage. */ }
+    } catch {
+      /* ignore storage restrictions */
+    }
   };
   const persistDocker = () => {
     try {
-      localStorage.setItem("lanvox:docker:v1", JSON.stringify(get().dockerServer));
-    } catch { /* Ignore storage quota/restriction errors. */ }
+      const current = get().dockerServer;
+      localStorage.setItem("lanvox:docker:v1", JSON.stringify(current));
+      if (current.connected && current.serverUrl) {
+        saveServerRooms(current.serverUrl, current.lobbyRooms);
+      }
+    } catch {
+      /* ignore storage restrictions */
+    }
   };
+  const markMemberPresence = (roomId: string | null, online: boolean) => {
+    const { dockerServer, displayName } = get();
+    if (!dockerServer.connected || !dockerServer.account || !roomId) return;
+    const uname = dockerServer.account.username;
+    const nextRooms = dockerServer.lobbyRooms.map((room) => {
+      if (room.roomId !== roomId) return room;
+      const exists = room.members.some((m) => m.username.toLowerCase() === uname.toLowerCase());
+      const members = exists
+        ? room.members.map((m) =>
+            m.username.toLowerCase() === uname.toLowerCase()
+              ? { ...m, online, displayName: displayName.trim() || m.displayName }
+              : m,
+          )
+        : [
+            ...room.members,
+            {
+              username: uname,
+              displayName: displayName.trim() || dockerServer.account!.displayName,
+              role: "member" as const,
+              online,
+              invitedBy: null,
+              joinedAt: Date.now(),
+            },
+          ];
+      return { ...room, members };
+    });
+    set({
+      dockerServer: {
+        ...dockerServer,
+        lobbyRooms: nextRooms,
+        activeRoomId: online ? roomId : null,
+      },
+    });
+    persistDocker();
+  };
+
   const roomAction = async (busy: "create" | "join" | "leave", action: () => Promise<RoomSnapshot>) => {
     if (get().busy) return;
     set({ busy, error: null });
@@ -162,31 +306,59 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       await audioQueue;
       const snapshot = await action();
       accept(snapshot);
-      // A new native room can reset audio defaults; never enter it with an open idle PTT mic.
       if (snapshot.connected && get().pttEnabled) await get().setAudio({ muted: true });
+    } catch (error) {
+      set({ error: describeError(error) });
+    } finally {
+      set({ busy: null });
     }
-    catch (error) { set({ error: describeError(error) }); }
-    finally { set({ busy: null }); }
   };
+
   return {
-    snapshot: emptySnapshot(), displayName: profile.displayName, preferences: profile.preferences,
-    dockerServer: initialDocker, dockerBusy: false,
-    initialized: false, busy: null, audioPending: 0, error: null, notice: null,
-    settingsOpen: false, settingsTab: "audio", netGraphOpen: true, pttEnabled: false, pttPressed: false, volumes: {},
-    setDisplayName: (displayName) => { set({ displayName }); persistProfile(); },
-    setPreferences: (patch) => { set({ preferences: { ...get().preferences, ...patch } }); persistProfile(); },
-    setSettingsOpen: (settingsOpen, tab) => set((state) => ({ settingsOpen, settingsTab: tab ?? state.settingsTab })),
+    snapshot: emptySnapshot(),
+    displayName: profile.displayName,
+    preferences: profile.preferences,
+    dockerServer: initialDocker,
+    dockerBusy: false,
+    initialized: false,
+    busy: null,
+    audioPending: 0,
+    error: null,
+    notice: null,
+    settingsOpen: false,
+    settingsTab: "audio",
+    netGraphOpen: true,
+    pttEnabled: false,
+    pttPressed: false,
+    volumes: {},
+
+    setDisplayName: (displayName) => {
+      set({ displayName });
+      persistProfile();
+    },
+    setPreferences: (patch) => {
+      const next = { ...get().preferences, ...patch };
+      if (patch.theme) applyTheme(patch.theme);
+      set({ preferences: next });
+      persistProfile();
+    },
+    setSettingsOpen: (settingsOpen, tab) =>
+      set((state) => ({ settingsOpen, settingsTab: tab ?? state.settingsTab })),
     setSettingsTab: (settingsTab) => set({ settingsTab }),
     setNetGraphOpen: (netGraphOpen) => set({ netGraphOpen }),
-    setVolume: (peerId, volume) => set({ volumes: { ...get().volumes, [peerId]: Math.min(200, Math.max(0, volume)) } }),
+    setVolume: (peerId, volume) =>
+      set({ volumes: { ...get().volumes, [peerId]: Math.min(200, Math.max(0, volume)) } }),
     clearError: () => set({ error: null }),
     notify: (notice) => set({ notice }),
+
     connectDockerServer: async (options) => {
       if (get().dockerBusy) return false;
       set({ dockerBusy: true, error: null });
       try {
         const session = await lanvoxApi.connectDockerServer(options);
         const current = get().dockerServer;
+        const cachedRooms = loadSavedServerRooms(session.serverUrl);
+        const initialRooms = cachedRooms ?? session.lobbyRooms.map((item) => normalizeLobbyRoom(item));
         const nextDocker: DockerAssistState = {
           ...current,
           connected: true,
@@ -195,7 +367,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           assistEasyTierRelay: session.assistEasyTierRelay,
           assistTailscaleControlUrl: session.assistTailscaleControlUrl,
           sfuEndpoint: session.sfuEndpoint,
-          lobbyRooms: session.lobbyRooms,
+          lobbyRooms: initialRooms,
+          activeRoomId: null,
           simulated: session.simulated,
         };
         set({ dockerServer: nextDocker });
@@ -204,7 +377,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           persistProfile();
         }
         persistDocker();
-        set({ notice: `已挂载自建 Docker 协同服（@${session.account.username}），可与 EasyTier / Tailscale 共存` });
+        set({ notice: `已挂载自建 Docker 服务器（@${session.account.username}），保留 ${initialRooms.length} 个常驻房间` });
         return true;
       } catch (error) {
         set({ error: `连接自建服务器失败：${describeError(error)}` });
@@ -213,6 +386,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         set({ dockerBusy: false });
       }
     },
+
     disconnectDockerServer: () => {
       const current = get().dockerServer;
       set({
@@ -222,14 +396,119 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           autoInjectRelay: current.autoInjectRelay,
           sfuFallbackEnabled: current.sfuFallbackEnabled,
         },
-        notice: "已断开自建 Docker 服务器，已切换回零服务器直连模式。",
+        notice: "已断开自建 Docker 服务器，切回零服务器直连模式。",
       });
       persistDocker();
     },
+
     updateDockerAssistConfig: (patch) => {
       set({ dockerServer: { ...get().dockerServer, ...patch } });
       persistDocker();
     },
+
+    joinDockerRoom: async (roomId) => {
+      const { dockerServer, displayName, snapshot } = get();
+      const room = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
+      if (!room) return;
+      if (snapshot.connected && dockerServer.activeRoomId === roomId) return;
+      const prevRoomId = dockerServer.activeRoomId;
+      const nickname = displayName.trim() || dockerServer.account?.displayName || "Player One";
+      await roomAction("join", () => lanvoxApi.joinRoom({ ticketUri: room.ticketUri, displayName: nickname }));
+      if (get().snapshot.connected) {
+        if (prevRoomId && prevRoomId !== roomId) markMemberPresence(prevRoomId, false);
+        markMemberPresence(roomId, true);
+      }
+    },
+
+    createPersistentDockerRoom: (roomName, mode) => {
+      const cleanName = roomName.trim();
+      if (!cleanName) return { ok: false, message: "请输入常驻房间名称" };
+      const { dockerServer, displayName } = get();
+      if (!dockerServer.connected || !dockerServer.account) {
+        return { ok: false, message: "请先挂载并登录自建 Docker 服务器" };
+      }
+      if (dockerServer.lobbyRooms.some((r) => r.roomName.toLowerCase() === cleanName.toLowerCase())) {
+        return { ok: false, message: `已存在同名常驻房间「${cleanName}」` };
+      }
+      const newId = `room-${Date.now()}`;
+      const uname = dockerServer.account.username;
+      const created: DockerLobbyRoom = {
+        roomId: newId,
+        roomName: cleanName,
+        mode,
+        hostName: uname,
+        maxMembers: mode === "docker" ? 24 : 8,
+        ticketUri: encodeDemoTicket(cleanName, mode),
+        assistedRelay: mode !== "docker" && dockerServer.autoInjectRelay,
+        persistent: true,
+        members: [
+          {
+            username: uname,
+            displayName: displayName.trim() || dockerServer.account.displayName,
+            role: "owner",
+            online: false,
+            invitedBy: null,
+            joinedAt: Date.now(),
+          },
+        ],
+      };
+      set({
+        dockerServer: {
+          ...dockerServer,
+          lobbyRooms: [created, ...dockerServer.lobbyRooms].slice(0, 20),
+        },
+        notice: `已创建并保留常驻房间「${cleanName}」，随时可加入或邀请成员`,
+      });
+      persistDocker();
+      return { ok: true, message: "常驻房间已创建", roomId: newId };
+    },
+
+    inviteMemberToDockerRoom: (roomId, targetUsername) => {
+      const clean = targetUsername.trim().replace(/^@+/, "");
+      if (!clean) return { ok: false, message: "请输入要邀请的用户名" };
+      const { dockerServer } = get();
+      if (!dockerServer.connected || !dockerServer.account) {
+        return { ok: false, message: "请先挂载并登录自建 Docker 服务器" };
+      }
+      const room = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
+      if (!room) return { ok: false, message: "未找到目标房间" };
+      if (room.members.some((m) => m.username.toLowerCase() === clean.toLowerCase())) {
+        return { ok: false, message: `@${clean} 已在该房间的记忆成员列表中` };
+      }
+      const newMember: DockerRoomMember = {
+        username: clean.toLowerCase(),
+        displayName: clean,
+        role: "member",
+        online: false,
+        invitedBy: dockerServer.account.username,
+        joinedAt: Date.now(),
+      };
+      const nextRooms = dockerServer.lobbyRooms.map((r) =>
+        r.roomId === roomId ? { ...r, members: [...r.members, newMember] } : r,
+      );
+      set({
+        dockerServer: { ...dockerServer, lobbyRooms: nextRooms },
+        notice: `已由 @${dockerServer.account.username} 邀请 @${clean} 加入「${room.roomName}」（已记入房间成员）`,
+      });
+      persistDocker();
+      return { ok: true, message: "邀请已发送" };
+    },
+
+    removeDockerRoom: (roomId) => {
+      const { dockerServer } = get();
+      const target = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
+      if (!target) return;
+      set({
+        dockerServer: {
+          ...dockerServer,
+          lobbyRooms: dockerServer.lobbyRooms.filter((r) => r.roomId !== roomId),
+          activeRoomId: dockerServer.activeRoomId === roomId ? null : dockerServer.activeRoomId,
+        },
+        notice: `已移除常驻房间「${target.roomName}」`,
+      });
+      persistDocker();
+    },
+
     connect: () => {
       let disposed = false;
       let unlisten: (() => void) | undefined;
@@ -239,52 +518,150 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         const snapshot = await lanvoxApi.getRoomSnapshot();
         if (!disposed && revision === before) accept(snapshot);
       };
-      // Subscribe before fetching to avoid losing an event between initial fetch and listen.
       void (async () => {
         try {
           const stop = await lanvoxApi.subscribe((snapshot) => {
-            if (!disposed) { revision += 1; accept(snapshot); }
+            if (!disposed) {
+              revision += 1;
+              accept(snapshot);
+            }
           });
-          if (disposed) { stop(); return; }
+          if (disposed) {
+            stop();
+            return;
+          }
           unlisten = stop;
           await fetchSnapshot();
         } catch (error) {
           if (!disposed) set({ error: `无法同步引擎：${describeError(error)}`, initialized: true });
         }
       })();
-      return () => { disposed = true; unlisten?.(); };
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
     },
+
     refresh: async () => {
-      try { accept(await lanvoxApi.getRoomSnapshot()); set({ error: null }); }
-      catch (error) { set({ error: describeError(error) }); }
-    },
-    createRoom: async (options) => {
-      await roomAction("create", () => lanvoxApi.createRoom(options));
-      const { snapshot, dockerServer, displayName } = get();
-      if (snapshot.connected && snapshot.ticket_uri && dockerServer.connected) {
-        const createdRoom: DockerLobbyRoom = {
-          roomId: `room-${Date.now()}`,
-          roomName: options.roomName,
-          mode: options.mode,
-          hostName: dockerServer.account?.username ?? displayName,
-          memberCount: 1,
-          maxMembers: options.mode === "docker" ? 24 : 8,
-          ticketUri: snapshot.ticket_uri,
-          assistedRelay: options.mode !== "docker" && dockerServer.autoInjectRelay,
-        };
-        const rest = dockerServer.lobbyRooms.filter((room) => room.roomName !== options.roomName);
-        set({ dockerServer: { ...dockerServer, lobbyRooms: [createdRoom, ...rest].slice(0, 8) } });
-        persistDocker();
+      try {
+        accept(await lanvoxApi.getRoomSnapshot());
+        set({ error: null });
+      } catch (error) {
+        set({ error: describeError(error) });
       }
     },
-    joinRoom: (options) => roomAction("join", () => lanvoxApi.joinRoom(options)),
-    leaveRoom: async () => {
-      await roomAction("leave", () => lanvoxApi.leaveRoom());
-      if (!get().snapshot.connected) set({ volumes: {} });
+
+    createRoom: async (options) => {
+      const prevRoomId = get().dockerServer.activeRoomId;
+      await roomAction("create", () => lanvoxApi.createRoom(options));
+      const { snapshot, dockerServer, displayName } = get();
+      if (snapshot.connected && snapshot.ticket_uri && dockerServer.connected && dockerServer.account) {
+        if (prevRoomId) markMemberPresence(prevRoomId, false);
+        const uname = dockerServer.account.username;
+        const existing = dockerServer.lobbyRooms.find((r) => r.roomName === options.roomName);
+        if (existing) {
+          const updated = dockerServer.lobbyRooms.map((r) =>
+            r.roomId === existing.roomId
+              ? {
+                  ...r,
+                  mode: options.mode,
+                  ticketUri: snapshot.ticket_uri!,
+                  assistedRelay: options.mode !== "docker" && dockerServer.autoInjectRelay,
+                }
+              : r,
+          );
+          set({ dockerServer: { ...dockerServer, lobbyRooms: updated } });
+          markMemberPresence(existing.roomId, true);
+        } else {
+          const newId = `room-${Date.now()}`;
+          const createdRoom: DockerLobbyRoom = {
+            roomId: newId,
+            roomName: options.roomName,
+            mode: options.mode,
+            hostName: uname,
+            maxMembers: options.mode === "docker" ? 24 : 8,
+            ticketUri: snapshot.ticket_uri,
+            assistedRelay: options.mode !== "docker" && dockerServer.autoInjectRelay,
+            persistent: true,
+            members: [
+              {
+                username: uname,
+                displayName: displayName.trim() || dockerServer.account.displayName,
+                role: "owner",
+                online: true,
+                invitedBy: null,
+                joinedAt: Date.now(),
+              },
+            ],
+          };
+          set({
+            dockerServer: {
+              ...dockerServer,
+              lobbyRooms: [createdRoom, ...dockerServer.lobbyRooms].slice(0, 20),
+              activeRoomId: newId,
+            },
+          });
+          persistDocker();
+        }
+      }
     },
+
+    joinRoom: async (options) => {
+      const prevRoomId = get().dockerServer.activeRoomId;
+      await roomAction("join", () => lanvoxApi.joinRoom(options));
+      const { snapshot, dockerServer } = get();
+      if (snapshot.connected && dockerServer.connected && dockerServer.account) {
+        const matched = dockerServer.lobbyRooms.find(
+          (r) => r.ticketUri === options.ticketUri || (snapshot.room_name && r.roomName === snapshot.room_name),
+        );
+        if (prevRoomId && prevRoomId !== matched?.roomId) markMemberPresence(prevRoomId, false);
+        if (matched) {
+          markMemberPresence(matched.roomId, true);
+        } else if (snapshot.room_name && snapshot.ticket_uri) {
+          const newId = `room-${Date.now()}`;
+          const remembered: DockerLobbyRoom = {
+            roomId: newId,
+            roomName: snapshot.room_name,
+            mode: snapshot.mode,
+            hostName: "外部房主",
+            maxMembers: 8,
+            ticketUri: snapshot.ticket_uri,
+            assistedRelay: snapshot.mode !== "docker" && dockerServer.autoInjectRelay,
+            persistent: true,
+            members: [
+              {
+                username: dockerServer.account.username,
+                displayName: options.displayName,
+                role: "member",
+                online: true,
+                invitedBy: null,
+                joinedAt: Date.now(),
+              },
+            ],
+          };
+          set({
+            dockerServer: {
+              ...dockerServer,
+              lobbyRooms: [remembered, ...dockerServer.lobbyRooms].slice(0, 20),
+              activeRoomId: newId,
+            },
+          });
+          persistDocker();
+        }
+      }
+    },
+
+    leaveRoom: async () => {
+      const activeId = get().dockerServer.activeRoomId;
+      await roomAction("leave", () => lanvoxApi.leaveRoom());
+      if (!get().snapshot.connected) {
+        if (activeId) markMemberPresence(activeId, false);
+        set({ volumes: {} });
+      }
+    },
+
     setAudio: (patch) => {
       set((state) => ({ audioPending: state.audioPending + 1 }));
-      // Serialize updates so a quick PTT release cannot overtake its press.
       const operation = audioQueue.then(async () => {
         const snapshot = get().snapshot;
         let muted = patch.muted ?? snapshot.muted;
@@ -295,20 +672,29 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         if (get().pttEnabled) muted = !get().pttPressed;
         if (deafened) muted = true;
         try {
-          accept(await lanvoxApi.updateAudioState({
-            muted, deafened, noiseSuppression: patch.noiseSuppression ?? snapshot.noise_suppression,
-          }));
-        } catch (error) { set({ error: `音频设置失败：${describeError(error)}` }); }
-        finally { set((state) => ({ audioPending: Math.max(0, state.audioPending - 1) })); }
+          accept(
+            await lanvoxApi.updateAudioState({
+              muted,
+              deafened,
+              noiseSuppression: patch.noiseSuppression ?? snapshot.noise_suppression,
+            }),
+          );
+        } catch (error) {
+          set({ error: `音频设置失败：${describeError(error)}` });
+        } finally {
+          set((state) => ({ audioPending: Math.max(0, state.audioPending - 1) }));
+        }
       });
       audioQueue = operation;
       return operation;
     },
+
     setPtt: async (pttEnabled) => {
       if (pttEnabled) mutedBeforePtt = get().snapshot.muted;
       set({ pttEnabled, pttPressed: false });
       await get().setAudio({ muted: pttEnabled ? true : mutedBeforePtt });
     },
+
     pressPtt: (pttPressed) => {
       const state = get();
       if (!state.pttEnabled || state.pttPressed === pttPressed) return;

@@ -1,6 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Container, Headphones, LogOut, Mic, Monitor, RefreshCw, ShieldCheck, X } from "lucide-react";
-import { useLanVoxStore, describeError, type SettingsTab } from "../store/useLanVoxStore";
+import {
+  Check,
+  Container,
+  Headphones,
+  LogOut,
+  Mic,
+  Monitor,
+  Moon,
+  Palette,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+  X,
+} from "lucide-react";
+import { useLanVoxStore, describeError, type SettingsTab, type ThemePreset } from "../store/useLanVoxStore";
 import { IconButton, Spinner, Tag } from "./ui";
 
 function SwitchRow({
@@ -275,6 +288,90 @@ function AudioTab() {
   );
 }
 
+const themePresets: {
+  id: ThemePreset;
+  name: string;
+  desc: string;
+  icon: typeof Moon;
+}[] = [
+  {
+    id: "dark",
+    name: "深色预设",
+    desc: "低眩光石墨暗色，适合夜间开黑与长时间语音",
+    icon: Moon,
+  },
+  {
+    id: "light",
+    name: "浅色预设",
+    desc: "清爽高对比亮色，适合日间环境与多窗口协作",
+    icon: Sun,
+  },
+];
+
+function AppearanceTab() {
+  const { preferences, setPreferences } = useLanVoxStore();
+
+  return (
+    <div className="settings-stack">
+      <div className="settings-group">
+        <h4>主题预设</h4>
+        <p className="muted-sm">选择界面配色预设，切换后即时生效并自动保存在本地。</p>
+        <div className="theme-grid" role="radiogroup" aria-label="主题预设">
+          {themePresets.map(({ id, name, desc, icon: Icon }) => {
+            const active = preferences.theme === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`theme-card ${active ? "is-active" : ""}`}
+                onClick={() => setPreferences({ theme: id })}
+              >
+                <div className={`theme-preview theme-preview-${id}`} aria-hidden="true">
+                  <div className="tp-sidebar">
+                    <span className="tp-dot" />
+                    <span className="tp-bar" />
+                    <span className="tp-bar short" />
+                  </div>
+                  <div className="tp-main">
+                    <div className="tp-top">
+                      <span className="tp-bar" />
+                      <span className="tp-pill" />
+                    </div>
+                    <div className="tp-cards">
+                      <div className="tp-card">
+                        <span className="tp-bar" />
+                        <span className="tp-btn" />
+                      </div>
+                      <div className="tp-card">
+                        <span className="tp-bar short" />
+                        <span className="tp-bar" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="theme-card-foot">
+                  <div className="theme-card-title">
+                    <Icon size={14} />
+                    <strong>{name}</strong>
+                    {active && (
+                      <span className="theme-check">
+                        <Check size={12} /> 使用中
+                      </span>
+                    )}
+                  </div>
+                  <small>{desc}</small>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function DockerTab() {
   const { dockerServer, dockerBusy, connectDockerServer, disconnectDockerServer, updateDockerAssistConfig } =
     useLanVoxStore();
@@ -305,15 +402,17 @@ function DockerTab() {
   return (
     <div className="settings-stack">
       <div className="settings-group">
-        <h4>自建 Docker 服务器（账户 + 辅助组网）</h4>
+        <h4>自建 Docker 服务器（账户 + 常驻多房 + 辅助组网）</h4>
         <p className="muted-sm">
-          可与 EasyTier、Tailscale 共存：提供账户登录、频道大厅、私有中继下发与按需 SFU 兜底。
+          可与 EasyTier、Tailscale 共存：保留多个常驻房间、持久化记忆成员名单、支持成员互邀、私有中继下发与按需 SFU 兜底。
         </p>
 
         {dockerServer.connected && dockerServer.account ? (
           <div className="connected-box">
             <div>
-              <strong>@{dockerServer.account.username}</strong>
+              <strong>
+                @{dockerServer.account.username} · 已保留 {dockerServer.lobbyRooms.length} 个常驻房间
+              </strong>
               <small className="mono">{dockerServer.serverUrl}</small>
             </div>
             <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => disconnectDockerServer()}>
@@ -424,6 +523,7 @@ function OverlayTab() {
 export function SettingsModal() {
   const { setSettingsOpen, settingsTab, setSettingsTab } = useLanVoxStore();
   const dialog = useRef<HTMLDialogElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const el = dialog.current;
@@ -431,8 +531,13 @@ export function SettingsModal() {
     return () => el?.close();
   }, []);
 
+  useEffect(() => {
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  }, [settingsTab]);
+
   const tabs: { id: SettingsTab; label: string; icon: typeof Headphones }[] = [
     { id: "audio", label: "音频", icon: Headphones },
+    { id: "appearance", label: "外观与主题", icon: Palette },
     { id: "server", label: "自建 Docker", icon: Container },
     { id: "security", label: "网络与安全", icon: ShieldCheck },
     { id: "overlay", label: "悬浮窗", icon: Monitor },
@@ -465,12 +570,13 @@ export function SettingsModal() {
                 className={settingsTab === id ? "is-active" : ""}
                 onClick={() => setSettingsTab(id)}
               >
-                <Icon size={14} /> {label}
+                <Icon size={14} /> <span>{label}</span>
               </button>
             ))}
           </nav>
-          <div className="modal-content">
+          <div className="modal-content" ref={contentRef}>
             {settingsTab === "audio" && <AudioTab />}
+            {settingsTab === "appearance" && <AppearanceTab />}
             {settingsTab === "server" && <DockerTab />}
             {settingsTab === "security" && <SecurityTab />}
             {settingsTab === "overlay" && <OverlayTab />}

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   ChevronDown,
+  Hash,
   Headphones,
   LogOut,
   Mic,
@@ -151,7 +152,16 @@ function VoiceDock() {
 }
 
 export function Sidebar() {
-  const { snapshot, displayName, dockerServer, busy, leaveRoom, setSettingsOpen } = useLanVoxStore();
+  const {
+    snapshot,
+    displayName,
+    dockerServer,
+    busy,
+    initialized,
+    joinDockerRoom,
+    leaveRoom,
+    setSettingsOpen,
+  } = useLanVoxStore();
   const [demoSpeaker, setDemoSpeaker] = useState(0);
 
   useEffect(() => {
@@ -183,10 +193,45 @@ export function Sidebar() {
                 ? `@${dockerServer.account.username}`
                 : "自建服务器 · 未挂载"}
             </strong>
-            <small>{dockerServer.connected ? "Docker 账户与辅助组网已共存" : "零服务器模式 · 点击挂载"}</small>
+            <small>
+              {dockerServer.connected
+                ? `已保留 ${dockerServer.lobbyRooms.length} 个常驻房间`
+                : "零服务器模式 · 点击挂载"}
+            </small>
           </span>
           <span className={`dot ${dockerServer.connected ? "green" : ""}`} />
         </button>
+
+        {dockerServer.connected && dockerServer.lobbyRooms.length > 0 && (
+          <div className="sidebar-section">
+            <div className="sidebar-label">
+              <span>常驻房间</span>
+              <span className="mono">{dockerServer.lobbyRooms.length}</span>
+            </div>
+            <div className="saved-room-list">
+              {dockerServer.lobbyRooms.map((room) => {
+                const isActive = snapshot.connected && dockerServer.activeRoomId === room.roomId;
+                const onlineCount = room.members.filter((m) => m.online).length;
+                return (
+                  <button
+                    key={room.roomId}
+                    type="button"
+                    className={`saved-room-item ${isActive ? "is-active" : ""}`}
+                    disabled={Boolean(busy) || !initialized}
+                    onClick={() => void joinDockerRoom(room.roomId)}
+                    title={`${room.roomName}（${onlineCount} 在线 / ${room.members.length} 记忆成员）`}
+                  >
+                    <Hash size={13} className={isActive ? "text-green" : "muted-icon"} />
+                    <span className="saved-room-name">{room.roomName}</span>
+                    <span className="mono saved-room-count">
+                      {onlineCount}/{room.members.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="sidebar-section">
           <div className="sidebar-label">当前房间</div>
@@ -217,7 +262,7 @@ export function Sidebar() {
 
         <div className="sidebar-section sidebar-members">
           <div className="sidebar-label">
-            <span>成员</span>
+            <span>在线语音</span>
             <span className="mono">{snapshot.connected ? snapshot.peers.length + 1 : 0}</span>
           </div>
           {snapshot.connected ? (

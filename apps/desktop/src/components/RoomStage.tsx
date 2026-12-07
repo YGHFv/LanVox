@@ -1,9 +1,20 @@
-import { useEffect, useState } from "react";
-import { AudioLines, Expand, Maximize2, Mic, MicOff, Monitor, Radio, ScreenShare } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  AudioLines,
+  Expand,
+  Maximize2,
+  Mic,
+  MicOff,
+  Monitor,
+  Radio,
+  ScreenShare,
+  UserPlus,
+  Users,
+} from "lucide-react";
 import { isBrowserDemo } from "../lib/lanvoxApi";
 import { useLanVoxStore, type Preferences } from "../store/useLanVoxStore";
 import { NetworkPanel } from "./NetworkPanel";
-import { IconButton, Tag, peerName } from "./ui";
+import { CopyInvite, IconButton, Tag, peerName } from "./ui";
 
 function ScreenStage() {
   const { preferences, setPreferences, notify } = useLanVoxStore();
@@ -98,7 +109,24 @@ function ScreenStage() {
 }
 
 export function RoomStage() {
-  const { snapshot, displayName, netGraphOpen, pttEnabled, pttPressed, pressPtt } = useLanVoxStore();
+  const {
+    snapshot,
+    displayName,
+    dockerServer,
+    inviteMemberToDockerRoom,
+    netGraphOpen,
+    pttEnabled,
+    pttPressed,
+    pressPtt,
+  } = useLanVoxStore();
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteInput, setInviteInput] = useState("");
+  const [inviteError, setInviteError] = useState("");
+
+  const activeDockerRoom = dockerServer.connected
+    ? dockerServer.lobbyRooms.find((r) => r.roomId === dockerServer.activeRoomId) ?? null
+    : null;
+
   const participants = [
     { id: snapshot.local_peer_id ?? "self", name: displayName, self: true, rtt: null as number | null, direct: true },
     ...snapshot.peers.map((peer) => ({
@@ -110,6 +138,18 @@ export function RoomStage() {
     })),
   ];
 
+  function submitInvite(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!activeDockerRoom) return;
+    setInviteError("");
+    const result = inviteMemberToDockerRoom(activeDockerRoom.roomId, inviteInput);
+    if (!result.ok) {
+      setInviteError(result.message);
+      return;
+    }
+    setInviteInput("");
+  }
+
   return (
     <div className={`room-grid ${netGraphOpen ? "has-inspector" : ""}`}>
       <main className="room-main">
@@ -118,9 +158,43 @@ export function RoomStage() {
 
         <section className="panel participants-panel" aria-label="语音频道成员">
           <div className="panel-head">
-            <h3>语音成员（{participants.length}）</h3>
-            <span className="muted">{snapshot.topology_reason}</span>
+            <div className="panel-head-left">
+              <h3>语音成员（{participants.length}）</h3>
+              <span className="muted">{snapshot.topology_reason}</span>
+            </div>
+            {activeDockerRoom && (
+              <button
+                type="button"
+                className={`btn btn-subtle btn-sm ${inviteOpen ? "is-active" : ""}`}
+                onClick={() => setInviteOpen((v) => !v)}
+              >
+                <UserPlus size={13} /> 邀请成员
+              </button>
+            )}
           </div>
+
+          {activeDockerRoom && inviteOpen && (
+            <div className="stage-invite-box">
+              <form className="invite-inline-form" onSubmit={submitInvite}>
+                <UserPlus size={13} className="muted-icon" />
+                <input
+                  value={inviteInput}
+                  onChange={(e) => {
+                    setInviteInput(e.target.value);
+                    if (inviteError) setInviteError("");
+                  }}
+                  placeholder="输入服务器用户名邀请加入此常驻房（如 @alex）"
+                  maxLength={32}
+                />
+                <button type="submit" className="btn btn-primary btn-sm">
+                  发送邀请
+                </button>
+                <CopyInvite compact />
+              </form>
+              {inviteError && <p className="field-error">{inviteError}</p>}
+            </div>
+          )}
+
           <div className="participant-grid">
             {participants.map((p) => (
               <div className={`participant-card ${p.self ? "is-self" : ""}`} key={p.id}>
@@ -142,6 +216,28 @@ export function RoomStage() {
               </div>
             ))}
           </div>
+
+          {activeDockerRoom && (
+            <div className="remembered-roster">
+              <div className="remembered-roster-head">
+                <Users size={13} className="muted-icon" />
+                <span>房间记忆成员（{activeDockerRoom.members.length}）</span>
+                <span className="muted">离开房间后仍保留成员身份，随时可一键回房或继续邀请他人</span>
+              </div>
+              <div className="member-chip-list">
+                {activeDockerRoom.members.map((member) => (
+                  <span className={`member-chip ${member.online ? "is-online" : ""}`} key={member.username}>
+                    <span className={`dot ${member.online ? "green" : ""}`} />
+                    <strong>{member.displayName}</strong>
+                    <span className="mono muted">@{member.username}</span>
+                    {member.role === "owner" && <span className="self-tag">房主</span>}
+                    {member.invitedBy && <span className="chip-meta">由 @{member.invitedBy} 邀请</span>}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {pttEnabled && (
             <button
               type="button"
