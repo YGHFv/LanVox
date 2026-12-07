@@ -104,6 +104,7 @@ export interface DockerServerSession {
   assistEasyTierRelay: string;
   assistTailscaleControlUrl: string;
   sfuEndpoint: string;
+  relayV2Endpoint?: string;
   lobbyRooms: DockerLobbyRoom[];
   simulated: boolean;
 }

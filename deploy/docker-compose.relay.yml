@@ -1,0 +1,9 @@
+# Opt-in overlay: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.relay.yml up -d --build
+# LANVOX_RELAY_V2_ENDPOINT must be the publicly reachable host:published-UDP-port.
+services:
+  lanvox-node:
+    ports:
+      - "${LANVOX_RELAY_PORT:-5001}:5001/udp"
+    environment:
+      LANVOX_RELAY_V2_BIND: "0.0.0.0:5001"
+      LANVOX_RELAY_V2_ENDPOINT: "${LANVOX_RELAY_V2_ENDPOINT:?Set the public UDP relay host:port}"

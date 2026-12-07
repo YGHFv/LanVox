@@ -32,6 +32,8 @@ pub struct ServerConfig {
     pub assist_easytier_relay: String,
     pub assist_tailscale_control_url: String,
     pub sfu_endpoint: String,
+    /// Explicit LVSF v2 endpoint; empty disables provisioned Docker relay rooms.
+    pub relay_v2_endpoint: String,
     pub token_ttl: Duration,
     /// Additional browser origins beyond Tauri and loopback development servers.
     pub allowed_origins: Vec<String>,
@@ -44,6 +46,7 @@ impl Default for ServerConfig {
             assist_easytier_relay: String::new(),
             assist_tailscale_control_url: String::new(),
             sfu_endpoint: String::new(),
+            relay_v2_endpoint: String::new(),
             token_ttl: Duration::from_secs(3600),
             allowed_origins: Vec::new(),
         }
@@ -71,10 +74,26 @@ impl ServerConfig {
             &self.assist_easytier_relay,
             &self.assist_tailscale_control_url,
             &self.sfu_endpoint,
+            &self.relay_v2_endpoint,
         ] {
             if endpoint.len() > 2048 || endpoint.chars().any(char::is_control) {
                 return Err(invalid_data(
                     "Endpoint configuration is too long or contains control characters.",
+                ));
+            }
+        }
+        if !self.relay_v2_endpoint.is_empty() {
+            let authority = self
+                .relay_v2_endpoint
+                .parse::<axum::http::uri::Authority>()
+                .map_err(|_| invalid_data("v2 relay endpoint requires host:port or [IPv6]:port"))?;
+            if authority.port_u16().is_none_or(|port| port == 0)
+                || authority.host().is_empty()
+                || self.relay_v2_endpoint.contains('@')
+                || self.relay_v2_endpoint == self.sfu_endpoint
+            {
+                return Err(invalid_data(
+                    "v2 relay requires a distinct explicit nonzero host:port endpoint",
                 ));
             }
         }
@@ -93,6 +112,7 @@ struct Inner {
     database: Arc<Mutex<Database>>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     events: broadcast::Sender<ServerEvent>,
+    relay_v2_provisions: crate::relay::SharedRelayProvisions,
     password_workers: Arc<Semaphore>,
 }
 
@@ -197,6 +217,11 @@ impl ServerState {
         })
         .await
         .map_err(io::Error::other)??;
+        let relay_v2_provisions = relay_provisions_for_database(
+            &database,
+            &config,
+            crate::relay::RelayProvisionSnapshot::new(),
+        )?;
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
@@ -204,9 +229,14 @@ impl ServerState {
                 database: Arc::new(Mutex::new(database)),
                 sessions: Mutex::new(HashMap::new()),
                 events: broadcast::channel(256).0,
+                relay_v2_provisions: Arc::new(std::sync::RwLock::new(relay_v2_provisions)),
                 password_workers: Arc::new(Semaphore::new(2)),
             }),
         })
+    }
+
+    pub fn relay_v2_provisions(&self) -> crate::relay::SharedRelayProvisions {
+        self.inner.relay_v2_provisions.clone()
     }
 
     // Move the transaction lock into the blocking worker. Even if the HTTP
@@ -272,8 +302,15 @@ impl ServerState {
         }
         let path = self.inner.data_file.clone();
         let events = self.inner.events.clone();
+        let provisions = self.inner.relay_v2_provisions.clone();
+        let config = self.inner.config.clone();
         tokio::task::spawn_blocking(move || {
+            // Build first; over-capacity/invalid rooms never reach persistence.
+            // The durable database lock orders all provision updates as well.
+            let next_provisions =
+                relay_provisions_for_database(&next, &config, provisions.read().unwrap().clone())?;
             persist_database(&path, &next)?;
+            *provisions.write().unwrap() = next_provisions;
             *current = next;
             // Publish while holding the transaction lock: revisions stay ordered,
             // even if the caller disconnects before this worker finishes.
@@ -522,6 +559,7 @@ impl ServerState {
             assist_easy_tier_relay: config.assist_easytier_relay.clone(),
             assist_tailscale_control_url: config.assist_tailscale_control_url.clone(),
             sfu_endpoint: config.sfu_endpoint.clone(),
+            relay_v2_endpoint: config.relay_v2_endpoint.clone(),
             lobby_rooms,
             simulated: false,
         }
@@ -721,7 +759,11 @@ impl ServerState {
                 .bootstrap_peers
                 .push(config.assist_easytier_relay.clone());
         }
-        if !config.sfu_endpoint.is_empty() {
+        if mode == NetworkMode::Docker {
+            ticket.sfu_addr =
+                (!config.relay_v2_endpoint.is_empty()).then(|| config.relay_v2_endpoint.clone());
+            ticket.sfu_cert_sha256 = None;
+        } else if !config.sfu_endpoint.is_empty() {
             ticket.sfu_addr = Some(config.sfu_endpoint.clone());
         }
         let current = self.inner.database.clone().lock_owned().await;
@@ -740,7 +782,7 @@ impl ServerState {
             assisted_relay: match mode {
                 NetworkMode::EasyTier => !config.assist_easytier_relay.is_empty(),
                 NetworkMode::Tailscale => !config.assist_tailscale_control_url.is_empty(),
-                NetworkMode::Docker => !config.sfu_endpoint.is_empty(),
+                NetworkMode::Docker => !config.relay_v2_endpoint.is_empty(),
             },
             persistent: true,
             members: vec![RoomMember {
@@ -956,6 +998,7 @@ impl ServerState {
             assist_easy_tier_relay: config.assist_easytier_relay.clone(),
             assist_tailscale_control_url: config.assist_tailscale_control_url.clone(),
             sfu_endpoint: config.sfu_endpoint.clone(),
+            relay_v2_endpoint: config.relay_v2_endpoint.clone(),
         }
     }
 }
@@ -1095,6 +1138,39 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+fn relay_provisions_for_database(
+    database: &Database,
+    config: &ServerConfig,
+    mut snapshot: crate::relay::RelayProvisionSnapshot,
+) -> io::Result<crate::relay::RelayProvisionSnapshot> {
+    if config.relay_v2_endpoint.is_empty() {
+        return Ok(crate::relay::RelayProvisionSnapshot::new());
+    }
+    let mut live = HashSet::new();
+    let mut tickets = Vec::new();
+    for room in &database.rooms {
+        if room.mode != NetworkMode::Docker {
+            continue;
+        }
+        let ticket = RoomTicket::from_uri(&room.ticket_uri).map_err(invalid_data)?;
+        if ticket.mode != NetworkMode::Docker || ticket.room_id_hex() != room.room_id {
+            return Err(invalid_data("invalid persisted v2 room identity"));
+        }
+        // Old Docker records may advertise the incompatible v1 listener. Keep
+        // their control-plane records, but never silently migrate credentials.
+        if ticket.sfu_addr.as_deref() != Some(config.relay_v2_endpoint.as_str()) {
+            continue;
+        }
+        live.insert(ticket.room_id);
+        tickets.push((ticket, room.max_members));
+    }
+    snapshot.retain(|id| live.contains(id));
+    for (ticket, capacity) in tickets {
+        snapshot.insert(&ticket, capacity)?;
+    }
+    Ok(snapshot)
+}
+
 fn validate_database(database: &Database) -> io::Result<()> {
     if database.schema_version != SCHEMA_VERSION {
         return Err(invalid_data("Unsupported state schema version."));
@@ -1184,6 +1260,119 @@ fn persist_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relay_room(ticket: &RoomTicket) -> LobbyRoom {
+        LobbyRoom {
+            room_id: ticket.room_id_hex(),
+            room_name: ticket.room_name.clone(),
+            mode: ticket.mode,
+            host_name: "owner".into(),
+            max_members: 8,
+            ticket_uri: ticket.to_uri().unwrap(),
+            assisted_relay: true,
+            persistent: true,
+            members: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn relay_provisions_admit_only_explicit_v2_tickets_and_drop_removed_rooms() {
+        let config = ServerConfig {
+            relay_v2_endpoint: "[::1]:29443".into(),
+            ..ServerConfig::default()
+        };
+        let mut database = Database::default();
+        let mut legacy = RoomTicket::generate(NetworkMode::Docker, "legacy");
+        legacy.sfu_addr = Some("[::1]:19445".into());
+        let offline = RoomTicket::generate(NetworkMode::Docker, "offline");
+        let mut current = RoomTicket::generate(NetworkMode::Docker, "v2");
+        current.sfu_addr = Some(config.relay_v2_endpoint.clone());
+        database.rooms = vec![
+            relay_room(&legacy),
+            relay_room(&offline),
+            relay_room(&current),
+        ];
+        let provision = relay_provisions_for_database(
+            &database,
+            &config,
+            crate::relay::RelayProvisionSnapshot::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            provision.len(),
+            1,
+            "v1/offline records must not gain v2 access implicitly"
+        );
+        database.rooms.pop();
+        assert!(relay_provisions_for_database(&database, &config, provision)
+            .unwrap()
+            .is_empty());
+        let configured =
+            crate::relay::RelayProvisionSnapshot::from_tickets([(&current, 8)]).unwrap();
+        assert!(
+            relay_provisions_for_database(&database, &ServerConfig::default(), configured)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_persistence_does_not_publish_relay_authorization_or_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            relay_v2_endpoint: "127.0.0.1:29443".into(),
+            ..ServerConfig::default()
+        };
+        let state = ServerState::open(directory.path(), config.clone())
+            .await
+            .unwrap();
+        let current = state.inner.database.clone().lock_owned().await;
+        let mut next = current.clone();
+        let mut ticket = RoomTicket::generate(NetworkMode::Docker, "not committed");
+        ticket.sfu_addr = Some(config.relay_v2_endpoint);
+        next.rooms.push(relay_room(&ticket));
+        let mut events = state.inner.events.subscribe();
+        // An empty directory at the exact state-file path makes atomic file
+        // replacement fail deterministically on Windows and Unix alike.
+        if state.inner.data_file.exists() {
+            fs::rename(
+                &state.inner.data_file,
+                directory.path().join("original.json"),
+            )
+            .unwrap();
+        }
+        fs::create_dir(&state.inner.data_file).unwrap();
+        assert!(state
+            .commit(current, next, Some(RoomUpdate::All))
+            .await
+            .is_err());
+        assert!(state.relay_v2_provisions().read().unwrap().is_empty());
+        assert!(state.inner.database.lock().await.rooms.is_empty());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn relay_endpoint_configuration_rejects_ambiguous_or_invalid_authorities() {
+        for endpoint in [
+            "example.test",
+            "example.test:0",
+            "udp://example.test:9000",
+            "user@example.test:9000",
+            "[::1]",
+        ] {
+            let mut config = ServerConfig {
+                relay_v2_endpoint: endpoint.into(),
+                ..ServerConfig::default()
+            };
+            assert!(config.validate().is_err(), "unexpected endpoint acceptance");
+        }
+        let mut config = ServerConfig {
+            relay_v2_endpoint: "[::1]:29443".into(),
+            sfu_endpoint: "[::1]:29443".into(),
+            ..ServerConfig::default()
+        };
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn cancelled_transactions_still_commit_disk_and_memory_in_order() {

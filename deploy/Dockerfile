@@ -18,6 +18,7 @@ COPY --from=builder /src/target/release/lanvox-server /usr/local/bin/lanvox-serv
 ENV LANVOX_BIND_ADDR=0.0.0.0:19443 \
     LANVOX_DATA_DIR=/var/lib/lanvox
 EXPOSE 19443/tcp
+EXPOSE 5001/udp
 VOLUME ["/var/lib/lanvox"]
 # The built-in probe performs an HTTP GET /healthz and maps wildcard binds to loopback.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

@@ -10,6 +10,7 @@ axum = { version = "0.8", features = ["json"] }
 clap.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+hmac = "0.12"
 lanvox-proto.workspace = true
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }

@@ -1,5 +1,7 @@
 mod member_bridge;
 mod member_sync;
+#[cfg(test)]
+mod relay_tests;
 mod room_voice;
 pub mod topology;
 pub mod voice_auth;
@@ -556,6 +558,42 @@ fn merge_host_bootstrap_candidates(
     lanvox_net::merge_bootstrap_peers_with_ipv6_assist(&candidates, &[])
 }
 
+/// Keep adapter cleanup armed across cancellation points, even when an injected
+/// factory retains another Arc. Successful ownership transfer disarms it.
+struct AdapterCleanup(Option<Arc<dyn NetworkAdapter>>);
+
+impl AdapterCleanup {
+    fn new(adapter: Arc<dyn NetworkAdapter>) -> Self {
+        Self(Some(adapter))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    async fn disconnect(&mut self) -> Result<(), NetError> {
+        let result = match &self.0 {
+            Some(adapter) => adapter.disconnect().await,
+            None => return Ok(()),
+        };
+        if result.is_ok() {
+            self.disarm();
+        }
+        result
+    }
+}
+
+impl Drop for AdapterCleanup {
+    fn drop(&mut self) {
+        if let (Some(adapter), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(5), adapter.disconnect()).await;
+            });
+        }
+    }
+}
+
 struct RoomSession {
     generation: [u8; 16],
     member_session_id: [u8; 16],
@@ -586,7 +624,7 @@ impl RoomSession {
             let _ = listener.await;
         }
         if let Some(adapter) = self.adapter.take() {
-            adapter.disconnect().await?;
+            AdapterCleanup::new(adapter).disconnect().await?;
         }
         Ok(())
     }
@@ -605,11 +643,7 @@ impl Drop for RoomSession {
         if let Some(adapter) = self.adapter.take() {
             // Best-effort cleanup when an engine is dropped without leave_room.
             // Explicit leave_room awaits shutdown before reporting completion.
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let _ = adapter.disconnect().await;
-                });
-            }
+            drop(AdapterCleanup::new(adapter));
         }
     }
 }
@@ -782,7 +816,24 @@ impl LanVoxEngine {
         let adapter = (self.create_adapter)(ticket.mode)?;
         let presence_identity =
             Arc::new(lanvox_transport::QuicIdentity::generate().map_err(VoiceSessionError::from)?);
-        self.stop_session(&mut session).await?;
+        // Subscribe before preparing or connecting the adapter.
+        let events = adapter.subscribe_peers();
+        // Relay admission is independently prepared before retiring a healthy
+        // room. A missing/provision-mismatched relay must not evict its peers.
+        let prepared = if ticket.mode == NetworkMode::Docker {
+            Some(adapter.connect(&ticket).await?)
+        } else {
+            None
+        };
+        let mut prepared_cleanup = prepared
+            .as_ref()
+            .map(|_| AdapterCleanup::new(adapter.clone()));
+        if let Err(error) = self.stop_session(&mut session).await {
+            if let Some(cleanup) = &mut prepared_cleanup {
+                let _ = cleanup.disconnect().await;
+            }
+            return Err(error);
+        }
         let generation = rand::random();
         let audio = self.state.read().unwrap().audio.clone();
         let local_member = lanvox_proto::LocalMemberState {
@@ -792,7 +843,6 @@ impl LanVoxEngine {
             active_stream: None,
         };
         let (local_member_tx, local_member_rx) = tokio::sync::watch::channel((local_member, 1));
-        let events = adapter.subscribe_peers(); // Subscribe BEFORE connect.
         *session = Some(RoomSession {
             generation,
             member_session_id: rand::random(),
@@ -806,6 +856,9 @@ impl LanVoxEngine {
             member_bridge: None,
             voice_announcements: BTreeMap::new(),
         });
+        if let Some(cleanup) = &mut prepared_cleanup {
+            cleanup.disarm();
+        }
         {
             let mut state = self.state.write().unwrap();
             state.log(
@@ -817,7 +870,11 @@ impl LanVoxEngine {
             );
             state.publish(&self.snapshots_tx);
         }
-        let endpoint = match adapter.connect(&ticket).await {
+        let connected = match prepared {
+            Some(endpoint) => Ok(endpoint),
+            None => adapter.connect(&ticket).await,
+        };
+        let endpoint = match connected {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 if let Some(failed) = session.take() {
@@ -888,7 +945,13 @@ impl LanVoxEngine {
         let snapshots = self.snapshots_tx.clone();
         let bitrate = self.config.video.max_bitrate_kbps;
         let listener = tokio::spawn(Self::listen_peers(
-            adapter, events, state, snapshots, bitrate,
+            adapter,
+            events,
+            state,
+            snapshots,
+            bitrate,
+            Arc::downgrade(&self.session),
+            generation,
         ));
         session.as_mut().unwrap().listener = Some(listener);
         Ok(snapshot)
@@ -898,7 +961,11 @@ impl LanVoxEngine {
         let Some(old) = session.take() else {
             return Ok(());
         };
-        self.state.write().unwrap().room_generation = None;
+        {
+            let mut state = self.state.write().unwrap();
+            state.clear_room();
+            state.publish(&self.snapshots_tx);
+        }
         let result = old.shutdown().await;
         let mut state = self.state.write().unwrap();
         state.clear_room();
@@ -1480,7 +1547,13 @@ impl LanVoxEngine {
         snapshots: &broadcast::Sender<RoomSnapshot>,
         bitrate: u32,
         lagged: bool,
-    ) {
+        generation: Option<[u8; 16]>,
+    ) -> bool {
+        let Some(expected_generation) =
+            generation.or_else(|| state.read().unwrap().room_generation)
+        else {
+            return false;
+        };
         let endpoint = adapter.local_endpoint().await;
         let peers = adapter.peer_snapshot().await;
         let reprobe = {
@@ -1490,6 +1563,24 @@ impl LanVoxEngine {
         };
         let capabilities = reprobe.then(lanvox_net::probe_local_ipv6);
         let mut state = state.write().unwrap();
+        if state.room_generation != Some(expected_generation) {
+            return false;
+        }
+        if adapter.mode() == NetworkMode::Docker
+            && endpoint.is_none()
+            && state
+                .ticket
+                .as_ref()
+                .is_some_and(|ticket| ticket.mode == NetworkMode::Docker)
+        {
+            state.clear_room();
+            state.log(
+                "error",
+                "Docker relay disconnected; rejoin the room to reconnect",
+            );
+            state.publish(snapshots);
+            return true;
+        }
         let mut changed = false;
         if let Some(endpoint) = endpoint {
             if state.endpoint.as_ref() != Some(&endpoint) {
@@ -1531,6 +1622,7 @@ impl LanVoxEngine {
             state.replan(bitrate);
             state.publish(snapshots);
         }
+        false
     }
 
     async fn listen_peers(
@@ -1539,15 +1631,22 @@ impl LanVoxEngine {
         state: Arc<RwLock<EngineState>>,
         snapshots: broadcast::Sender<RoomSnapshot>,
         bitrate: u32,
+        session: std::sync::Weak<Mutex<Option<RoomSession>>>,
+        generation: [u8; 16],
     ) {
         let mut refresh = tokio::time::interval(Duration::from_secs(1));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if state.read().unwrap().room_generation != Some(generation) {
+                break;
+            }
+            let disconnected;
             tokio::select! {
                 event = events.recv() => {
                     match event {
                         Ok(event) => {
                             let mut state = state.write().unwrap();
+                            if state.room_generation != Some(generation) { break; }
                             let changed = match event {
                                 PeerTopologyEvent::PeerJoined(peer) | PeerTopologyEvent::PeerUpdated(peer) => state.update_peer(peer),
                                 PeerTopologyEvent::PeerLeft { peer_id } => state.remove_peer(&peer_id),
@@ -1556,16 +1655,34 @@ impl LanVoxEngine {
                                 state.replan(bitrate);
                                 state.publish(&snapshots);
                             }
+                            disconnected = false;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            Self::refresh_adapter(adapter.as_ref(), &state, &snapshots, bitrate, true).await;
+                            disconnected = Self::refresh_adapter(adapter.as_ref(), &state, &snapshots, bitrate, true, Some(generation)).await;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
                 _ = refresh.tick() => {
-                    Self::refresh_adapter(adapter.as_ref(), &state, &snapshots, bitrate, false).await;
+                    disconnected = Self::refresh_adapter(adapter.as_ref(), &state, &snapshots, bitrate, false, Some(generation)).await;
                 }
+            }
+            if disconnected {
+                let Some(session) = session.upgrade() else {
+                    break;
+                };
+                let mut current = session.lock().await;
+                if current
+                    .as_ref()
+                    .is_some_and(|room| room.generation == generation)
+                {
+                    let mut failed = current.take().unwrap();
+                    // This task is the listener: detach its handle before shutdown
+                    // so cleanup never aborts or awaits itself.
+                    failed.listener.take();
+                    let _ = failed.shutdown().await;
+                }
+                break;
             }
         }
     }

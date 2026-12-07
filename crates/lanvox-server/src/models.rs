@@ -58,6 +58,8 @@ pub struct ServerSession {
     pub assist_easy_tier_relay: String,
     pub assist_tailscale_control_url: String,
     pub sfu_endpoint: String,
+    /// Authenticated packet relay, independent from the legacy SFU listener.
+    pub relay_v2_endpoint: String,
     pub lobby_rooms: Vec<LobbyRoom>,
     pub simulated: bool,
 }
@@ -146,4 +148,5 @@ pub struct ServerHealth {
     pub assist_easy_tier_relay: String,
     pub assist_tailscale_control_url: String,
     pub sfu_endpoint: String,
+    pub relay_v2_endpoint: String,
 }

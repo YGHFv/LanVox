@@ -2356,6 +2356,7 @@ fn assisted_config() -> ServerConfig {
         assist_easytier_relay: "tcp://relay.guild.example:11010".into(),
         assist_tailscale_control_url: "https://headscale.guild.example".into(),
         sfu_endpoint: "media.guild.example:5000".into(),
+        relay_v2_endpoint: "relay.guild.example:5001".into(),
         token_ttl: Duration::from_secs(900),
         allowed_origins: vec!["https://guild-ui.example".into()],
     }
@@ -2397,13 +2398,19 @@ async fn assistance_configuration_is_real_and_is_embedded_in_room_tickets() {
         config.assist_tailscale_control_url
     );
     assert_eq!(session["sfuEndpoint"], config.sfu_endpoint);
+    assert_eq!(session["relayV2Endpoint"], config.relay_v2_endpoint);
+    assert_eq!(health["relayV2Endpoint"], config.relay_v2_endpoint);
     for mode in ["easytier", "tailscale", "docker"] {
         let room = server.create_room(token(&session), mode, mode).await;
         assert_eq!(room["assistedRelay"], true);
         let ticket = RoomTicket::from_uri(room["ticketUri"].as_str().unwrap()).unwrap();
         assert_eq!(
             ticket.sfu_addr.as_deref(),
-            Some(config.sfu_endpoint.as_str())
+            Some(if ticket.mode == NetworkMode::Docker {
+                config.relay_v2_endpoint.as_str()
+            } else {
+                config.sfu_endpoint.as_str()
+            })
         );
         if ticket.mode == NetworkMode::EasyTier {
             assert_eq!(
@@ -3006,6 +3013,8 @@ async fn start_process_with_sfu(
         .env_remove("LANVOX_SERVER_URL")
         // Do not inherit a developer's non-loopback UDP configuration.
         .env_remove("LANVOX_SFU_BIND")
+        .env_remove("LANVOX_RELAY_V2_BIND")
+        .env_remove("LANVOX_RELAY_V2_ENDPOINT")
         .env("LANVOX_ASSIST_EASYTIER_RELAY", "tcp://relay.example:11010")
         .env(
             "LANVOX_ASSIST_TAILSCALE_CONTROL_URL",
@@ -3082,6 +3091,121 @@ async fn start_process_with_sfu(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     (process, client, url, relay_address)
+}
+
+#[tokio::test]
+async fn serve_binary_advertises_explicit_v2_endpoint_in_health_session_and_docker_ticket() {
+    let directory = tempfile::tempdir().unwrap();
+    let endpoint = "relay-v2.example:29444";
+    // Port zero leaves UDP allocation to the production process. The public
+    // authority is independent of the local bind and of the legacy v1 endpoint.
+    let (process, client, url, legacy_listener) = start_process_with_sfu(
+        directory.path(),
+        None,
+        &[
+            "--relay-v2-bind",
+            "127.0.0.1:0",
+            "--relay-v2-endpoint",
+            endpoint,
+        ],
+    )
+    .await;
+    assert!(legacy_listener.is_none());
+    let health = body(
+        client.get(format!("{url}/healthz")).send().await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(health["relayV2Endpoint"], endpoint);
+    assert_eq!(health["sfuEndpoint"], "media.example:5000");
+    let session = body(
+        client
+            .post(format!("{url}/api/v1/auth/register"))
+            .json(&json!({"username": "alice", "password": PASSWORD}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(session["relayV2Endpoint"], endpoint);
+    assert_eq!(session["sfuEndpoint"], "media.example:5000");
+    let room = body(
+        client
+            .post(format!("{url}/api/v1/rooms"))
+            .bearer_auth(token(&session))
+            .json(&json!({"roomName": "CLI provisioned v2", "mode": "docker", "maxMembers": 4}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(room["assistedRelay"], true);
+    let ticket = RoomTicket::from_uri(room["ticketUri"].as_str().unwrap()).unwrap();
+    assert_eq!(ticket.mode, NetworkMode::Docker);
+    assert_eq!(ticket.sfu_addr.as_deref(), Some(endpoint));
+    assert_ne!(ticket.sfu_addr.as_deref(), session["sfuEndpoint"].as_str());
+    assert!(ticket.sfu_cert_sha256.is_none());
+    assert!(directory.path().join("state.json").is_file());
+    drop(process);
+}
+
+#[tokio::test]
+async fn serve_binary_rejects_unpaired_v2_bind_or_endpoint_before_opening_state() {
+    use std::io::Read;
+
+    for arguments in [
+        ["--relay-v2-bind", "127.0.0.1:0"],
+        ["--relay-v2-endpoint", "relay-v2.example:29444"],
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut process = ServerProcess(
+            Command::new(env!("CARGO_BIN_EXE_lanvox-server"))
+                .arg("serve")
+                .args(arguments)
+                .env("LANVOX_BIND_ADDR", "127.0.0.1:0")
+                .env("LANVOX_DATA_DIR", directory.path())
+                .env_remove("LANVOX_SERVER_URL")
+                .env_remove("LANVOX_SFU_BIND")
+                .env_remove("LANVOX_SFU_ENDPOINT")
+                .env_remove("LANVOX_RELAY_V2_BIND")
+                .env_remove("LANVOX_RELAY_V2_ENDPOINT")
+                .env("RUST_LOG", "off")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(status) = process.0.try_wait().unwrap() {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unpaired v2 configuration exits promptly");
+        assert!(!status.success(), "missing v2 configuration half must fail");
+        let mut diagnostic = String::new();
+        process
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut diagnostic)
+            .unwrap();
+        assert!(
+            diagnostic.contains("LVSF v2 requires both --relay-v2-bind and --relay-v2-endpoint"),
+            "expected explicit pairing diagnostic, got {diagnostic}"
+        );
+        assert!(
+            !directory.path().join("state.json").exists(),
+            "invalid configuration cannot initialize persistent state"
+        );
+        drop(process);
+    }
 }
 
 #[tokio::test]

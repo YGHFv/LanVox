@@ -49,6 +49,7 @@ export interface DockerAssistState {
   assistEasyTierRelay: string | null;
   assistTailscaleControlUrl: string | null;
   sfuEndpoint: string | null;
+  relayV2Endpoint: string | null;
   autoInjectRelay: boolean;
   sfuFallbackEnabled: boolean;
   lobbyRooms: DockerLobbyRoom[];
@@ -65,6 +66,7 @@ const defaultDockerAssist: DockerAssistState = {
   assistEasyTierRelay: null,
   assistTailscaleControlUrl: null,
   sfuEndpoint: null,
+  relayV2Endpoint: null,
   autoInjectRelay: true,
   sfuFallbackEnabled: true,
   lobbyRooms: [],
@@ -655,6 +657,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           assistEasyTierRelay: session.assistEasyTierRelay,
           assistTailscaleControlUrl: session.assistTailscaleControlUrl,
           sfuEndpoint: session.sfuEndpoint,
+          relayV2Endpoint: session.relayV2Endpoint || null,
           lobbyRooms: initialRooms,
           activeRoomId: null,
           simulated: session.simulated,
@@ -753,7 +756,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           extraBootstrapPeers: extraBootstrapPeers.length > 0 ? extraBootstrapPeers : undefined,
         }),
       );
-      if (get().snapshot.connected) {
+      if (get().snapshot.connected && get().snapshot.ticket_uri === room.ticketUri) {
         if (prevRoomId && prevRoomId !== roomId) {
           await syncRoomIpv6Assist(prevRoomId, false);
           await markMemberPresence(prevRoomId, false);
@@ -1020,6 +1023,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
                     assistEasyTierRelay: verified.assistEasyTierRelay,
                     assistTailscaleControlUrl: verified.assistTailscaleControlUrl,
                     sfuEndpoint: verified.sfuEndpoint,
+                    relayV2Endpoint: verified.relayV2Endpoint || null,
                     lobbyRooms: verified.lobbyRooms.map((item) => normalizeLobbyRoom(item)),
                     simulated: false,
                   },
@@ -1073,6 +1077,33 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     createRoom: async (options) => {
+      const hosted = get().dockerServer;
+      if (options.mode === "docker") {
+        if (!isLiveDocker(hosted) || !hosted.relayV2Endpoint) {
+          set({ error: "创建中继房间需要先登录已启用加密中继的自建服务器；已有房间可使用邀请码加入" });
+          return;
+        }
+        let created: DockerLobbyRoom | null = null;
+        await roomAction("create", async () => {
+          // The relay admits only provisioned rooms. Use the server's exact
+          // ticket before opening any media or replacing the current room.
+          const room = await lanvoxApi.createDockerRoom(hosted.serverUrl, hosted.token, {
+            roomName: options.roomName, mode: "docker", maxMembers: 24,
+          });
+          created = room;
+          upsertRoomInState(room);
+          return lanvoxApi.joinRoom({ ticketUri: room.ticketUri, displayName: options.displayName });
+        });
+        const joined = created as DockerLobbyRoom | null;
+        if (joined && get().snapshot.connected && get().snapshot.ticket_uri === joined.ticketUri) {
+          if (hosted.activeRoomId && hosted.activeRoomId !== joined.roomId) {
+            await markMemberPresence(hosted.activeRoomId, false);
+          }
+          await markMemberPresence(joined.roomId, true);
+          void syncRoomVoiceAnnouncements(joined.roomId, true);
+        }
+        return;
+      }
       const prevRoomId = get().dockerServer.activeRoomId;
       await roomAction("create", () => lanvoxApi.createRoom(options));
       const { snapshot, dockerServer, displayName } = get();
@@ -1090,7 +1121,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
               const created = await lanvoxApi.createDockerRoom(dockerServer.serverUrl, dockerServer.token, {
                 roomName: options.roomName,
                 mode: options.mode,
-                maxMembers: options.mode === "docker" ? 24 : 12,
+                maxMembers: 12,
               });
               upsertRoomInState(created, created.roomId);
               await markMemberPresence(created.roomId, true);
@@ -1124,9 +1155,9 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             roomName: options.roomName,
             mode: options.mode,
             hostName: uname,
-            maxMembers: options.mode === "docker" ? 24 : 8,
+            maxMembers: 8,
             ticketUri: snapshot.ticket_uri,
-            assistedRelay: options.mode !== "docker" && dockerServer.autoInjectRelay,
+            assistedRelay: dockerServer.autoInjectRelay,
             persistent: true,
             members: [
               {

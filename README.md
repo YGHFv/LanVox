@@ -10,7 +10,7 @@ Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[d
 
 当前实现与验证边界见：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)。目前可用主路径是 EasyTier 用户态组网与双向 QUIC 媒体，Windows 使用 DXGI/GDI CPU 采集、OpenH264 软件编码，独立观看窗口支持 GDI CPU 显示，其他观看界面使用 JPEG IPC/Canvas。语音当前使用 IMA-ADPCM 与 RNNoise。
 
-Tailscale helper 已接入真实 tsnet 控制与用户态 UDP 桥，需要单独启动和授权，尚需真实 Tailnet 与 Android 集成验收。纯 Docker 媒体模式因 LVSF/QUIC 尚未互通而明确拒绝入房；Docker 账号/房间管理可与 EasyTier 配合使用。下列硬件媒体、拓扑切流及音频特性仍是路线图目标，不代表已完成或已测得对应时延。
+Tailscale helper 已接入真实 tsnet 控制与用户态 UDP 桥，需要单独启动和授权，尚需真实 Tailnet 与 Android 集成验收。Docker LVSF v2 已实现认证数据包中继，复用客户端之间的 pinned QUIC 和成员同步；IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。部署需显式启用 v2，并通过 HTTP 服务预置房票，详见 [docs/DOCKER-RELAY.md](docs/DOCKER-RELAY.md)。当前中继不终止 QUIC、不做 codec SFU 或自动拓扑切换，真实外网与手机尚未验收。下列硬件媒体、拓扑切流及音频特性仍是路线图目标，不代表已完成或已测得对应时延。
 
 ## 核心特性规划
 - **默认无 TUN 用户态组网**：零管理员权限、零系统路由污染、零宿主机端口暴露（可选开启带 WFP 白名单的游戏局域网联机 TUN 模式）。
@@ -33,7 +33,7 @@ LanVox/
 │   ├── lanvox-audio/          # WASAPI 进程内录、3A 降噪、Opus、混音管线接口
 │   ├── lanvox-video/          # WGC/DXGI 采集、硬编解码、原生子窗渲染接口
 │   ├── lanvox-core/           # 房间状态机、SuperNode 选举调度器、核心引擎入口
-│   └── lanvox-server/         # Docker 自建服务端（信令 + SFU + 邀请码 CLI）
+│   └── lanvox-server/         # HTTP 账户/房间、LVSF v2 认证中继、旧 v1 独立实验入口
 ├── sidecars/
 │   └── tsnet-helper/          # Tailscale tsnet 控制与用户态 UDP Sidecar
 ├── apps/
@@ -60,3 +60,5 @@ cargo test --workspace
 ```powershell
 cargo run -p lanvox-server -- invite --name "周五开黑房" --mode easytier
 ```
+
+Docker 房间须由配置好 v2 的自建服务器创建，不能使用随机离线 Docker 邀请码。默认 Compose 仅运行 HTTP 控制面；认证中继通过 [可选部署配置](docs/DOCKER-RELAY.md#服务端配置) 显式开启。

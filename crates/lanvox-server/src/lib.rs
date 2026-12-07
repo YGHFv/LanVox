@@ -5,6 +5,7 @@ pub mod api;
 mod auth;
 mod error;
 pub mod models;
+pub mod relay;
 pub mod sfu;
 pub mod state;
 

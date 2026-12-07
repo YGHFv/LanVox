@@ -124,7 +124,7 @@ test("video telemetry keeps old counters and defaults missing or malformed local
   expect(remote.decoder_backend).toBe("unknown");
 });
 
-test("room identity, nodes, mode and SFU draft survive reload", async ({ page }) => {
+test("room identity, nodes and relay mode survive reload", async ({ page }) => {
   await page.goto("/");
   const form = page.locator("form").filter({ has: page.getByRole("heading", { name: "创建房间", exact: true }) });
   await form.getByPlaceholder("房间名称", { exact: true }).fill("周末共享房");
@@ -135,11 +135,12 @@ test("room identity, nodes, mode and SFU draft survive reload", async ({ page })
   await expect(form.getByPlaceholder("房间名称", { exact: true })).toHaveValue("周末共享房");
   await expect(form.getByPlaceholder("显示昵称")).toHaveValue("测试队友");
   await expect(form.getByRole("textbox", { name: "引导节点（可选）" })).toHaveValue(nodes);
-  await form.getByRole("radio", { name: /纯 Docker SFU/ }).click();
-  await form.getByRole("textbox", { name: "SFU 地址" }).fill("192.168.1.20:5000");
+  await form.getByRole("radio", { name: /Docker 中继/ }).click();
   await page.reload();
-  await expect(form.getByRole("radio", { name: /纯 Docker SFU/ })).toHaveAttribute("aria-checked", "true");
-  await expect(form.getByRole("textbox", { name: "SFU 地址" })).toHaveValue("192.168.1.20:5000");
+  await expect(form.getByRole("radio", { name: /Docker 中继/ })).toHaveAttribute("aria-checked", "true");
+  await expect(form.getByText("请先登录已启用加密中继的自建服务器，再创建房间。已有邀请码可以直接加入。")).toBeVisible();
+  await expect(form.getByPlaceholder("房间名称", { exact: true })).toHaveValue("周末共享房");
+  await expect(form.getByPlaceholder("显示昵称")).toHaveValue("测试队友");
 });
 
 test("viewer switches mini/fullscreen and restores a source without starting capture", async ({ page }) => {

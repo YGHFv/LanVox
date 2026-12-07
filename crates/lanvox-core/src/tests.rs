@@ -15,6 +15,8 @@ struct TestAdapter {
     disconnected: AtomicUsize,
     listen_urls: Vec<String>,
     connected_tickets: RwLock<Vec<RoomTicket>>,
+    pause_disconnect_once: AtomicBool,
+    disconnect_started: tokio::sync::Notify,
 }
 
 #[tokio::test]
@@ -146,6 +148,7 @@ async fn only_creator_refreshes_local_invite_hints_and_probe_updates_its_uri() {
         &engine.snapshots_tx,
         8_000,
         false,
+        None,
     )
     .await;
     let updated = engine.snapshot();
@@ -212,6 +215,7 @@ async fn only_creator_refreshes_local_invite_hints_and_probe_updates_its_uri() {
         &engine.snapshots_tx,
         8_000,
         false,
+        None,
     )
     .await;
     engine.set_ipv6_assist_enabled(false).await;
@@ -232,6 +236,8 @@ impl TestAdapter {
             disconnected: AtomicUsize::new(0),
             listen_urls: vec!["tcp://0.0.0.0:45678".into()],
             connected_tickets: RwLock::new(Vec::new()),
+            pause_disconnect_once: AtomicBool::new(false),
+            disconnect_started: tokio::sync::Notify::new(),
         }
     }
 
@@ -274,6 +280,11 @@ impl NetworkAdapter for TestAdapter {
     }
     async fn disconnect(&self) -> Result<(), NetError> {
         self.disconnected.fetch_add(1, Ordering::Relaxed);
+        if self.pause_disconnect_once.swap(false, Ordering::AcqRel) {
+            self.disconnect_started.notify_one();
+            // Cancellation drops this future. A cleanup retry then proceeds.
+            std::future::pending::<()>().await;
+        }
         *self.endpoint.write().unwrap() = None;
         self.cached_peers.write().unwrap().clear();
         Ok(())
@@ -306,6 +317,190 @@ fn peer(id: &str, rtt: f32) -> PeerNodeInfo {
         route_cost: 1,
         next_hop_peer_id: None,
     }
+}
+
+#[tokio::test]
+async fn cancelled_prepared_docker_switch_cleans_retained_adapters_and_room_state() {
+    let old = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
+    let prepared = Arc::new(TestAdapter::new(NetworkMode::Docker, 16));
+    let factory_old = old.clone();
+    let factory_prepared = prepared.clone();
+    let engine = Arc::new(LanVoxEngine::with_adapter_factory(
+        EngineConfig::default(),
+        move |mode| {
+            Ok(if mode == NetworkMode::Docker {
+                factory_prepared.clone()
+            } else {
+                factory_old.clone()
+            })
+        },
+    ));
+    engine
+        .create_room(
+            "healthy".into(),
+            NetworkMode::EasyTier,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let lease = engine.begin_local_stream().unwrap();
+    old.pause_disconnect_once.store(true, Ordering::Release);
+    let switch_engine = engine.clone();
+    let switch = tokio::spawn(async move {
+        switch_engine
+            .create_room(
+                "prepared".into(),
+                NetworkMode::Docker,
+                "local".into(),
+                vec![],
+                None,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), old.disconnect_started.notified())
+        .await
+        .expect("old shutdown reached cancellation point");
+    assert!(
+        prepared.local_endpoint().await.is_some(),
+        "relay admission precedes old shutdown"
+    );
+    assert!(
+        engine.snapshot().local_endpoint.is_none(),
+        "shutdown publishes disconnected state before awaiting cleanup"
+    );
+    switch.abort();
+    assert!(switch.await.unwrap_err().is_cancelled());
+    timeout(Duration::from_secs(2), async {
+        while old.local_endpoint().await.is_some() || prepared.local_endpoint().await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retained adapter Arcs do not retain cancelled connections");
+    assert!(engine.session.lock().await.is_none());
+    let cleared = engine.snapshot();
+    assert!(cleared.ticket.is_none() && cleared.ticket_uri.is_none());
+    assert!(cleared.local_endpoint.is_none() && cleared.peers.is_empty());
+    assert!(cleared.room_state.members.is_empty() && cleared.member_sync_status.is_empty());
+    assert!(!engine.is_local_stream_current(&lease));
+    assert!(
+        old.disconnected.load(Ordering::Acquire) >= 2,
+        "cancelled disconnect is retried"
+    );
+    assert_eq!(prepared.disconnected.load(Ordering::Acquire), 1);
+    // The cancellation must release the room mutex and permit an explicit rejoin.
+    engine
+        .create_room(
+            "recovered".into(),
+            NetworkMode::EasyTier,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn docker_endpoint_loss_clears_snapshot_and_shuts_down_the_matching_session() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::Docker, 16));
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    engine
+        .create_room(
+            "relay".into(),
+            NetworkMode::Docker,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let lease = engine.begin_local_stream().unwrap();
+    let mut events = engine.subscribe_snapshots();
+    adapter.emit(PeerTopologyEvent::PeerJoined(peer("remote", 5.0)));
+    wait_snapshot(&mut events, |snapshot| !snapshot.peers.is_empty()).await;
+    *adapter.endpoint.write().unwrap() = None;
+    let snapshot = wait_snapshot(&mut events, |snapshot| snapshot.ticket.is_none()).await;
+    assert!(snapshot.local_endpoint.is_none() && snapshot.ticket_uri.is_none());
+    assert!(snapshot.peers.is_empty() && snapshot.room_state.members.is_empty());
+    assert!(snapshot.member_sync_status.is_empty());
+    assert!(!engine.is_local_stream_current(&lease));
+    timeout(Duration::from_secs(2), async {
+        while engine.session.lock().await.is_some()
+            || adapter.disconnected.load(Ordering::Acquire) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("lost relay retires its owned room session");
+    let disconnected_logs = engine
+        .snapshot()
+        .logs
+        .iter()
+        .filter(|log| log.message.starts_with("Docker relay disconnected"))
+        .count();
+    assert_eq!(disconnected_logs, 1);
+    adapter.emit(PeerTopologyEvent::PeerJoined(peer("late", 10.0)));
+    tokio::task::yield_now().await;
+    assert!(
+        engine.snapshot().room_state.members.is_empty(),
+        "late overlay events cannot restore a disconnected room"
+    );
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn unspecified_non_docker_endpoint_and_old_generation_cannot_clear_or_restore_a_room() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::Tailscale, 16));
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    engine
+        .create_room(
+            "optional endpoint".into(),
+            NetworkMode::Tailscale,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let previous = engine.snapshot();
+    let generation = engine.state.read().unwrap().room_generation.unwrap();
+    *adapter.endpoint.write().unwrap() = None;
+    assert!(
+        !LanVoxEngine::refresh_adapter(
+            adapter.as_ref(),
+            &engine.state,
+            &engine.snapshots_tx,
+            8_000,
+            false,
+            Some(generation)
+        )
+        .await
+    );
+    assert_eq!(engine.snapshot().ticket, previous.ticket);
+    assert_eq!(engine.snapshot().local_endpoint, previous.local_endpoint);
+    engine.leave_room().await.unwrap();
+    *adapter.endpoint.write().unwrap() = previous.local_endpoint;
+    assert!(
+        !LanVoxEngine::refresh_adapter(
+            adapter.as_ref(),
+            &engine.state,
+            &engine.snapshots_tx,
+            8_000,
+            false,
+            Some(generation)
+        )
+        .await
+    );
+    assert!(
+        engine.snapshot().local_endpoint.is_none(),
+        "an old refresh cannot resurrect a departed endpoint"
+    );
+    adapter.disconnect().await.unwrap();
 }
 
 async fn wait_snapshot(
@@ -895,6 +1090,7 @@ async fn ipv6_assist_status_tracks_preferences_capabilities_and_refreshed_listen
         &engine.snapshots_tx,
         8_000,
         false,
+        None,
     )
     .await;
     assert_eq!(
@@ -1092,7 +1288,7 @@ fn member_states_still_use_lww_versions() {
 }
 
 #[tokio::test]
-async fn real_easy_tier_rooms_preserve_session_when_incompatible_docker_switch_is_rejected() {
+async fn real_easy_tier_rooms_preserve_session_when_unprovisioned_docker_admission_fails() {
     let host = LanVoxEngine::default();
     let guest = LanVoxEngine::default();
     let mut host_events = host.subscribe_snapshots();
@@ -1142,25 +1338,50 @@ async fn real_easy_tier_rooms_preserve_session_when_incompatible_docker_switch_i
             .is_direct_p2p
     );
     assert!(live.room_state.members.contains_key(&guest_id));
-    // Reject the incompatible production backend before shutting down an
-    // existing healthy overlay, while its remote peer is still present.
+    // A real listener with no provisioned rooms must silently drop this unknown
+    // room's authenticated join, while the healthy overlay remains active.
+    let mut relay = lanvox_server::relay::RelayV2Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(RwLock::new(
+            lanvox_server::relay::RelayProvisionSnapshot::new(),
+        )),
+    )
+    .await
+    .unwrap();
     let before_rejected_switch = host.snapshot();
-    let error = host
+    let before_generation = host.state.read().unwrap().room_generation;
+    let admission = host
         .create_room(
             "Docker room".into(),
             NetworkMode::Docker,
             "Alice".into(),
             vec![],
-            Some("127.0.0.1:19443".into()),
+            Some(relay.local_addr().to_string()),
         )
-        .await
-        .expect_err("LVSF relay cannot be used as a QUIC room endpoint");
+        .await;
+    relay.shutdown().await.unwrap();
+    let error = admission.expect_err("unknown room cannot obtain relay admission");
     assert!(
         matches!(error, CoreError::Net(NetError::Backend(ref message))
-        if message.contains("LVSF") && message.contains("QUIC"))
+        if message == "Docker relay DNS/join/snapshot timed out after 5 seconds")
     );
     let preserved = host.snapshot();
-    assert_eq!(preserved, before_rejected_switch);
+    assert_eq!(
+        host.state.read().unwrap().room_generation,
+        before_generation
+    );
+    let before_ticket = before_rejected_switch.ticket.as_ref().unwrap();
+    let after_ticket = preserved.ticket.as_ref().unwrap();
+    assert_eq!(after_ticket.room_id, before_ticket.room_id);
+    assert_eq!(after_ticket.master_secret, before_ticket.master_secret);
+    assert_eq!(
+        preserved.local_endpoint.as_ref().unwrap().peer_id,
+        before_rejected_switch
+            .local_endpoint
+            .as_ref()
+            .unwrap()
+            .peer_id
+    );
     assert_eq!(
         preserved.local_endpoint.as_ref().unwrap().mode,
         NetworkMode::EasyTier

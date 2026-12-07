@@ -23,7 +23,7 @@ import { IconButton, Select, Spinner, Tag, modeLabels } from "./ui";
 const modes = [
   { id: "easytier", name: "EasyTier", hint: "P2P 主力", icon: Waypoints },
   { id: "tailscale", name: "Tailscale", hint: "tsnet", icon: Globe2 },
-  { id: "docker", name: "纯 Docker SFU", hint: "媒体接入待完成", icon: Container },
+  { id: "docker", name: "Docker 中继", hint: "加密媒体转发", icon: Container },
 ] as const;
 
 function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
@@ -430,11 +430,10 @@ function CreateRoomPanel() {
   const [roomName, setRoomName] = usePreference("roomName");
   const [mode, setMode] = usePreference("networkMode");
   const [bootstrap, setBootstrap] = usePreference("bootstrap");
-  const [sfuAddr, setSfuAddr] = usePreference("sfuAddr");
   const [validation, setValidation] = useState("");
 
   const dockerRelayActive = dockerServer.connected && dockerServer.autoInjectRelay && Boolean(dockerServer.assistEasyTierRelay);
-  const effectiveSfuAddr = sfuAddr.trim() || (dockerServer.connected ? dockerServer.sfuEndpoint ?? "" : "");
+  const effectiveSfuAddr = dockerServer.connected ? dockerServer.relayV2Endpoint ?? "" : "";
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -464,7 +463,7 @@ function CreateRoomPanel() {
       return;
     }
     if (mode === "docker" && !effectiveSfuAddr) {
-      setValidation("请填写 Docker SFU 地址，或先挂载自建 Docker 服务器");
+      setValidation("请先登录已启用加密中继的自建服务器；已有房间可使用邀请码加入");
       return;
     }
     const resolvedSfu =
@@ -564,19 +563,11 @@ function CreateRoomPanel() {
         )}
 
         {mode === "docker" && (
-          <label className="field">
-            <span>SFU 地址</span>
-            <input
-              value={sfuAddr}
-              onChange={(event) => setSfuAddr(event.target.value)}
-              placeholder={dockerServer.sfuEndpoint ?? "192.168.1.20:5000"}
-              required={!dockerServer.connected}
-              spellCheck={false}
-            />
-            {dockerServer.connected && !sfuAddr && (
-              <small className="muted">留空将使用已挂载服务器的 {dockerServer.sfuEndpoint}</small>
-            )}
-          </label>
+          <div className="inline-note">
+            {effectiveSfuAddr
+              ? `房间由自建服务器创建，使用加密中继 ${effectiveSfuAddr}`
+              : "请先登录已启用加密中继的自建服务器，再创建房间。已有邀请码可以直接加入。"}
+          </div>
         )}
 
         {validation && <p className="field-error">{validation}</p>}

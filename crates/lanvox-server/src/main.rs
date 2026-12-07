@@ -7,6 +7,7 @@ use std::{
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use lanvox_proto::{NetworkMode, RoomTicket};
+use lanvox_server::relay::RelayV2Server;
 use lanvox_server::{router, sfu::SfuRelayServer, ServerConfig, ServerState};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -43,6 +44,9 @@ impl From<CliMode> for NetworkMode {
 }
 
 #[derive(Debug, Subcommand)]
+// Parsed once at process startup; keeping clap's flat argument structure avoids
+// heap indirection for a short-lived command value outside the packet path.
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the account/room API, optionally with a bounded UDP media relay.
     Serve {
@@ -63,6 +67,11 @@ enum Commands {
         /// Registration is unauthenticated; restrict access using an overlay/firewall.
         #[arg(long, env = "LANVOX_SFU_BIND")]
         sfu_bind: Option<SocketAddr>,
+        /// Authenticated LVSF v2 userspace listener; distinct from legacy v1.
+        #[arg(long, env = "LANVOX_RELAY_V2_BIND")]
+        relay_v2_bind: Option<SocketAddr>,
+        #[arg(long, env = "LANVOX_RELAY_V2_ENDPOINT", default_value = "")]
+        relay_v2_endpoint: String,
         #[arg(long, env = "LANVOX_TOKEN_TTL_SECONDS", default_value_t = 3600)]
         token_ttl_seconds: u64,
         /// Additional allowed browser origins, separated by commas.
@@ -122,12 +131,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assist_tailscale_control_url,
             sfu_endpoint,
             sfu_bind,
+            relay_v2_bind,
+            relay_v2_endpoint,
             token_ttl_seconds,
             cors_allowed_origins,
             enable_easytier_relay,
             enable_media_sfu,
             max_stream_bitrate_kbps,
         } => {
+            if relay_v2_bind.is_some() == relay_v2_endpoint.is_empty()
+                || (relay_v2_bind.is_some() && relay_v2_bind == sfu_bind)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    "LVSF v2 requires both --relay-v2-bind and --relay-v2-endpoint, with a listener distinct from v1").into());
+            }
             let listener = TcpListener::bind(bind_addr).await?;
             let bound_address = listener.local_addr()?;
             let config = ServerConfig {
@@ -145,10 +162,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     String::new()
                 },
+                relay_v2_endpoint,
                 token_ttl: Duration::from_secs(token_ttl_seconds),
                 allowed_origins: cors_allowed_origins,
             };
             let state = ServerState::open(&data_dir, config).await?;
+            let mut relay_v2 = match relay_v2_bind {
+                Some(address) => {
+                    Some(RelayV2Server::bind(address, state.relay_v2_provisions()).await?)
+                }
+                None => None,
+            };
             let mut relay = if enable_media_sfu {
                 match sfu_bind {
                     Some(address) => {
@@ -168,6 +192,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(relay) = &mut relay {
                 relay.shutdown().await?;
             }
+            if let Some(relay) = &mut relay_v2 {
+                relay.shutdown().await?;
+            }
             result?;
             info!("LanVox server shut down cleanly");
         }
@@ -177,7 +204,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sfu_addr,
             bootstrap_peers,
         } => {
-            let mut ticket = RoomTicket::generate(mode.into(), name);
+            let mode: NetworkMode = mode.into();
+            if mode == NetworkMode::Docker {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    "Docker LVSF v2 requires a provisioned room: create it through the HTTP API or LanVox client; offline random invites cannot register with the relay").into());
+            }
+            let mut ticket = RoomTicket::generate(mode, name);
             ticket.sfu_addr = sfu_addr;
             ticket.bootstrap_peers = bootstrap_peers;
             println!("{}", ticket.to_uri()?);

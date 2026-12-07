@@ -1,5 +1,6 @@
 pub mod media;
 pub mod member_state;
+pub mod relay;
 pub mod signaling;
 pub mod ticket;
 
@@ -8,6 +9,13 @@ pub use member_state::{
     is_v2_packet, LocalMemberState, MemberChallenge, MemberCodecError, MemberIdentity,
     MemberMessage, MemberPacket, MemberStateEnvelope, MemberStreamState, MAX_MEMBER_DATAGRAM_BYTES,
     MEMBER_STATE_VERSION,
+};
+pub use relay::{
+    peek_relay_header, relay_peer_id, validate_relay_timestamp, RelayBody, RelayClientId,
+    RelayData, RelayDirection, RelayEpoch, RelayError, RelayHeader, RelayKeys, RelayKind,
+    RelayPacket, RelayPeer, RelayRejectCode, RelayReplayWindow, RelaySequenceSpace,
+    RELAY_FRAGMENT_BYTES, RELAY_HEADER_BYTES, RELAY_MAC_BYTES, RELAY_MAX_INNER_BYTES,
+    RELAY_MAX_OUTER_BYTES, RELAY_MAX_PEERS, RELAY_REPLAY_BITS, RELAY_VERSION,
 };
 pub use signaling::{PeerLinkMetrics, PeerMemberState, SignalingMessage, StreamMetadata};
 pub use ticket::{DerivedRoomKeys, NetworkMode, RoomTicket, TICKET_URI_PREFIX};

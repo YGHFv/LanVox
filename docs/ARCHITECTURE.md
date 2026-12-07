@@ -2,12 +2,14 @@
 
 > 去中心化 / 混合组网游戏语音与超低延迟屏幕共享软件（支持可选共存自建 Docker 账户与辅助组网服务端）
 
+> 本文同时保留产品路线图。实际实施状态见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。阶段 5 Docker 数据面为 LVSF v2 认证 packet relay，复用客户端之间的 pinned QUIC；IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。它不终止 QUIC，不实现 codec SFU、simulcast 或自动拓扑切换。部署、共享 PSK 信任边界及外网／手机验收限制见 [DOCKER-RELAY.md](DOCKER-RELAY.md)。
+
 ## 一、 项目定位、核心指标与非目标
 
 ### 1.1 产品定位
 LanVox 是一款面向 PC 游戏玩家的**去中心化 / 混合组网、超低延迟语音与高帧率屏幕共享桌面客户端**。项目采用**数据面组网内核与控制面服务端正交解耦**的设计：
-- **底层数据面组网内核（自由选择）**：EasyTier（国内 P2P 穿透极强、无 TUN、支持多路径聚合）、Tailscale（海外及复杂 NAT 生态成熟、无 TUN `tsnet`）或纯 Docker SFU 转发；
-- **可选共存的自建 Docker 协同服务端（可与 EasyTier / Tailscale 同时运行）**：作为私有服务器负责**账户身份体系、公会常驻房间大厅、辅助组网（自动下发私有中继/引导节点与房票交换）**，并在 P2P 打洞失败或多人高清观战上行不足时提供按需 SFU 媒体兜底。
+- **底层数据面组网内核（自由选择）**：EasyTier、无 TUN `tsnet` 或纯用户态 Docker LVSF v2 认证中继；具体可用入口与验证门槛以实施台账为准。
+- **可选共存的自建 Docker 协同服务端（可与 EasyTier / Tailscale 同时运行）**：负责**账户身份体系、常驻房间大厅、辅助组网与房票交换**，并可显式配置 v2 认证中继。P2P 失败后的自动 SFU 兜底属于后续路线图。
 
 既支持**零服务器免注册直连开黑**，也支持小队/公会部署一台轻量 Docker 容器获得账户同步、免贴邀请码大厅与稳定辅助组网，同时在日常小队场景继续享受 P2P 直连的零服务器带宽消耗。
 
@@ -90,15 +92,15 @@ LanVox 是一款面向 PC 游戏玩家的**去中心化 / 混合组网、超低�
                               v
 +------------------------------------------------------------------------------+
 |  数据面组网内核（Overlay Transport，可任选其一，默认纯用户态 No-TUN）              |
-|  [EasyTier (P2P 主力)]   |   [Tailscale (tsnet)]   |   [纯 Docker SFU 直连]   |
+|  [EasyTier (P2P 主力)]   |   [Tailscale (tsnet)]   |   [Docker v2 认证中继]   |
 +------------------------------------------------------------------------------+
 ```
 
 | 组网数据面内核 | 底层引擎 | 适用场景 | 与自建 Docker 共存时的协同增益 |
 |---|---|---|---|
-| **内核 A：EasyTier（主力）** | Rust `easytier-core` | 国内玩家首选。极强 NAT 穿透（支持对称型打洞、KCP/QUIC 多协议、多路径聚合）。 | 自动从 Docker 拉取房间票据并注入私有 EasyTier 中继地址（替代公共节点），小队 2~4 人照常 P2P 直连零服务器流量，打洞失败或多人观战时无缝切流 Docker SFU。 |
+| **内核 A：EasyTier（主力）** | Rust `easytier-core` | 国内 P2P 用户态组网，具体穿透能力需按网络环境验收。 | 可从 Docker 获取房票及私有 EasyTier 中继地址；打洞失败后的自动 Docker SFU 切流尚未实现。 |
 | **内核 B：Tailscale** | Go `tsnet` | 海外玩家、复杂企业级防火墙、已有 Tailnet/Headscale 的用户。 | 共享 Docker 账户身份与房间大厅，自动下发 Headscale/协调服务器配置与房间成员映射，免手工交换邀请码。 |
-| **内核 C：纯 Docker SFU 直连** | 自研 Rust 服务端 | 极端双层对称型 NAT、大型公会（>10 人高清观战）、追求最稳体验的团队。 | 客户端不启 P2P 虚拟网，直接通过 QUIC/UDP 连接同一台 Docker 服务端完成信令与 SFU 媒体分发。 |
+| **内核 C：Docker v2 认证中继** | Rust LVSF v2 服务端与用户态逻辑 socket | 显式部署可达 UDP 中继的房间；外网、手机与多人容量仍待验收。 | HTTP 先预置 Docker 房票；服务端验证来源和房间后单播 opaque UDP，客户端间继续建立 pinned QUIC。无 TUN，服务端不终止 QUIC，当前仍为 Mesh 连接关系。 |
 
 ### 3.3 统一网络抽象层（`NetworkAdapter` Trait）
 所有上层业务（信令、音视频传输）只面向抽象接口编程，屏蔽底层组网差异：
@@ -125,7 +127,10 @@ Payload 包含：
 - `secret`：主密钥（经 HKDF-SHA256 分别派生出虚拟网密钥与媒体 E2EE 密钥，不直接复用）
 - `bootstrap_peers`：引导节点列表（公共节点或用户自定义中继地址）
 - `host_pubkey`：房主 Ed25519 公钥（用于房间管理权验签）
-- `sfu_addr`：（可选）Docker SFU 服务器地址与证书指纹（Cert Pinning）
+- `sfu_addr`：（可选）中继地址；Docker LVSF v2 为显式配置的公开 `host:port` 或 `[IPv6]:port`。
+- `sfu_cert_sha256`：服务端证书要求；当前 v2 不终止 TLS，要求此字段为空，非空明确拒绝。客户端间 QUIC pin 与此字段分开处理。
+
+Docker 房票必须由配置 v2 的 HTTP 服务先创建并预置。客户端本地随机生成票据或离线 `invite --mode docker` 不能注册中继；后者明确返回错误。服务端只授权 endpoint 与当前 v2 配置精确匹配的持久化 Docker 票据，旧 v1 房票不自动迁移。
 
 ---
 
@@ -139,7 +144,7 @@ Payload 包含：
 1. **底层拓扑直读（Peer Discovery）**：
    - 模式 A：直接订阅 `easytier-core` 内部路由表变更事件，毫秒级感知对端节点上下线。
    - 模式 B：监听 `tsnet` 的 `LocalClient.WatchIPNBus` 节点状态流。
-   - 模式 C：由 Docker 信令服务端通过 QUIC 控制流实时推送成员列表。
+   - 模式 C：由 LVSF v2 服务端通过认证 UDP 成员快照提供虚拟地址映射，每页最多 32 个、最多两页，完整后原子安装。客户端间通过已有 UDP 挑战和 QUIC 路径同步成员自有状态，服务端不终止 QUIC。
 2. **控制面通信（Control Plane）**：
    - 发现新节点后建立 **QUIC 长连接**（TLS 1.3 + 自签证书指纹校验 + Ed25519 身份签名）。
    - 控制信令走 **QUIC Reliable Stream**，承载昵称/头像、麦克风状态、推流元数据与链路探测指标。
@@ -216,13 +221,27 @@ Payload 包含：
 ### 6.4 动态拓扑切换（破解家宽上行瓶颈）
 1. **Tier 1：纯 Mesh 直连**（观战人数 ≤ 3 且推流端上行余量充足）。
 2. **Tier 2：SuperNode 超级节点转发**（无服务器且观战人数 ≥ 4 或推流端上行拥塞）：根据 `Score = 0.5*上行余量 + 0.3*(1/平均RTT) + 0.2*丢包稳定度` 选举网络最优成员做纯内存包转发（不重编码，CPU < 1%）。
-3. **Tier 3：Docker SFU + Simulcast 双流**（模式 C）：推流端推 1 路（或 1080p60 + 720p30 双层），SFU 按各观战者带宽独立选层分发，弱网观战者不拖累全房画质。
+3. **Tier 3：Docker SFU + Simulcast 双流（后续目标）**：推流端推 1 路（或 1080p60 + 720p30 双层），SFU 按各观战者带宽独立选层分发。当前阶段 5 仅实现按目的成员单播的认证 packet relay，不做媒体选层、共享转发或自动切流。
 
 ---
 
 ## 七、 Docker 自建协同服务端设计（账户 + 辅助组网 + 按需 SFU）
 
-服务端为 Rust 单二进制文件（镜像 < 25MB），采用 SQLite 嵌入式存储实现零外部依赖一键启动，内置四大协同模块，**可与 EasyTier / Tailscale 无缝共存**：
+当前服务端为 Rust 单二进制，HTTP 状态持久化到 `state.json`，可与 EasyTier / Tailscale 共用账户及房间控制面。基础 Compose 默认仅启用 HTTP；`deploy/docker-compose.relay.yml` 为 v2 UDP 中继提供显式 opt-in 配置。启动时须配对 `--relay-v2-bind` 与 `--relay-v2-endpoint`，不能与旧 v1 共用 UDP 监听。实际镜像体积和部署时间需测量。
+
+### 7.1 阶段 5 当前数据面
+
+- HTTP 持久化 Docker 房票后发布预置授权；未知房间及错误凭据的 UDP 请求不能创建房间。最多 256 个预置房间，每房在线客户端受 64 与房间容量的共同限制。
+- 一条实际 UDP 连接复用逻辑 19443（客户端 QUIC）及 19444（无媒体成员同步）；不支持 port 0 或其他自定义逻辑端口。内层最多 1200 字节，外层最多 1232 字节，必要时拆为两个独立认证片段。
+- 独立 HKDF/HMAC 域、5 秒 source cookie、30 秒时间戳容差、控制／数据独立 4096 位乱序窗口、60,001 毫秒退役 nonce 及有界队列。重复确认不重置重放状态，房间移除／凭据轮换及 listener 新 epoch 使旧授权失效。
+- IPv4／IPv6 是实际中继 socket 的地址族，虚拟 IPv4 不写入系统网络。DNS 尚无跨地址族真实握手回退；NAT、IP 或来源端口变更要求显式重新入房。真实外网与手机未验收。
+- 服务端持有房票共享 PSK，可伪造同房认证材料；当前没有抵抗恶意持 PSK 服务端的独立身份保证。v2 不消费服务端 TLS pin，非空 `sfu_cert_sha256` 明确拒绝。内层继续沿用现有客户端 pinned QUIC 与成员挑战边界。
+
+IPv4/IPv6 本机双 engine 音视频门槛已通过。协议、配置、超时和信任边界的完整说明见 [DOCKER-RELAY.md](DOCKER-RELAY.md)。
+
+### 7.2 控制面能力与后续 SFU 目标
+
+下列保留为协同模块设计；其中按需 codec SFU、自动接管与相关性能目标尚未实现，不能以阶段 5 packet relay 代替：
 
 1. **轻量账户与权限中心（Account Service）**：
    - 支持注册码控制/开放注册、Argon2id 密码哈希、短期 Access Token + 设备 Ed25519 公钥绑定；
@@ -238,13 +257,13 @@ Payload 包含：
    - 高性能 UDP/QUIC 媒体 SFU（NACK 缓存 + Simulcast 选层），在 P2P 无法打通或观战人数过多时自动接管；
    - CLI 邀请码签发（`lanvox-server invite`）与 `/healthz` + Prometheus 指标。
 
-部署配置详见 `deploy/docker-compose.yml` 与 `deploy/Dockerfile`。
+部署配置见 `deploy/docker-compose.yml`、`deploy/docker-compose.relay.yml` 与 `deploy/Dockerfile`。旧 LVSF v1 保留在独立可选 listener，注册未经 v2 房票认证，不应暴露到不可信网络；v1／v2 不嗅探、不自动降级。
 
 ---
 
 ## 八、 安全、隐私与反作弊兼容性设计
 
-1. **双层加密**：传输层加密（EasyTier / Tailscale WireGuard / QUIC TLS 1.3）+ 应用层媒体 E2EE（经由第三方中继/SFU 时仅包头明文，音视频 Payload 由房间派生密钥 AEAD 加密）。
+1. **加密边界**：当前 Docker v2 外层 HMAC 认证完整数据报但不提供加密；音视频由客户端间 QUIC TLS 保护，服务端不终止该连接。房间共享 PSK 的持有者包括预置服务端，不能据此承诺抵抗其身份冒充。独立应用层媒体 E2EE 仍需后续实现和验收，不能把外层 HMAC 当作 AEAD。
 2. **无 TUN 零暴露 + TUN 严格白名单**：默认无 TUN 零宿主机端口暴露；手动开启游戏联机 TUN 时，启用 WFP 会话级入站白名单（默认全拒绝，硬阻断 135/139/445/3389/5985，仅放行勾选的游戏端口），并使用冷门网段（`10.144.0.0/16`）规避代理/VPN 冲突。
 3. **反作弊红线**：严禁未签名 DX/Vulkan DLL Hook 注入。游戏内悬浮窗采用**纯外部透明鼠标穿透置顶窗口**（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），完美兼容现代无边框全屏游戏，零封号风险。
 
@@ -262,6 +281,8 @@ Payload 包含：
 ---
 
 ## 十、 分阶段落地路线图
+
+下表为产品目标；阶段 5 packet relay 不等于 Phase 3 中 codec SFU、simulcast 或自动拓扑完成。当前执行证据与未验收项统一见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。
 
 | 阶段 | 周期 | 核心交付 | 验收标准（DoD） |
 |---|---|---|---|

@@ -28,7 +28,7 @@
 
 - Phase 1：跨运营商秒连与小于 80ms 双端语音尚需真实设备证据。
 - Phase 2：WGC、HDR 色调映射、NVENC/AMF/QSV、GPU 硬解尚未实现。Windows 独立观看增加 GDI CPU 子窗口，主窗口/Android 仍为 JPEG IPC/Canvas；所有路径均不可宣称零拷贝。进程内录、端到端小于 50ms、游戏掉帧指标需分别实现/测量。
-- Phase 3：拓扑当前只给推荐，媒体仍 Mesh；Docker 服务端 LVSF 与客户端 QUIC 未互通，生产纯 Docker 模式明确拒绝且保留原健康房间。tsnet 控制与二进制 UDP bridge 已实现，需显式启动授权；Android helper 未集成，Tailnet/DERP/ACL 待验收。SFU 证书 pin、真正切流与 simulcast 尚未接通。TUN+WFP 尚不支持。1 推 6 看与部署时限需要环境测试。
+- Phase 3：拓扑当前只给推荐，媒体仍 Mesh；阶段 5 已实现 Docker LVSF v2 认证 packet relay，复用客户端间 QUIC，IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。v2 不终止 TLS，明确拒绝非空 `sfu_cert_sha256`；codec SFU、自动切流与 simulcast 仍未接通。tsnet 控制与二进制 UDP bridge 已实现，需显式启动授权；Android helper 未集成，Tailnet/DERP/ACL 待验收。TUN+WFP 尚不支持。1 推 6 看与部署时限需要环境测试。
 - Phase 4：全局 PTT、透明悬浮、DeepFilterNet3 真实后端和 macOS/Linux 完整客户端尚需逐项核实；不得把枚举或接口当成功能完成。
 - `DESKTOP-EXPERIENCE.md`：窗口/缓存/观看模式已有实现；配置管理本阶段补齐。多屏热拔插/DPI、硬件媒体管线及双真机列入专门门槛。
 - `ANDROID.md`：已有权限/麦克风前台服务与可重复应用的原生插件；网络切换、权限撤销、后台恢复及签名安装必须保留真机验收边界。
@@ -119,10 +119,31 @@
 
 上述是本机合成与回环门槛。真实 Windows↔Android、跨运营商 IPv6、多屏热拔插、弱网和长时间性能仍待设备验收，不把它们标成已完成。
 
+## 阶段 5：Docker LVSF v2 认证中继（本机门槛通过）
+
+已实现共享有界二进制协议、独立 HKDF/HMAC 域、来源 cookie、双序列乱序窗口、HTTP 房票预置、虚拟地址成员快照及两个逻辑 socket 上的用户态中继。客户端复用 pinned QUIC、无媒体成员同步和既有音视频管线；服务端不终止 QUIC，不解码媒体。部署与精确信任边界见 [DOCKER-RELAY.md](DOCKER-RELAY.md)。
+
+真实双 engine IPv4/IPv6 回环门槛通过后，生产适配器入口已开放。`sfu_cert_sha256` 为 `None`，非空明确拒绝；不把未消费的服务端证书字段写为 pin 已实施。持 PSK 的服务端可伪造同房认证状态，未增加抵抗恶意服务端的独立成员身份保证。客户端不能随机生成 Docker 房票后直接组网，需先由配置 v2 的 HTTP 服务创建并预置。默认 Compose 控制面不变，使用显式 relay overlay 开启 UDP。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 根工作区 | `cargo test --workspace --locked -- --test-threads=1`：321 通过、2 忽略；其中 core 73、net 57、proto 12、server 20、HTTP 32、transport 15、audio 28、video 84；`relay-workspace.log` |
+| 真实中继链路 | IPv4/IPv6 各两 engine：无声卡 presence、pinned QUIC 双向音频、真实编码/解码逐像素视频、停止旧包拒绝和 Leave 收敛；`relay-engines-final.log`，也包含于上述全量 |
+| 服务端生产进程 | 全量之后新增两个 CLI 用例，4 项 `serve_binary_` 定向通过：v2 配对启动并发布 health/session/持久房票，缺一参数拒绝且不创建状态；`relay-server-cli.log`。不累加成未经执行的 323 项全量 |
+| 桌面与前端 | Tauri 39 测试通过，独立工作区严格 all-targets Clippy 通过；前端生产构建与 18 项 Playwright 通过（2 workers），含 HTTP 预置后精确房票 join、预置失败不启动媒体；`relay-desktop.log`、`relay-desktop-clippy.log`、`relay-frontend-final.log` |
+| 严格 lint | 根工作区 `--workspace --all-targets --locked -- -D warnings` 通过；`relay-clippy-gate.log`。最后新增 CLI 测试的 lint 另见 `relay-clippy-complete.log` |
+| Android 与格式 | ARM64 Tauri Rust `cargo check --target aarch64-linux-android --locked` 通过，`relay-android.log`；两个工作区 fmt/diff-check 通过。Kotlin 和 Go 未变，沿用既有证据；未安装或操作手机 |
+| IPv6 与手机边界 | 代码支持真实 IPv6 endpoint 与 AAAA；DNS 尚无跨地址族握手回退，NAT／来源变化需重入。真实外网、手机和容器部署未验收 |
+| 归档与提交 | 本地 `.packaging/archives/20261208-docker-relay/` 保存阶段源码、补丁、SHA256 与成功及失败日志；普通推送结果以该目录 `push.json` 为准，仅提交源码/测试/锁文件/部署清单/文档 |
+
+集中验证复现并修复退出竞态：原先 Leave 仅入队后 yield 就关闭，远端只能等 15 秒回收。现最多等待 200ms 本机 UDP 发送反馈，然后关闭并等待 worker，取消仍清理。切房预接入由 RAII 覆盖，失联清房间/共享权限且旧事件不能恢复状态。首次测试的非 Send 异步观察改为 LocalSet；服务端测试的新 cookie 交换重置 Join epoch；前端历史手填 SFU 用例改为服务器预置中继流程。严格 lint 的等价表达式整理已完成，失败日志一并保留。
+
+codec SFU、simulcast、自动回落、多人大带宽与外网真机矩阵仍保留为后续任务。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
-2. **Docker 媒体协议接通**：选择一致的认证 QUIC 或 LVSF 端到端协议，真正消费 SFU pin；完成客户端—服务端媒体集成后再开放纯 Docker 和自动回落。
+2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
 3. **实际拓扑与带宽反馈**：推荐与已选路径分离，实施 SuperNode/SFU 发送转发、断线回退、GCC 反馈入编码/采集；当前安全码率 setter 及跳帧回归不等于 GCC 闭环。
 4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。
 5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。

@@ -1,4 +1,5 @@
 pub mod adapters;
+mod docker;
 #[cfg(feature = "easytier-core")]
 mod easytier;
 #[cfg(feature = "easytier-core")]
