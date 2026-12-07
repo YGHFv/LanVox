@@ -63,4 +63,13 @@ pub enum SignalingMessage {
     AssignRelayNode {
         relay_peer_id: Option<String>,
     },
+    /// Application-level RTT probe; the receiver echoes the timestamp unchanged.
+    Ping {
+        seq: u64,
+        sent_at_ms: u64,
+    },
+    Pong {
+        seq: u64,
+        echoed_at_ms: u64,
+    },
 }

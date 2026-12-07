@@ -6,10 +6,12 @@ license.workspace = true
 
 [features]
 default = ["easytier-core"]
-easytier-core = ["dep:easytier", "dep:socket2"]
+easytier-core = ["dep:easytier", "dep:socket2", "dep:boringtun", "dep:pnet_packet"]
 
 [dependencies]
 async-trait.workspace = true
+boringtun = { package = "boringtun-easytier", version = "0.6.1", optional = true, default-features = false }
+pnet_packet = { version = "0.35", optional = true }
 # Pin the launcher API: later 2.x releases are not API-compatible with 2.0.3.
 # 2.0.3's no-feature NicCtx stub does not compile; enabling tun fixes its types,
 # but runtime flags.no_tun remains true and no Wintun device/DLL is loaded.

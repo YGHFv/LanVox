@@ -6,6 +6,11 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+ciborium.workspace = true
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = "0.11.3"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+sha2.workspace = true
 lanvox-net.workspace = true
 lanvox-proto.workspace = true
 serde.workspace = true

@@ -1,6 +1,10 @@
 pub mod adapters;
 #[cfg(feature = "easytier-core")]
 mod easytier;
+#[cfg(feature = "easytier-core")]
+mod easytier_datagram;
+#[cfg(feature = "easytier-core")]
+pub use easytier_datagram::OVERLAY_DATAGRAM_MTU;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -39,6 +43,8 @@ pub enum TunnelPrivilegeMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalEndpoint {
     pub peer_id: String,
+    /// Address usable by bind_datagram_socket/QUIC. EasyTier uses a stable VPN
+    /// portal client /32, not the separate primary DHCP IP in running_info.
     pub virtual_addr: SocketAddr,
     pub mode: NetworkMode,
     pub privilege_mode: TunnelPrivilegeMode,

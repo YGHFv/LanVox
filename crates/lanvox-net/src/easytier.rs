@@ -3,8 +3,11 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::easytier_datagram::DatagramBridge;
 use async_trait::async_trait;
-use easytier::common::config::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader};
+use easytier::common::config::{
+    ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader, VpnPortalConfig,
+};
 use easytier::launcher::{NetworkInstance, NetworkInstanceRunningInfo};
 use easytier::proto::cli::PeerInfo;
 use easytier::utils::PeerRoutePair;
@@ -33,10 +36,14 @@ struct CachedState {
 struct Session {
     stop: mpsc::Sender<()>,
     task: Option<JoinHandle<()>>,
+    bridge: Option<Arc<DatagramBridge>>,
 }
 
 impl Session {
     async fn shutdown(mut self) -> Result<(), NetError> {
+        if let Some(bridge) = &self.bridge {
+            bridge.close();
+        }
         let _ = self.stop.send(());
         if let Some(task) = self.task.take() {
             task.await
@@ -48,6 +55,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(bridge) = &self.bridge {
+            bridge.close();
+        }
         let _ = self.stop.send(());
     }
 }
@@ -112,6 +122,17 @@ impl EasyTierAdapter {
                 .map_err(|e| NetError::Backend(format!("invalid IPv4: {e}")))?,
         ));
         config.set_dhcp(true);
+        // The public WireGuard VPN portal advertises this stable client /32.
+        // Keep it separate from the primary DHCP subnet (10.144/16).
+        let client_ip = Ipv4Addr::new(172, 16 + bytes[13] % 16, bytes[14], bytes[15]);
+        // The launcher cannot report a port-0 VPN portal's actual port. Ask the OS
+        // for an ephemeral loopback port, then release it before launcher startup.
+        // A rare bind race is a startup error, never a localhost media fallback.
+        let reservation = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        config.set_vpn_portal_config(VpnPortalConfig {
+            client_cidr: format!("{client_ip}/32").parse().unwrap(),
+            wireguard_listen: reservation.local_addr()?,
+        });
         let mut flags = config.get_flags();
         flags.no_tun = true;
         flags.dev_name.clear();
@@ -151,7 +172,11 @@ impl EasyTierAdapter {
         Ok(config)
     }
 
-    fn endpoint(info: &NetworkInstanceRunningInfo, instance_id: &str) -> Option<LocalEndpoint> {
+    fn endpoint(
+        info: &NetworkInstanceRunningInfo,
+        instance_id: &str,
+        datagram_ip: Ipv4Addr,
+    ) -> Option<LocalEndpoint> {
         let ip: Ipv4Addr = info
             .my_node_info
             .virtual_ipv4
@@ -183,10 +208,18 @@ impl EasyTierAdapter {
         {
             return None;
         }
+        if !info
+            .my_node_info
+            .vpn_portal_cfg
+            .as_deref()
+            .is_some_and(|cfg| cfg.contains("[Interface]"))
+        {
+            return None;
+        }
         Some(LocalEndpoint {
             // Use EasyTier's instance UUID, also advertised in remote Route.inst_id.
             peer_id: instance_id.to_owned(),
-            virtual_addr: SocketAddr::from((ip, MEDIA_PORT)),
+            virtual_addr: SocketAddr::from((datagram_ip, MEDIA_PORT)),
             mode: NetworkMode::EasyTier,
             privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
             listen_urls,
@@ -198,7 +231,17 @@ impl EasyTierAdapter {
             .iter()
             .filter_map(|pair| {
                 let route = &pair.route;
-                let ip: Ipv4Addr = route.ipv4_addr.as_ref()?.address?.into();
+                let primary: Ipv4Addr = route.ipv4_addr.as_ref()?.address?.into();
+                let ip = route
+                    .proxy_cidrs
+                    .iter()
+                    .find_map(|cidr| {
+                        // cidr 0.2's Display omits /32 for host routes.
+                        let (address, prefix) = cidr.split_once('/').unwrap_or((cidr, "32"));
+                        let ip: Ipv4Addr = address.parse().ok()?;
+                        (prefix == "32").then_some(ip)
+                    })
+                    .unwrap_or(primary);
                 if ip.is_unspecified() || route.cost <= 0 {
                     return None;
                 }
@@ -277,6 +320,11 @@ impl EasyTierAdapter {
         ready: oneshot::Sender<Result<LocalEndpoint, NetError>>,
     ) {
         let instance_id = config.get_id().to_string();
+        let datagram_ip = config
+            .get_vpn_portal_config()
+            .unwrap()
+            .client_cidr
+            .first_address();
         let mut instance = NetworkInstance::new(config);
         let mut ready = Some(ready);
         let started = Instant::now();
@@ -285,15 +333,18 @@ impl EasyTierAdapter {
                 .start()
                 .map_err(|e| NetError::Backend(format!("EasyTier start failed: {e}")))?;
             loop {
-                if let Some(info) = instance.get_running_info() {
+                if let Some(mut info) = instance.get_running_info() {
                     if let Some(error) = &info.error_msg {
                         return Err(NetError::Backend(format!("EasyTier: {error}")));
                     }
                     if !info.running {
                         return Err(NetError::Backend("EasyTier exited unexpectedly".into()));
                     }
-                    let endpoint = Self::endpoint(&info, &instance_id);
+                    let endpoint = Self::endpoint(&info, &instance_id, datagram_ip);
                     let peers = Self::map_peers(&info.peer_route_pairs, &info.peers);
+                    // The launcher includes a ready-to-import WG client config
+                    // with a private key. Never expose it through diagnostics.
+                    info.my_node_info.vpn_portal_cfg = None;
                     {
                         let mut cache = state.write().unwrap();
                         cache.endpoint = endpoint.clone();
@@ -368,23 +419,36 @@ impl NetworkAdapter for EasyTierAdapter {
         let (ready_tx, ready_rx) = oneshot::channel();
         let state = self.state.clone();
         let events = self.events_tx.clone();
+        let watcher_config = config.clone();
         let task = tokio::task::spawn_blocking(move || {
-            Self::watch(config, state, events, stop_rx, ready_tx)
+            Self::watch(watcher_config, state, events, stop_rx, ready_tx)
         });
-        *session = Some(Session {
+        // Keep startup ownership local until both launcher and bridge are ready.
+        // Cancellation drops this guard and stops the watcher rather than leaving
+        // a half-connected session stored in the adapter.
+        let mut pending = Session {
             stop,
             task: Some(task),
-        });
-        match ready_rx.await.unwrap_or_else(|_| {
-            Err(NetError::Backend(
-                "EasyTier watcher stopped before startup".into(),
-            ))
-        }) {
-            Ok(endpoint) => Ok(endpoint),
+            bridge: None,
+        };
+        let result = async {
+            let endpoint = ready_rx.await.unwrap_or_else(|_| {
+                Err(NetError::Backend(
+                    "EasyTier watcher stopped before startup".into(),
+                ))
+            })?;
+            let bridge = DatagramBridge::connect(&config).await?;
+            Ok::<_, NetError>((endpoint, bridge))
+        }
+        .await;
+        match result {
+            Ok((endpoint, bridge)) => {
+                pending.bridge = Some(bridge);
+                *session = Some(pending);
+                Ok(endpoint)
+            }
             Err(error) => {
-                if let Some(failed) = session.take() {
-                    failed.shutdown().await?;
-                }
+                pending.shutdown().await?;
                 Err(error)
             }
         }
@@ -412,14 +476,14 @@ impl NetworkAdapter for EasyTierAdapter {
 
     async fn bind_datagram_socket(
         &self,
-        _local_port: u16,
+        local_port: u16,
     ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
-        if self.state.read().unwrap().endpoint.is_none() {
-            return Err(NetError::NotConnected);
-        }
-        // NetworkInstance 2.0.3 exposes topology but not a userspace UDP socket API.
-        // A loopback UDP socket cannot reach this overlay; never present one as if it could.
-        Err(NetError::Backend("EasyTier 2.0.3 NetworkInstance does not expose userspace UDP sockets; a packet-stack bridge is required for overlay media".into()))
+        let session = self.session.lock().await;
+        session
+            .as_ref()
+            .and_then(|s| s.bridge.as_ref())
+            .ok_or(NetError::NotConnected)?
+            .bind(local_port)
     }
 }
 
@@ -538,6 +602,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn maps_bare_and_explicit_portal_host_routes() {
+        for host_route in ["172.18.1.2", "172.18.1.2/32"] {
+            let pairs = [PeerRoutePair {
+                route: Route {
+                    peer_id: 2,
+                    inst_id: "remote".into(),
+                    ipv4_addr: Some("10.144.0.2/16".parse().unwrap()),
+                    proxy_cidrs: vec!["192.168.0.0/24".into(), host_route.into()],
+                    next_hop_peer_id: 2,
+                    cost: 1,
+                    ..Default::default()
+                },
+                peer: None,
+            }];
+            assert_eq!(
+                EasyTierAdapter::map_peers(&pairs, &[])["remote"].virtual_addr,
+                "172.18.1.2:19443".parse().unwrap()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn real_no_tun_instances_connect_poll_and_shutdown() {
         let host = EasyTierAdapter::default();
@@ -554,8 +640,13 @@ mod tests {
         assert!(info.running);
         assert!(info.error_msg.is_none());
         assert!(info.dev_name.is_empty());
+        assert!(
+            info.my_node_info.vpn_portal_cfg.is_none(),
+            "portal private keys are redacted"
+        );
         assert_eq!(endpoint.privilege_mode, TunnelPrivilegeMode::UserspaceNoTun);
-        assert_eq!(
+        assert!(endpoint.virtual_addr.ip().is_ipv4());
+        assert_ne!(
             endpoint.virtual_addr.ip().to_string(),
             info.my_node_info.virtual_ipv4.split('/').next().unwrap()
         );
@@ -599,10 +690,76 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p.peer_id == client_endpoint.peer_id));
-        assert!(
-            host.bind_datagram_socket(0).await.is_err(),
-            "must not pretend loopback UDP is overlay UDP"
-        );
+        let socket = host.bind_datagram_socket(MEDIA_PORT).await.unwrap();
+        let remote = client.bind_datagram_socket(MEDIA_PORT).await.unwrap();
+        assert_eq!(socket.local_addr().unwrap(), endpoint.virtual_addr);
+        assert_eq!(remote.local_addr().unwrap(), client_endpoint.virtual_addr);
+        assert!(host.bind_datagram_socket(MEDIA_PORT).await.is_err());
+        let ephemeral = host.bind_datagram_socket(0).await.unwrap();
+        assert_ne!(ephemeral.local_addr().unwrap().port(), MEDIA_PORT);
+        assert_eq!(joined.virtual_addr, remote.local_addr().unwrap());
+        // OSPF must advertise both portal /32 routes before the bidirectional exchange.
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let peers = client.peer_snapshot().await.unwrap();
+                let host_ready = host
+                    .peer_snapshot()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.virtual_addr == client_endpoint.virtual_addr);
+                if host_ready
+                    && peers
+                        .iter()
+                        .any(|p| p.virtual_addr == endpoint.virtual_addr)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        socket
+            .send_to(b"real overlay UDP", remote.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1200];
+        let (n, from) = timeout(Duration::from_secs(10), remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"real overlay UDP");
+        assert_eq!(from, endpoint.virtual_addr);
+        remote.send_to(b"overlay reply", from).await.unwrap();
+        let (n, from) = timeout(Duration::from_secs(10), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"overlay reply");
+        assert_eq!(from, client_endpoint.virtual_addr);
+        assert!(socket.send_to(&[0u8; 1201], from).await.is_err());
+        assert!(socket
+            .send_to(b"bad target", "[::1]:19443".parse().unwrap())
+            .await
+            .is_err());
+        assert!(socket
+            .send_to(b"bad port", SocketAddr::new(from.ip(), 0))
+            .await
+            .is_err());
+        socket.send_to(&[42u8; 1200], from).await.unwrap();
+        let (n, source) = timeout(Duration::from_secs(10), remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 1200);
+        assert_eq!(buf, [42u8; 1200]);
+        assert_eq!(source, endpoint.virtual_addr);
+        let waiting_receive = tokio::spawn({
+            let remote = remote.clone();
+            async move { remote.recv_from(&mut [0u8; 32]).await }
+        });
+        tokio::task::yield_now().await;
         timeout(Duration::from_secs(15), client.disconnect())
             .await
             .unwrap()
@@ -618,6 +775,16 @@ mod tests {
         })
         .await
         .expect("host observes live peer departure");
+        assert!(timeout(Duration::from_secs(1), waiting_receive)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(remote.local_addr().is_err());
+        assert!(remote
+            .send_to(b"closed", endpoint.virtual_addr)
+            .await
+            .is_err());
         timeout(Duration::from_secs(15), host.disconnect())
             .await
             .unwrap()

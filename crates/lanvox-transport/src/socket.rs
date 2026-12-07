@@ -1,0 +1,371 @@
+//! Poll-based Quinn I/O over any LanVox async datagram backend. No OS socket
+//! downcast is needed. Bounded pumps preserve UDP loss/backpressure semantics.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
+
+use bytes::Bytes;
+use lanvox_net::{AsyncDatagramSocket, NetError};
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+pub(crate) const UDP_MTU: usize = 1200;
+const CAPACITY: usize = 256;
+type WriteWaiter = Mutex<Option<Waker>>;
+
+struct Datagram {
+    data: Bytes,
+    address: SocketAddr,
+}
+
+#[derive(Default)]
+struct Queues {
+    outgoing: VecDeque<Datagram>,
+    incoming: VecDeque<Datagram>,
+    read_waker: Option<Waker>,
+    write_waiters: Vec<Weak<WriteWaiter>>,
+    error: Option<(io::ErrorKind, String)>,
+}
+
+impl Queues {
+    fn check(&self) -> io::Result<()> {
+        match &self.error {
+            Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn wake_writers(&mut self) {
+        self.write_waiters.retain(|weak| {
+            if let Some(waiter) = weak.upgrade() {
+                if let Some(waker) = waiter.lock().unwrap().take() {
+                    waker.wake();
+                }
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn fail(&mut self, error: io::Error) {
+        self.error = Some((error.kind(), error.to_string()));
+        if let Some(waker) = self.read_waker.take() {
+            waker.wake();
+        }
+        self.wake_writers();
+    }
+}
+
+pub(crate) struct DatagramIo {
+    local: SocketAddr,
+    queues: Arc<Mutex<Queues>>,
+    send_ready: Arc<Notify>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl fmt::Debug for DatagramIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatagramIo")
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DatagramIo {
+    pub(crate) fn new(socket: Arc<dyn AsyncDatagramSocket>) -> io::Result<Arc<Self>> {
+        let local = socket.local_addr().map_err(net_io)?;
+        let queues = Arc::new(Mutex::new(Queues::default()));
+        let send_ready = Arc::new(Notify::new());
+        let recv_task = {
+            let socket = socket.clone();
+            let queues = queues.clone();
+            tokio::spawn(async move {
+                // Oversized input must not be truncated into a valid QUIC packet.
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match socket.recv_from(&mut buf).await {
+                        Ok((n, address)) if n <= UDP_MTU => {
+                            let mut queues = queues.lock().unwrap();
+                            if queues.incoming.len() < CAPACITY {
+                                queues.incoming.push_back(Datagram {
+                                    data: Bytes::copy_from_slice(&buf[..n]),
+                                    address,
+                                });
+                                if let Some(waker) = queues.read_waker.take() {
+                                    waker.wake();
+                                }
+                            }
+                        }
+                        Ok(_) => {} // Unreliable datagrams can be dropped.
+                        Err(error) => {
+                            queues.lock().unwrap().fail(net_io(error));
+                            break;
+                        }
+                    }
+                }
+            })
+        };
+        let send_task = {
+            let queues = queues.clone();
+            let ready = send_ready.clone();
+            tokio::spawn(async move {
+                loop {
+                    // Notify retains a permit when enqueue races the empty check.
+                    ready.notified().await;
+                    loop {
+                        let packet = {
+                            let mut queues = queues.lock().unwrap();
+                            let packet = queues.outgoing.pop_front();
+                            if packet.is_some() {
+                                queues.wake_writers();
+                            }
+                            packet
+                        };
+                        let Some(packet) = packet else {
+                            break;
+                        };
+                        match socket.send_to(&packet.data, packet.address).await {
+                            Ok(n) if n == packet.data.len() => {}
+                            Ok(_) => {
+                                queues.lock().unwrap().fail(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "partial UDP send",
+                                ));
+                                return;
+                            }
+                            Err(error) => {
+                                queues.lock().unwrap().fail(net_io(error));
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        Ok(Arc::new(Self {
+            local,
+            queues,
+            send_ready,
+            tasks: vec![recv_task, send_task],
+        }))
+    }
+}
+
+impl Drop for DatagramIo {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl AsyncUdpSocket for DatagramIo {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let waiter = Arc::new(Mutex::new(None));
+        self.queues
+            .lock()
+            .unwrap()
+            .write_waiters
+            .push(Arc::downgrade(&waiter));
+        Box::pin(WritePoller {
+            socket: self,
+            waiter,
+        })
+    }
+
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        if transmit.segment_size.is_some() || transmit.contents.len() > UDP_MTU {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC UDP payload exceeds 1200 bytes or uses GSO",
+            ));
+        }
+        let mut queues = self.queues.lock().unwrap();
+        queues.check()?;
+        if queues.outgoing.len() == CAPACITY {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        queues.outgoing.push_back(Datagram {
+            data: Bytes::copy_from_slice(transmit.contents),
+            address: transmit.destination,
+        });
+        drop(queues);
+        self.send_ready.notify_one();
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut queues = self.queues.lock().unwrap();
+        if let Err(error) = queues.check() {
+            return Poll::Ready(Err(error));
+        }
+        if bufs.is_empty() || meta.is_empty() {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        if let Some(packet) = queues.incoming.pop_front() {
+            if packet.data.len() > bufs[0].len() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "short QUIC receive buffer",
+                )));
+            }
+            bufs[0][..packet.data.len()].copy_from_slice(&packet.data);
+            meta[0] = RecvMeta {
+                addr: packet.address,
+                len: packet.data.len(),
+                stride: packet.data.len(),
+                ecn: None,
+                dst_ip: Some(self.local.ip()),
+            };
+            Poll::Ready(Ok(1))
+        } else {
+            queues.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+}
+
+struct WritePoller {
+    socket: Arc<DatagramIo>,
+    waiter: Arc<WriteWaiter>,
+}
+
+impl fmt::Debug for WritePoller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WritePoller")
+    }
+}
+
+impl UdpPoller for WritePoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Check and register under the same lock used by the consumer: no lost wake.
+        let queues = self.socket.queues.lock().unwrap();
+        if let Err(error) = queues.check() {
+            return Poll::Ready(Err(error));
+        }
+        if queues.outgoing.len() < CAPACITY {
+            return Poll::Ready(Ok(()));
+        }
+        *self.waiter.lock().unwrap() = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+fn net_io(error: NetError) -> io::Error {
+    match error {
+        NetError::Io(error) => error,
+        NetError::NotConnected => io::Error::new(io::ErrorKind::NotConnected, error),
+        other => io::Error::other(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lanvox_net::adapters::StdUdpDatagramSocket;
+    use std::future::poll_fn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_socket_pumps_wake_independent_pollers_and_release_backend() {
+        let backend = Arc::new(
+            StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+        );
+        let weak = Arc::downgrade(&backend);
+        let io = DatagramIo::new(backend.clone()).unwrap();
+        drop(backend);
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let transmit = Transmit {
+            destination: target.local_addr().unwrap(),
+            ecn: None,
+            contents: b"pump",
+            segment_size: None,
+            src_ip: None,
+        };
+        // No await: the current-thread runtime cannot drain the bounded queue yet.
+        for _ in 0..CAPACITY {
+            io.try_send(&transmit).unwrap();
+        }
+        assert_eq!(
+            io.try_send(&transmit).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut first = io.clone().create_io_poller();
+        let mut second = io.clone().create_io_poller();
+        assert!(first.as_mut().poll_writable(&mut cx).is_pending());
+        assert!(second.as_mut().poll_writable(&mut cx).is_pending());
+        tokio::task::yield_now().await;
+        assert!(count.0.load(Ordering::Relaxed) >= 2);
+        assert!(matches!(
+            first.as_mut().poll_writable(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            second.as_mut().poll_writable(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let oversized = [0u8; UDP_MTU + 1];
+        assert!(io
+            .try_send(&Transmit {
+                contents: &oversized,
+                ..transmit
+            })
+            .is_err());
+        let mut incoming = [0u8; 32];
+        target
+            .send_to(b"reply", io.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut bufs = [IoSliceMut::new(&mut incoming)];
+        let mut meta = [RecvMeta::default()];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            poll_fn(|cx| io.poll_recv(cx, &mut bufs, &mut meta)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(meta[0].addr, target.local_addr().unwrap());
+        assert_eq!(&incoming[..meta[0].len], b"reply");
+        drop(first);
+        drop(second);
+        drop(io);
+        tokio::task::yield_now().await;
+        assert!(
+            weak.upgrade().is_none(),
+            "dropping I/O cancels both pumps and releases the backend"
+        );
+    }
+}

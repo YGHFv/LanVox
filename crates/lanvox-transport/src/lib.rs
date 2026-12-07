@@ -1,3 +1,12 @@
+mod quic;
+mod recovery;
+mod socket;
+mod tls;
+
+pub use quic::{QuicMediaEndpoint, QuicPeerSession, TransportError};
+pub use recovery::{CachedMediaPacket, NackTracker, PacketRetransmitCache, RETRANSMIT_HISTORY};
+pub use tls::{CertificateFingerprint, QuicIdentity};
+
 use std::collections::VecDeque;
 
 use bytes::Bytes;
@@ -48,7 +57,8 @@ impl Default for TransportConfig {
     }
 }
 
-/// 严格按 QoS 分级的发送队列，确保语音流零排队延迟
+/// Strict QoS selection among queued packets. Packets already submitted to QUIC
+/// or the network cannot be preempted; this is not a zero-latency guarantee.
 #[derive(Default)]
 pub struct PrioritySendQueue {
     voice: VecDeque<(MediaPacketHeader, Bytes)>,
@@ -64,6 +74,17 @@ impl PrioritySendQueue {
             QosPriority::ControlFeedback => self.control.push_back((header, payload)),
             QosPriority::GameAudio => self.game_audio.push_back((header, payload)),
             QosPriority::Video => self.video.push_back((header, payload)),
+        }
+    }
+
+    // Restore an unsent packet when congestion and a new enqueue require QoS
+    // reselection. Preserve FIFO order within the packet's own priority class.
+    pub(crate) fn push_front(&mut self, header: MediaPacketHeader, payload: Bytes) {
+        match QosPriority::from(header.packet_type) {
+            QosPriority::Voice => self.voice.push_front((header, payload)),
+            QosPriority::ControlFeedback => self.control.push_front((header, payload)),
+            QosPriority::GameAudio => self.game_audio.push_front((header, payload)),
+            QosPriority::Video => self.video.push_front((header, payload)),
         }
     }
 
@@ -99,12 +120,46 @@ mod tests {
     #[test]
     fn voice_always_preempts_video_in_send_queue() {
         let mut q = PrioritySendQueue::default();
-        q.push(dummy_hdr(MediaPacketType::Video, 1), Bytes::from_static(b"vid1"));
-        q.push(dummy_hdr(MediaPacketType::Voice, 2), Bytes::from_static(b"vox1"));
-        q.push(dummy_hdr(MediaPacketType::Feedback, 3), Bytes::from_static(b"nack"));
+        q.push(
+            dummy_hdr(MediaPacketType::Video, 1),
+            Bytes::from_static(b"vid1"),
+        );
+        q.push(
+            dummy_hdr(MediaPacketType::Voice, 2),
+            Bytes::from_static(b"vox1"),
+        );
+        q.push(
+            dummy_hdr(MediaPacketType::Feedback, 3),
+            Bytes::from_static(b"nack"),
+        );
+        q.push(
+            dummy_hdr(MediaPacketType::GameAudio, 4),
+            Bytes::from_static(b"game"),
+        );
+        q.push(
+            dummy_hdr(MediaPacketType::Fec, 5),
+            Bytes::from_static(b"fec1"),
+        );
 
         assert_eq!(q.pop_next().unwrap().0.packet_type, MediaPacketType::Voice);
-        assert_eq!(q.pop_next().unwrap().0.packet_type, MediaPacketType::Feedback);
-        assert_eq!(q.pop_next().unwrap().0.packet_type, MediaPacketType::Video);
+        assert_eq!(
+            q.pop_next().unwrap().0.packet_type,
+            MediaPacketType::Feedback
+        );
+        assert_eq!(
+            q.pop_next().unwrap().0.packet_type,
+            MediaPacketType::GameAudio
+        );
+        let (blocked, payload) = q.pop_next().unwrap();
+        assert_eq!(blocked.packet_type, MediaPacketType::Video);
+        q.push_front(blocked, payload);
+        q.push(
+            dummy_hdr(MediaPacketType::Voice, 6),
+            Bytes::from_static(b"vox2"),
+        );
+        assert_eq!(q.pop_next().unwrap().0.packet_seq, 6);
+        assert_eq!(q.pop_next().unwrap().0.packet_seq, 1);
+        assert_eq!(q.pop_next().unwrap().0.packet_type, MediaPacketType::Fec);
+        assert!(q.pop_next().is_none());
     }
 }
