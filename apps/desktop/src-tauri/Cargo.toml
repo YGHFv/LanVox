@@ -25,5 +25,8 @@ tokio = { version = "1", features = ["full"] }
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-window-state = "=2.4.1"
 
+[dev-dependencies]
+async-trait = "0.1"
+
 # Keep this excluded Tauri package standalone, including in nested git worktrees.
 [workspace]

@@ -20,6 +20,69 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_WIRE_FRAME_BYTES: usize = 36 + 7 + 4 + MEDIA_HEADER_LEN;
 
+/// Actual coded dimensions and identity of the last frame handed to the caller.
+/// Present only for validated LVSC/LVH4 envelopes, never guessed from capture or
+/// a requested encoder size. Both envelopes use the lanvox-screen wire codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboundFrameInfo {
+    pub frame_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub codec: VideoCodec,
+    pub keyframe: bool,
+}
+
+impl OutboundFrameInfo {
+    fn from_encoded(encoded: &crate::EncodedVideoFrame) -> Option<Self> {
+        let payload = &encoded.payload;
+        if encoded.codec != VideoCodec::LanVoxScreen {
+            return None;
+        }
+        let (width, height, id, keyframe) = if payload.len() >= 36
+            && payload.starts_with(b"LVSC")
+            && payload[4] == 1
+            && payload[5] == 1
+            && payload[6] <= 1
+            && payload[7] == 4
+        {
+            let timestamp_us = u64::from_le_bytes(payload[24..32].try_into().ok()?);
+            if encoded.timestamp != crate::codec::video_timestamp(timestamp_us) {
+                return None;
+            }
+            (
+                u32::from_le_bytes(payload[8..12].try_into().ok()?),
+                u32::from_le_bytes(payload[12..16].try_into().ok()?),
+                u32::from_le_bytes(payload[16..20].try_into().ok()?),
+                payload[6] & 1 != 0,
+            )
+        } else if payload.len() > 25 && payload.starts_with(b"LVH4") && payload[24] <= 1 {
+            let timestamp_us = u64::from_le_bytes(payload[12..20].try_into().ok()?);
+            if encoded.timestamp != crate::codec::video_timestamp(timestamp_us) {
+                return None;
+            }
+            (
+                u32::from_le_bytes(payload[4..8].try_into().ok()?),
+                u32::from_le_bytes(payload[8..12].try_into().ok()?),
+                u32::from_le_bytes(payload[20..24].try_into().ok()?),
+                payload[24] == 1,
+            )
+        } else {
+            return None;
+        };
+        rgba_len(width, height).ok()?;
+        if id != encoded.frame_id || keyframe != encoded.keyframe {
+            return None;
+        }
+        Some(Self {
+            frame_id: id,
+            width,
+            height,
+            codec: encoded.codec,
+            keyframe,
+        })
+    }
+}
+
 /// Local processing time, never an end-to-end/network latency estimate. Empty
 /// measurements are `None`, distinguishable from a completed sub-millisecond
 /// operation. The EWMA uses alpha=0.2 and retains constant memory.
@@ -146,6 +209,7 @@ pub struct ScreenSharePipeline {
     controller: BitrateController,
     telemetry: VideoTelemetry,
     preview: Option<CapturedFrame>,
+    last_outbound_info: Option<OutboundFrameInfo>,
     encode_max_width: u32,
     encode_max_height: u32,
     force_next_keyframe: bool,
@@ -216,6 +280,7 @@ impl ScreenSharePipeline {
                 ..VideoTelemetry::default()
             },
             preview: None,
+            last_outbound_info: None,
             encode_max_width: u32::from(config.width),
             encode_max_height: u32::from(config.height),
             force_next_keyframe: true,
@@ -260,6 +325,11 @@ impl ScreenSharePipeline {
         self.telemetry.active = false;
         self.rate_started = None;
         self.rate_samples.clear();
+        self.last_outbound_info = None;
+    }
+
+    pub fn last_outbound_frame_info(&self) -> Option<OutboundFrameInfo> {
+        self.last_outbound_info
     }
 
     pub fn clear_error(&mut self) {
@@ -476,6 +546,7 @@ impl ScreenSharePipeline {
             return Ok(None);
         }
         let packets = self.packetizer.packetize(&encoded)?;
+        self.last_outbound_info = OutboundFrameInfo::from_encoded(&encoded);
         self.budget.tokens -= wire_bytes as f64;
         self.force_next_keyframe = false;
         self.telemetry.encoded_frames = self.telemetry.encoded_frames.saturating_add(1);
@@ -627,6 +698,66 @@ mod tests {
             7,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn outbound_metadata_reports_actual_coded_dimensions_and_shared_codec_timeline() {
+        let timeline = crate::FrameTimeline::new();
+        let config = VideoEncoderConfig {
+            width: 65,
+            height: 33,
+            ..config()
+        };
+        let mut pipeline = ScreenSharePipeline::with_components(
+            Box::new(SyntheticCapturer::new(65, 33).unwrap()),
+            Box::new(
+                crate::h264::H264ScreenEncoder::new(&config)
+                    .unwrap()
+                    .with_frame_timeline(timeline.clone()),
+            ),
+            Box::new(LanVoxScreenCodec::new()),
+            config.clone(),
+            2,
+        )
+        .unwrap();
+        assert!(pipeline.last_outbound_frame_info().is_none());
+        let packets = pipeline.poll_outbound_at(Instant::now()).unwrap().unwrap();
+        let info = pipeline.last_outbound_frame_info().unwrap();
+        assert_eq!((info.width, info.height, info.frame_id), (64, 32, 0));
+        assert_eq!(info.codec, VideoCodec::LanVoxScreen);
+        assert!(info.keyframe);
+        let mut registry = crate::RemoteVideoRegistry::new();
+        for packet in packets {
+            registry.receive_packet("peer", packet).unwrap();
+        }
+        assert_eq!(
+            registry.latest_frame("peer").map(|f| (f.width, f.height)),
+            Some((64, 32))
+        );
+        pipeline.stop();
+        assert!(pipeline.last_outbound_frame_info().is_none());
+        let mut replacement = ScreenSharePipeline::with_components(
+            Box::new(SyntheticCapturer::new(65, 33).unwrap()),
+            Box::new(LanVoxScreenCodec::new().with_frame_timeline(timeline)),
+            Box::new(LanVoxScreenCodec::new()),
+            config,
+            2,
+        )
+        .unwrap();
+        let packets = replacement
+            .poll_outbound_at(Instant::now())
+            .unwrap()
+            .unwrap();
+        let info = replacement.last_outbound_frame_info().unwrap();
+        assert_eq!((info.width, info.height, info.frame_id), (65, 33, 1));
+        assert!(info.keyframe);
+        for packet in packets {
+            registry.receive_packet("peer", packet).unwrap();
+        }
+        assert_eq!(
+            registry.latest_frame("peer").map(|f| (f.width, f.height)),
+            Some((65, 33))
+        );
     }
 
     #[test]

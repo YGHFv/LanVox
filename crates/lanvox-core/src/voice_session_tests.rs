@@ -236,8 +236,33 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     let mut packetizer =
         VideoPacketizer::with_max_payload_bytes(VIDEO_MEDIA_STREAM_ID as u8, 1100).unwrap();
     let key = encoder.encode(&frame, true).unwrap();
+    let lease = a.begin_local_stream().unwrap();
+    let metadata = lanvox_proto::StreamMetadata {
+        stream_id: VIDEO_MEDIA_STREAM_ID as u8,
+        codec: "lanvox-screen".into(),
+        width: 320,
+        height: 180,
+        fps: 30,
+        max_bitrate_kbps: 2000,
+        has_game_audio: false,
+    };
+    assert!(a.publish_local_stream(&lease, metadata.clone(), key.frame_id));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while b
+            .snapshot()
+            .room_state
+            .members
+            .get("auto-alice")
+            .and_then(|member| member.active_stream.as_ref())
+            != Some(&metadata)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("actual first-frame declaration reaches the remote policy");
     assert!(
-        a.send_video_packets(packetizer.packetize(&key).unwrap())
+        a.send_video_packets_for_stream(&lease, packetizer.packetize(&key).unwrap())
             .await
             > 0
     );
@@ -250,7 +275,7 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     .unwrap();
     let _lost = encoder.encode(&frame, false).unwrap();
     let next = encoder.encode(&frame, false).unwrap();
-    a.send_video_packets(packetizer.packetize(&next).unwrap())
+    a.send_video_packets_for_stream(&lease, packetizer.packetize(&next).unwrap())
         .await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while !a.take_video_keyframe_request().await {
@@ -260,7 +285,7 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     .await
     .expect("receiver requests H.264 recovery over authenticated QUIC");
     let recovered = encoder.encode(&frame, true).unwrap();
-    a.send_video_packets(packetizer.packetize(&recovered).unwrap())
+    a.send_video_packets_for_stream(&lease, packetizer.packetize(&recovered).unwrap())
         .await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while b.list_remote_video_peers().await[0].frames_decoded < 2 {
@@ -269,6 +294,14 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     })
     .await
     .expect("video recovers after a lost reference frame");
+    assert!(a.stop_local_stream(&lease));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while b.remote_video_preview("auto-alice").await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("authenticated stop clears remote decoder and preview");
     a.leave_room().await.unwrap();
     b.leave_room().await.unwrap();
     assert!(!a.audio_telemetry().running && !b.audio_telemetry().running);
@@ -860,6 +893,7 @@ fn member_bridge(
             generation,
             latest,
             incoming,
+            remote_video: Arc::new(Mutex::new(RemoteVideoRegistry::new())),
         },
         latest_tx,
         receiver,
@@ -896,6 +930,277 @@ fn member_hello(id: &str, capable: bool) -> SignalingMessage {
     }
 }
 
+async fn wait_preview(voice: &VoiceSession, peer: &str, frame: &CapturedFrame) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while voice.remote_video_preview(peer).as_ref() != Some(frame) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected frame decoded through the receive worker");
+}
+
+fn queue_with_fence(
+    voice: &VoiceSession,
+    peer: &str,
+    packets: &[VideoPacket],
+    fence: &VideoReceiveFence,
+    finished: &Arc<AtomicBool>,
+) {
+    for packet in packets {
+        voice
+            .media
+            .as_ref()
+            .unwrap()
+            .video_tx
+            .try_send(InboundVideo {
+                peer_id: peer.into(),
+                packet: packet.clone(),
+                stream_fence: fence.clone(),
+                finished: finished.clone(),
+            })
+            .unwrap_or_else(|_| panic!("bounded synthetic frame fits receive queue"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_fence_real_quic_stop_queued_packets_and_rebuild_preserve_policy() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let (bridge, _tx, _rx) = member_bridge([8; 16], None);
+        let registry = bridge.remote_video.clone();
+        let mut a = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("b", &bid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        let mut b = start_member_voice("b", &bid, trusted("a", &aid), bridge.clone()).await;
+        a.connect_peer("b", b.local_addr().unwrap()).await.unwrap();
+        wait_connected(&a, &b).await;
+        let mut capturer = SyntheticCapturer::new(32, 32).unwrap();
+        let mut encoder = LanVoxScreenCodec::new();
+        let mut packetizer = VideoPacketizer::with_max_payload_bytes(2, 1100).unwrap();
+        let first = capturer.capture_frame().unwrap();
+        let encoded = encoder.encode(&first, true).unwrap();
+        let old_packets = packetizer.packetize(&encoded).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .set_stream_policy(
+                "a",
+                Some(lanvox_video::VideoStreamFence {
+                    session_id: [9; 16],
+                    stream_generation: 1,
+                    first_frame_id: encoded.frame_id,
+                }),
+            )
+            .unwrap();
+        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+        wait_preview(&b, "a", &first).await;
+        let old_fence = registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("a", &old_packets[0])
+            .unwrap();
+        let connection = b.connections.lock().unwrap()["a"].finished.clone();
+
+        registry
+            .lock()
+            .unwrap()
+            .set_stream_policy("a", None)
+            .unwrap();
+        assert!(b.remote_video_preview("a").is_none());
+        // Recreate packets already queued before stop, with the old stream token
+        // and a still-current connection. Connection fencing alone cannot help.
+        queue_with_fence(&b, "a", &old_packets, &old_fence, &connection);
+        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+        assert!(registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("a", &old_packets[0])
+            .is_none());
+
+        // A marker queued after the old packets proves the worker drained them,
+        // without using a fixed sleep to assume decoder scheduling completed.
+        let marker = SyntheticCapturer::new(17, 19)
+            .unwrap()
+            .capture_frame()
+            .unwrap();
+        let marker_packets = VideoPacketizer::new(2)
+            .packetize(&LanVoxScreenCodec::new().encode(&marker, true).unwrap())
+            .unwrap();
+        let marker_fence = registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("queue-marker", &marker_packets[0])
+            .unwrap();
+        queue_with_fence(
+            &b,
+            "queue-marker",
+            &marker_packets,
+            &marker_fence,
+            &connection,
+        );
+        wait_preview(&b, "queue-marker", &marker).await;
+        assert!(
+            b.remote_video_preview("a").is_none(),
+            "old queued packets cannot revive stopped preview"
+        );
+        registry.lock().unwrap().remove_peer("queue-marker");
+
+        // The room's tombstone survives a media endpoint restart. Keep the old
+        // object alive until the replacement has decoded to exercise double Drop.
+        b.stop().await;
+        let mut replacement = start_member_voice("b", &bid, trusted("a", &aid), bridge).await;
+        a.disconnect_peer("b");
+        a.connect_peer("b", replacement.local_addr().unwrap())
+            .await
+            .unwrap();
+        wait_connected(&a, &replacement).await;
+        assert!(registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("a", &old_packets[0])
+            .is_none());
+        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+
+        let next = capturer.capture_frame().unwrap();
+        let next_encoded = encoder.encode(&next, true).unwrap();
+        let new_packets = packetizer.packetize(&next_encoded).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .set_stream_policy(
+                "a",
+                Some(lanvox_video::VideoStreamFence {
+                    session_id: [9; 16],
+                    stream_generation: 2,
+                    first_frame_id: next_encoded.frame_id,
+                }),
+            )
+            .unwrap();
+        // Even after a new declaration, delayed old datagrams are below its floor.
+        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+        assert_eq!(a.send_video_packets(&new_packets), new_packets.len());
+        wait_preview(&replacement, "a", &next).await;
+        assert_eq!(replacement.list_remote_video_peers()[0].frames_decoded, 1);
+        b.stop().await;
+        drop(b);
+        assert_eq!(replacement.remote_video_preview("a"), Some(next));
+        a.stop().await;
+        replacement.stop().await;
+    })
+    .await
+    .expect("bounded QUIC stop/rebuild regression");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_fence_real_quic_legacy_upgrade_rejects_old_queue_and_waits_for_keyframe() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let (bridge, _tx, _rx) = member_bridge([3; 16], None);
+        let registry = bridge.remote_video.clone();
+        let mut a = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("b", &bid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        let mut b = start_member_voice("b", &bid, trusted("a", &aid), bridge).await;
+        a.connect_peer("b", b.local_addr().unwrap()).await.unwrap();
+        wait_connected(&a, &b).await;
+        let mut capturer = SyntheticCapturer::new(32, 32).unwrap();
+        let mut encoder = LanVoxScreenCodec::new();
+        let mut packetizer = VideoPacketizer::with_max_payload_bytes(2, 1100).unwrap();
+        let legacy = capturer.capture_frame().unwrap();
+        let old_packets = packetizer
+            .packetize(&encoder.encode(&legacy, true).unwrap())
+            .unwrap();
+        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+        wait_preview(&b, "a", &legacy).await;
+        let legacy_fence = registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("a", &old_packets[0])
+            .unwrap();
+        let connection = b.connections.lock().unwrap()["a"].finished.clone();
+        // Confirmed V2 with no declaration upgrades the legacy path to stopped.
+        registry
+            .lock()
+            .unwrap()
+            .set_stream_policy("a", None)
+            .unwrap();
+        assert!(!registry
+            .lock()
+            .unwrap()
+            .is_receive_fence_current("a", &legacy_fence));
+        queue_with_fence(&b, "a", &old_packets, &legacy_fence, &connection);
+        let delta_frame = capturer.capture_frame().unwrap();
+        let delta = encoder.encode(&delta_frame, false).unwrap();
+        let delta_packets = packetizer.packetize(&delta).unwrap();
+        assert!(registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("a", &delta_packets[0])
+            .is_none());
+        assert_eq!(a.send_video_packets(&delta_packets), delta_packets.len());
+
+        registry
+            .lock()
+            .unwrap()
+            .set_stream_policy(
+                "a",
+                Some(lanvox_video::VideoStreamFence {
+                    session_id: [4; 16],
+                    stream_generation: 1,
+                    first_frame_id: delta.frame_id,
+                }),
+            )
+            .unwrap();
+        assert_eq!(a.send_video_packets(&delta_packets), delta_packets.len());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !b
+                .list_remote_video_peers()
+                .iter()
+                .any(|peer| peer.peer_id == "a" && peer.keyframe_requested)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a delta without its reference requests a current-generation keyframe");
+        assert!(b.remote_video_preview("a").is_none());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !a.take_video_keyframe_request() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("PLI crosses the real authenticated control stream");
+        let recovered = capturer.capture_frame().unwrap();
+        let key = packetizer
+            .packetize(&encoder.encode(&recovered, true).unwrap())
+            .unwrap();
+        assert_eq!(a.send_video_packets(&key), key.len());
+        wait_preview(&b, "a", &recovered).await;
+        assert_eq!(b.list_remote_video_peers()[0].frames_decoded, 1);
+        assert!(!b.list_remote_video_peers()[0].keyframe_requested);
+        a.stop().await;
+        b.stop().await;
+    })
+    .await
+    .expect("bounded legacy upgrade regression");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_bridge_held_connector_does_not_block_decoder_shutdown() {
     let identity = QuicIdentity::generate().unwrap();
@@ -920,12 +1225,20 @@ async fn member_bridge_held_connector_does_not_block_decoder_shutdown() {
         .packetize(&LanVoxScreenCodec::new().encode(&frame, true).unwrap())
         .unwrap();
     for packet in packets {
+        let stream_fence = connector
+            .media
+            .video
+            .lock()
+            .unwrap()
+            .capture_receive_fence("synthetic-peer", &packet)
+            .unwrap();
         connector
             .media
             .video_tx
             .try_send(InboundVideo {
                 peer_id: "synthetic-peer".into(),
                 packet,
+                stream_fence,
                 finished: Arc::new(AtomicBool::new(false)),
             })
             .unwrap_or_else(|_| panic!("bounded test frame fits receive queue"));

@@ -54,11 +54,14 @@ struct Reference {
 }
 
 /// Encoder and decoder references are independent, so a single instance may be
-/// used for loopback. Failed calls never modify either reference or frame IDs.
+/// used for loopback. The default counter advances only on success. A shared
+/// timeline reserves unique IDs; failed reservations leave holes and the next
+/// successful encode must be a keyframe rather than reference an unsent delta.
 #[derive(Debug, Default)]
 pub struct LanVoxScreenCodec {
     h264: crate::h264::H264ScreenDecoder,
     next_frame_id: u32,
+    timeline: Option<crate::FrameTimeline>,
     encoded_reference: Option<Reference>,
     decoded_reference: Option<Reference>,
 }
@@ -68,10 +71,18 @@ impl LanVoxScreenCodec {
         Self::default()
     }
 
+    pub fn with_frame_timeline(mut self, timeline: crate::FrameTimeline) -> Self {
+        self.timeline = Some(timeline);
+        self.encoded_reference = None;
+        self
+    }
+
     /// Reset references only when starting a new negotiated stream. A PLI/FIR
     /// needs `force_keyframe`, not a frame-ID reset on an existing stream.
     pub fn reset(&mut self) {
+        let timeline = self.timeline.clone();
         *self = Self::new();
+        self.timeline = timeline;
     }
 }
 
@@ -145,6 +156,16 @@ impl VideoEncoder for LanVoxScreenCodec {
         force_keyframe: bool,
     ) -> Result<EncodedVideoFrame, VideoError> {
         frame.validate()?;
+        if let Some(timeline) = &self.timeline {
+            self.next_frame_id = timeline.reserve()?;
+            if self
+                .encoded_reference
+                .as_ref()
+                .is_some_and(|previous| previous.frame_id.wrapping_add(1) != self.next_frame_id)
+            {
+                self.encoded_reference = None;
+            }
+        }
         let previous = self.encoded_reference.as_ref().filter(|reference| {
             reference.frame.width == frame.width && reference.frame.height == frame.height
         });
@@ -182,6 +203,9 @@ impl VideoEncoder for LanVoxScreenCodec {
             let compressed = rle.len() < raw.len();
             let data = if compressed { &rle } else { &raw };
             if payload.len() + RECORD_HEADER_LEN + data.len() > MAX_SCREEN_CODEC_PAYLOAD_BYTES {
+                if self.timeline.is_some() {
+                    self.encoded_reference = None;
+                }
                 return Err(VideoError::InvalidEncodedFrame(
                     "encoded payload exceeds size limit",
                 ));
@@ -590,5 +614,30 @@ mod tests {
         assert!(LanVoxScreenCodec::new().decode(&delta).is_err());
         codec.reset();
         assert!(codec.encode(&frame, false).unwrap().keyframe);
+    }
+
+    #[test]
+    fn shared_timeline_replacement_and_reservation_holes_require_real_keys() {
+        let timeline = crate::FrameTimeline::with_start(u32::MAX);
+        let mut first = LanVoxScreenCodec::new().with_frame_timeline(timeline.clone());
+        let mut decoder = LanVoxScreenCodec::new();
+        let frame = capture(32, 32);
+        let key = first.encode(&frame, false).unwrap();
+        assert_eq!(key.frame_id, u32::MAX);
+        decoder.decode(&key).unwrap();
+        assert_eq!(timeline.reserve().unwrap(), 0); // failed/concurrent producer
+        let recovery = first.encode(&frame, false).unwrap();
+        assert_eq!(recovery.frame_id, 1);
+        assert!(recovery.keyframe);
+        assert_eq!(decoder.decode(&recovery).unwrap(), frame);
+        let mut replacement = LanVoxScreenCodec::new().with_frame_timeline(timeline);
+        let next = replacement.encode(&frame, false).unwrap();
+        assert_eq!(next.frame_id, 2);
+        assert!(next.keyframe);
+        decoder.decode(&next).unwrap();
+        replacement.reset();
+        let reset = replacement.encode(&frame, false).unwrap();
+        assert_eq!(reset.frame_id, 3);
+        assert!(reset.keyframe);
     }
 }

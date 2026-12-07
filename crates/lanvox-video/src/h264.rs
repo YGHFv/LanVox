@@ -17,6 +17,8 @@ pub struct H264ScreenEncoder {
     encoder: Encoder,
     yuv: Option<YUVBuffer>,
     next_id: Arc<AtomicU32>,
+    timeline: Option<crate::FrameTimeline>,
+    last_emitted_id: Option<u32>,
     config: VideoEncoderConfig,
 }
 
@@ -45,12 +47,19 @@ impl H264ScreenEncoder {
                 .map_err(failure)?,
             yuv: None,
             next_id: Arc::new(AtomicU32::new(0)),
+            timeline: None,
+            last_emitted_id: None,
             config: config.clone(),
         })
     }
     /// Preserve transport ordering when replacing a stopped screen encoder.
     pub fn with_frame_counter(mut self, counter: Arc<AtomicU32>) -> Self {
         self.next_id = counter;
+        self.timeline = None;
+        self
+    }
+    pub fn with_frame_timeline(mut self, timeline: crate::FrameTimeline) -> Self {
+        self.timeline = Some(timeline);
         self
     }
 }
@@ -71,6 +80,7 @@ impl VideoEncoder for H264ScreenEncoder {
         config.max_bitrate_kbps = bitrate_kbps.max(1);
         let mut replacement = Self::new(&config)?;
         replacement.next_id = Arc::clone(&self.next_id);
+        replacement.timeline = self.timeline.clone();
         replacement.config.max_bitrate_kbps = bitrate_kbps;
         *self = replacement;
         Ok(())
@@ -124,11 +134,26 @@ impl VideoEncoder for H264ScreenEncoder {
         payload.extend_from_slice(&width.to_le_bytes());
         payload.extend_from_slice(&height.to_le_bytes());
         payload.extend_from_slice(&frame.timestamp_us.to_le_bytes());
-        let frame_id = self.next_id.load(Ordering::Relaxed);
+        let frame_id = if let Some(timeline) = &self.timeline {
+            timeline.reserve()?
+        } else {
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        };
+        if !keyframe
+            && self
+                .last_emitted_id
+                .is_some_and(|last| last.wrapping_add(1) != frame_id)
+        {
+            // Another encoder using this timeline consumed an ID. The native
+            // reference advanced, so discard this delta and force recovery.
+            self.encoder.force_intra_frame();
+            return Err(VideoError::KeyframeRequired);
+        }
         payload.extend_from_slice(&frame_id.to_le_bytes());
         payload.push(u8::from(keyframe));
         stream.write_vec(&mut payload);
         if payload.len() == 25 {
+            self.encoder.force_intra_frame();
             return Err(VideoError::EmptyFrame);
         }
         let output = EncodedVideoFrame {
@@ -139,7 +164,7 @@ impl VideoEncoder for H264ScreenEncoder {
             keyframe,
             payload,
         };
-        self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.last_emitted_id = Some(frame_id);
         Ok(output)
     }
 }
@@ -299,6 +324,35 @@ mod tests {
         let next = replacement.encode(&frame, true).unwrap();
         assert_eq!(next.frame_id, original.frame_id + 1);
         assert_eq!(decoder.decode(&next).unwrap().width, 320);
+    }
+
+    #[test]
+    fn shared_timeline_detects_interleaved_encoder_holes_and_recovers_with_idr() {
+        let config = VideoEncoderConfig::default();
+        let timeline = crate::FrameTimeline::new();
+        let mut first = H264ScreenEncoder::new(&config)
+            .unwrap()
+            .with_frame_timeline(timeline.clone());
+        let mut second = H264ScreenEncoder::new(&config)
+            .unwrap()
+            .with_frame_timeline(timeline);
+        let frame = SyntheticCapturer::new(64, 32)
+            .unwrap()
+            .capture_frame()
+            .unwrap();
+        let mut decoder = LanVoxScreenCodec::new();
+        let initial = first.encode(&frame, true).unwrap();
+        assert_eq!(initial.frame_id, 0);
+        decoder.decode(&initial).unwrap();
+        assert_eq!(second.encode(&frame, true).unwrap().frame_id, 1);
+        assert_eq!(
+            first.encode(&frame, false),
+            Err(VideoError::KeyframeRequired)
+        );
+        let recovery = first.encode(&frame, false).unwrap();
+        assert_eq!(recovery.frame_id, 3);
+        assert!(recovery.keyframe);
+        assert_eq!(decoder.decode(&recovery).unwrap().width, 64);
     }
 
     #[test]

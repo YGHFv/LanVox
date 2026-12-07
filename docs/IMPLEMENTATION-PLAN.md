@@ -82,7 +82,7 @@
 
 本阶段首次精确长度断言计算多加 100 字节，修正为逐字段计算后 codec 不变、边界测试通过。窄屏检查复现长名称溢出并调整成员卡片布局；正式回归随后发现按钮显示“65%”时无完整无障碍名称，补显式 aria-label 后全量通过。日志保留失败与修复证据，不把首次失败隐藏为始终通过。真机跨运营商、Android 权限与后台矩阵仍未验收。
 
-## 成员状态同步阶段 3（本机门槛通过，归档中）
+## 成员状态同步阶段 3（已归档并普通推送 `e0ac8f2`）
 
 同一个已签名 State 同时供 UDP 与 QUIC 使用；UDP 挑战仍是新成员会话的唯一安装入口，QUIC 只接受已确认身份、session 和证书 pin。Hello 显式能力协商保留旧协议版本，实际 CBOR 新旧兼容测试通过。每连接只有一个 watch 发送任务，接收队列容量 128，满时丢弃中间状态，不阻塞控制流；旧连接或房间代失效时拒绝排队事件。500 ms 是控制队列入队超时与本机收敛测试目标，不是网络送达承诺。
 
@@ -102,9 +102,26 @@
 
 本阶段源代码、补丁、SHA256 清单及日志归档到本地 `.packaging/archives/20261208-member-quic/`，仅经审查的源码、测试与文档进入提交。共享首帧发布、错误/停止回调、流代及旧视频队列门禁属于下一阶段。
 
+## 成员状态同步阶段 4：共享生命周期（本机门槛通过）
+
+本阶段接通实际首个关键帧发布、动态尺寸与编码元数据切代、停止/持续错误/panic/取消撤销，以及跨共享连续帧号和持久接收政策。停止后旧队列 token、旧 datagram 和旧房间回调不能恢复画面；解码器清理或语音实例重建不解除停止门禁。详细语义和过渡版本兼容限制见 `MEMBER-STATE-SYNC.md` 阶段 4。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 视频 | `cargo test -p lanvox-video --locked -- --test-threads=1`：84 通过、2 忽略（交互式真实显示器采集及另有历史证据的 GDI smoke）；`stream-video.log` |
+| 核心 | 最终完整 core 68 项通过；`stream-core-final.log`。含真实 UDP 声明、真实 codec/packetizer/decoder、真实 QUIC 停止与重建、standalone→managed registry 过渡、旧队列及旧包门禁；无物理声卡 |
+| 桌面 | 最终 Tauri 库 39 项通过；`stream-desktop-gate.log`。合成采集实际 H.264 161×91→160×90、动态改为 80×60 后新代发布、已发布后持续故障/panic、停止与离房重入 |
+| 严格 lint | 根与独立 Tauri 工作区 `--all-targets --locked -- -D warnings` 均通过；`stream-clippy-final.log`、`stream-desktop-clippy-final.log` |
+| Android | 最终 ARM64 Tauri Rust check 通过，NDK 28.2；`stream-android.log`。Kotlin、前端及 Go 本阶段未修改，沿用前阶段证据；没有打包、安装或操作手机 |
+| 格式与归档 | 两工作区 fmt、diff-check 和显式源码暂存审查；本地归档 `.packaging/archives/20261208-stream-lifecycle/` 保存源码、补丁、SHA256 与日志，不推送构建产物 |
+
+审查额外发现并修复两处缺口：动态窗口改变编码尺寸后首帧声明不更新，现从新关键帧重新签发共享代；先启动 standalone voice 再开启 presence 时两者持不同 registry，现有界停止旧实例后才安装托管 bridge，并补真实 QUIC 回归。桌面严格 lint 曾发现新增测试的锁作用域跨 await 分析问题，改为显式词法作用域后通过；失败日志保留。
+
+上述是本机合成与回环门槛。真实 Windows↔Android、跨运营商 IPv6、多屏热拔插、弱网和长时间性能仍待设备验收，不把它们标成已完成。
+
 ## 后续实施队列（未完成）
 
-1. **共享流生命周期闭环**：成员 mute/deafen、无媒体 presence 和 QUIC 状态路径已接通；下一阶段按独立设计接通实际首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，验证旧帧不能在停止后恢复画面。
+1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 媒体协议接通**：选择一致的认证 QUIC 或 LVSF 端到端协议，真正消费 SFU pin；完成客户端—服务端媒体集成后再开放纯 Docker 和自动回落。
 3. **实际拓扑与带宽反馈**：推荐与已选路径分离，实施 SuperNode/SFU 发送转发、断线回退、GCC 反馈入编码/采集；当前安全码率 setter 及跳帧回归不等于 GCC 闭环。
 4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。

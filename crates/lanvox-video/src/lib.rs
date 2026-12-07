@@ -13,6 +13,7 @@ pub mod packetizer;
 pub mod probe;
 pub mod registry;
 pub mod session;
+pub mod timeline;
 
 pub use capture::{list_capture_sources, CaptureSourceDescriptor, CaptureSourceKind};
 pub use codec::{LanVoxScreenCodec, VideoDecoder, VideoEncoder, MAX_SCREEN_CODEC_PAYLOAD_BYTES};
@@ -29,8 +30,12 @@ pub use packetizer::{
     DEFAULT_VIDEO_MAX_PAYLOAD_BYTES, MAX_IN_FLIGHT_VIDEO_FRAMES,
 };
 pub use probe::{probe_video_capabilities, VideoCapabilities};
-pub use registry::{RemotePeerVideoStats, RemoteVideoRegistry, DEFAULT_MAX_REMOTE_STREAMS};
-pub use session::{ScreenSharePipeline, VideoTelemetry};
+pub use registry::{
+    frame_at_or_after, RemotePeerVideoStats, RemoteVideoRegistry, VideoReceiveFence,
+    VideoStreamFence, DEFAULT_MAX_REMOTE_STREAMS,
+};
+pub use session::{OutboundFrameInfo, ScreenSharePipeline, VideoTelemetry};
+pub use timeline::FrameTimeline;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

@@ -91,7 +91,7 @@ QUIC 接收还必须验证 envelope.peer_id 等于证书 pin 关联的连接 pee
 
 ## 共享流生命周期
 
-建议 core 新增带 room_generation 的 `set_local_stream_state`；桌面 ScreenShareSession 持有所属房间代和单调 stream_generation。没有活动房间的本地预览不得发布远端共享状态。
+阶段 4 已采用 core 签发的不可自行构造 `LocalStreamLease`，通过 `begin_local_stream`、`publish_local_stream`、`stop_local_stream` 和 `send_video_packets_for_stream` 管理所属房间代及单调 stream_generation。没有活动房间的本地预览不发布远端共享状态，也不在后来入房时自动附着。
 
 1. 开始 / 替换前清除上一共享状态。只有新管线成功启动并获得第一帧实际编码信息后，发布 codec、实际尺寸、fps、码率、stream ID、stream_generation 和 first_frame_id，不能直接拿用户目标尺寸假定编码成功。
 2. 编码线程通过有界最新值通道通知主异步任务，不在采集线程等待 QUIC。设备丢失、持续采集错误或线程 panic 导致共享终止时，发布停止状态；短暂暂无帧显示等待，不凭一个空 poll 就声明停止。
@@ -148,4 +148,20 @@ QUIC 只给 UDP 已经挑战确认的 `(peer_id, session_id, fingerprint)` 提�
 
 真实房间重入测试发现一个已有停机缺陷：旧 connector 持有视频发送端时，解码 worker 的阻塞接收不会随任务 abort 退出。现用独立 Notify 唤醒这一 worker，停止不依赖所有 connector 被释放；仍只有一个解码 worker 和容量 256 的媒体队列。回归先解码真实合成帧以确认线程已经启动，再保持 connector 存活验证有界停止。集中验证结果见实施台账，失败日志与修复证据保存在本地归档。
 
-阶段 4 仍需接通实际首帧共享声明、持续错误及 panic 的停止回调、跨共享连续帧号和解码队列门禁。本阶段不宣称屏幕共享停止后旧帧隔离已经完成。
+阶段 3 当时尚未实施首帧声明和视频代门禁；阶段 4 的实现与边界见下节。
+
+## 阶段 4 实施说明
+
+桌面将成功编码且完成整帧分包的实际封套信息放入容量 2 的通道。首个被转发的关键帧先发布共享声明，再发送视频；H.264 奇数尺寸裁边后的实际宽高由封套读取。窗口尺寸、帧率或码率元数据改变时，丢弃不能独立解码的帧并请求关键帧，在关键帧上签发新 lease、增加 stream_generation 并重新声明。旧 lease 的停止、排队发送和离房回调均不能作用于新共享。
+
+共享期间所有编码器复用同次 presence 的 `FrameTimeline`，包含替换和 H.264/LVSC 切换，不能只改外层 packet header。预留号码不重复；编码失败留下的空洞触发关键帧恢复。总预留达到 `2^31` 时关闭发送并提示重新入房，避免半序空间歧义；新入房创建新 timeline。该机制保护合规发送端的生命周期，不把带房间密钥的恶意发送者视为可信画面来源。
+
+停止、持续采集错误（连续错误达到 2 秒）、panic、任务取消和离房都会撤销自己持有的 lease。单个 `Ok(None)` 不等同停止；错误之后成功产出帧会重置错误计时。采集线程退出先撤销声明，再停止管线并清 preview；停止路径 join 采集线程。采集器自身无限阻塞仍需平台设备层提供可取消能力，本阶段不承诺绕过任意阻塞的第三方实现。
+
+已认证声明先安装接收政策，再向 UI 发布。明确停止安装 tombstone；解码队列持有 opaque token，解码时在 registry 同一锁内复核，旧队列和旧 datagram 不能清除停止状态。decoder LRU（8 路）、空闲回收、语音实例重建与 `clear_decoders` 保留政策（最多 64 peer），真实 overlay 离开先退役旧连接再 forget。stale 只清共享展示，不等同明确停止，不降低已安装序号门禁。无效视频 codec、尺寸或倒退的代关闭视频，但仍应用合法昵称和音频状态。
+
+standalone 语音转换为托管 presence 前，先停止其持有独立 legacy registry 的旧实例，再安装 bridge 共享 registry，防止后来声明只约束另一个未被解码线程使用的 registry。已入 transport 的 PLI 无法撤回，停止竞态最多产生多余关键帧请求，不能恢复旧画面。
+
+兼容性：从未确认 v2 的旧节点继续沿用 legacy 媒体。已经确认 v2 的节点，其 `active_stream: None` 是停止权威；阶段 1–3 的过渡版本虽然支持 v2 状态，却没有发布采集生命周期，因此它们发出的视频会被升级后的接收端拒绝。需要两端升级才能使用 v2 共享，不能宣称对所有旧 v2 版本共享兼容。认证声明和实际新帧活动仍分别展示，声明不证明视频持续推进。
+
+集中测试与 Android 编译结果见实施台账；本机合成采集、真实编解码和回环 QUIC 不替代 Windows↔Android 或跨运营商设备验收。

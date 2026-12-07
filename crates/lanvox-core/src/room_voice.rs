@@ -101,14 +101,31 @@ impl LanVoxEngine {
             let state = self.state.read().unwrap();
             state.ticket.clone().ok_or(CoreError::NotInRoom)?
         };
+        // A standalone voice predating presence owns a separate legacy video
+        // registry and immutable bridge configuration. Retire it before v2
+        // authority becomes visible, even when presence starts without media.
+        // Call stop directly: the public stop helper would reacquire this lock.
+        if let Some(mut voice) = room.voice.take() {
+            if tokio::time::timeout(Duration::from_secs(4), voice.stop())
+                .await
+                .is_err()
+            {
+                return Err(super::VoiceSessionError::Trust(
+                    "existing voice shutdown timed out; retry presence startup",
+                )
+                .into());
+            }
+        }
         let engine = Arc::downgrade(self);
         let (sender, receiver) = tokio::sync::watch::channel(None);
         let (latest_tx, latest) = tokio::sync::watch::channel(None);
         let (incoming, incoming_rx) = tokio::sync::mpsc::channel(MEMBER_UPDATE_QUEUE_CAPACITY);
+        let remote_video = self.state.read().unwrap().remote_video.clone();
         room.member_bridge = Some(MemberSyncBridge {
             generation,
             latest,
             incoming,
+            remote_video,
         });
         room.voice_config = Some(sender);
         room.voice_discovery = Some(tokio::spawn(run(
@@ -218,10 +235,41 @@ fn apply_sync_actions(
                 }) {
                     continue;
                 }
+                let fence =
+                    owned
+                        .active_stream
+                        .as_ref()
+                        .map(|stream| lanvox_video::VideoStreamFence {
+                            session_id: identity.session_id,
+                            stream_generation: stream.stream_generation,
+                            first_frame_id: stream.first_frame_id,
+                        });
+                // Authenticated full state is the only v2 video authority.
+                // Apply the fence before making the declaration visible.
+                let stream_accepted = {
+                    let mut registry = state.remote_video.lock().unwrap();
+                    let supported = owned.active_stream.as_ref().is_none_or(|stream| {
+                        stream.metadata.codec == "lanvox-screen"
+                            && u64::from(stream.metadata.width) * u64::from(stream.metadata.height)
+                                <= lanvox_video::MAX_FRAME_PIXELS
+                    });
+                    if supported && registry.set_stream_policy(&identity.peer_id, fence).is_ok() {
+                        true
+                    } else {
+                        // A valid member envelope with an invalid stream
+                        // timeline still owns its audio/name fields. Fail
+                        // video closed rather than preserving a stale picture.
+                        let _ = registry.set_stream_policy(&identity.peer_id, None);
+                        false
+                    }
+                };
                 let Some(member) = state.room_state.members.get_mut(&identity.peer_id) else {
                     continue;
                 };
-                let metadata = owned.active_stream.map(|stream| stream.metadata);
+                let metadata = owned
+                    .active_stream
+                    .filter(|_| stream_accepted)
+                    .map(|stream| stream.metadata);
                 let changed = member.display_name != owned.display_name
                     || member.is_muted != owned.is_muted
                     || member.is_deafened != owned.is_deafened
@@ -259,6 +307,11 @@ fn apply_sync_actions(
                 if state.room_generation != Some(generation) {
                     return;
                 }
+                let _ = state
+                    .remote_video
+                    .lock()
+                    .unwrap()
+                    .set_stream_policy(&peer_id, None);
                 if let Some(member) = state.room_state.members.get_mut(&peer_id) {
                     member.active_stream = None;
                     state
@@ -481,6 +534,16 @@ async fn run(
                     }
                 }
                 for id in sync_peers.keys().filter(|id| !snapshot.peers.iter().any(|peer| &peer.peer_id == *id)) {
+                    // Invalidate queued packets before removing authority. A
+                    // surviving old connector must never readmit legacy video.
+                    let room = engine.session.lock().await;
+                    if let Some(room) = room.as_ref().filter(|room| room.generation == generation) {
+                        if let Some(voice) = &room.voice { voice.retire_member_connection(id); }
+                    }
+                    let state = engine.state.read().unwrap();
+                    if state.room_generation == Some(generation) {
+                        state.remote_video.lock().unwrap().forget_peer(id);
+                    }
                     member_sync.remove_peer(id);
                     v2_confirmed.remove(id);
                 }

@@ -5,18 +5,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lanvox_core::{
-    AudioDeviceInfo, AudioTelemetry, LanVoxEngine, MediaTopology, MemberSyncStatus,
-    NoiseSuppressionMode, RoomSnapshot, VideoPacket,
+    AudioDeviceInfo, AudioTelemetry, LanVoxEngine, LocalStreamLease, MediaTopology,
+    MemberSyncStatus, NoiseSuppressionMode, RoomSnapshot, VideoPacket,
 };
 use lanvox_net::TunnelPrivilegeMode;
-use lanvox_proto::NetworkMode;
+use lanvox_proto::{NetworkMode, StreamMetadata};
 use lanvox_video::{
     resize_rgba_to_fit, CaptureSourceDescriptor, CapturedFrame, EncodedVideoFrame, FrameCapturer,
-    ScreenSharePipeline, VideoCodec, VideoEncoderConfig, VideoError, VideoPacketizer,
-    VideoTelemetry, WindowsFrameCapturer,
+    FrameTimeline, ScreenSharePipeline, VideoCodec, VideoEncoderConfig, VideoError,
+    VideoPacketizer, VideoTelemetry, WindowsFrameCapturer,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
+
+#[cfg(test)]
+mod screen_lifecycle_tests;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerNodeDto {
@@ -285,10 +288,73 @@ fn screen_share_encoder_config(
 // ScreenSharePipeline currently has no payload-limit setter (its default is 1160).
 const QUIC_VIDEO_MAX_PAYLOAD_BYTES: usize = 1100;
 const VIDEO_FORWARD_QUEUE_CAPACITY: usize = 2;
+const CAPTURE_ERROR_GRACE: Duration = Duration::from_secs(2);
+
+struct OutboundVideoFrame {
+    packets: Vec<VideoPacket>,
+    metadata: StreamMetadata,
+    first_frame_id: u32,
+    keyframe: bool,
+}
+
+struct StreamPublication {
+    engine: Arc<LanVoxEngine>,
+    lease: Mutex<LocalStreamLease>,
+}
+
+impl StreamPublication {
+    fn stop(&self) {
+        self.engine.stop_local_stream(&self.lease.lock().unwrap());
+    }
+
+    fn is_current(&self) -> bool {
+        self.engine
+            .is_local_stream_current(&self.lease.lock().unwrap())
+    }
+
+    fn frame_timeline(&self) -> FrameTimeline {
+        self.lease.lock().unwrap().frame_timeline()
+    }
+
+    fn publish(&self, metadata: StreamMetadata, first_frame_id: u32, replace: bool) -> bool {
+        let mut lease = self.lease.lock().unwrap();
+        if !self.engine.is_local_stream_current(&lease) {
+            return false;
+        }
+        if replace {
+            let Some(next) = self.engine.begin_local_stream() else {
+                return false;
+            };
+            *lease = next;
+        }
+        self.engine
+            .publish_local_stream(&lease, metadata, first_frame_id)
+    }
+
+    async fn send(&self, packets: Vec<VideoPacket>) -> usize {
+        let lease = self.lease.lock().unwrap().clone();
+        self.engine
+            .send_video_packets_for_stream(&lease, packets)
+            .await
+    }
+}
+
+/// Every exit, including a cancelled task or panicking capture worker, revokes
+/// its own lease. Revoking an old lease cannot affect a replacement share.
+struct StopStreamOnDrop(Option<Arc<StreamPublication>>);
+
+impl Drop for StopStreamOnDrop {
+    fn drop(&mut self) {
+        if let Some(publication) = &self.0 {
+            publication.stop();
+        }
+    }
+}
 
 struct VideoPacketForwarder {
-    sender: tokio::sync::mpsc::Sender<Vec<VideoPacket>>,
+    sender: tokio::sync::mpsc::Sender<OutboundVideoFrame>,
     keyframe_requested: Arc<AtomicBool>,
+    publication: Option<Arc<StreamPublication>>,
     worker: tokio::task::JoinHandle<()>,
 }
 
@@ -296,20 +362,40 @@ impl VideoPacketForwarder {
     fn start(engine: Arc<LanVoxEngine>) -> Option<Self> {
         // Synchronous embedders/tests still get local capture without a runtime.
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(VIDEO_FORWARD_QUEUE_CAPACITY);
+        let publication = engine.begin_local_stream().map(|lease| {
+            Arc::new(StreamPublication {
+                engine: engine.clone(),
+                lease: Mutex::new(lease),
+            })
+        });
+        let (sender, mut receiver) =
+            tokio::sync::mpsc::channel::<OutboundVideoFrame>(VIDEO_FORWARD_QUEUE_CAPACITY);
         let keyframe_requested = Arc::new(AtomicBool::new(false));
         let request = Arc::clone(&keyframe_requested);
+        let worker_publication = publication.clone();
         let worker = runtime.spawn(async move {
+            let _stop = StopStreamOnDrop(worker_publication.clone());
+            let mut published = None::<StreamMetadata>;
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             let mut last_recovery = None::<Instant>;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
+                        if worker_publication.as_ref().is_some_and(|publication| !publication.is_current()) { break }
                         if engine.take_video_keyframe_request().await { request.store(true, Ordering::Relaxed); }
                     }
-                    packets = receiver.recv() => {
-                        let Some(packets) = packets else { break };
-                        if engine.send_video_packets(packets).await == 0
+                    frame = receiver.recv() => {
+                        let Some(frame) = frame else { break };
+                        let deliveries = if let Some(publication) = &worker_publication {
+                            if !publication.is_current() { break }
+                            if published.as_ref() != Some(&frame.metadata) {
+                                if !frame.keyframe { request.store(true, Ordering::Relaxed); continue }
+                                if !publication.publish(frame.metadata.clone(), frame.first_frame_id, published.is_some()) { break }
+                                published = Some(frame.metadata);
+                            }
+                            publication.send(frame.packets).await
+                        } else { 0 };
+                        if deliveries == 0
                             && last_recovery.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                     // No live transport must not strand a later peer on deltas.
                             request.store(true, Ordering::Relaxed);
@@ -322,6 +408,7 @@ impl VideoPacketForwarder {
         Some(Self {
             sender,
             keyframe_requested,
+            publication,
             worker,
         })
     }
@@ -329,6 +416,9 @@ impl VideoPacketForwarder {
 
 impl Drop for VideoPacketForwarder {
     fn drop(&mut self) {
+        if let Some(publication) = &self.publication {
+            publication.stop();
+        }
         // Cancel queued/in-flight sends even if the engine's session lock is busy.
         self.worker.abort();
     }
@@ -358,11 +448,30 @@ fn queue_video_frame(
     pipeline: &mut ScreenSharePipeline,
     packets: Vec<VideoPacket>,
     packetizer: &mut VideoPacketizer,
-    sender: &tokio::sync::mpsc::Sender<Vec<VideoPacket>>,
+    sender: &tokio::sync::mpsc::Sender<OutboundVideoFrame>,
 ) {
+    let info = pipeline.last_outbound_frame_info();
     let queued = repacketize_video_frame(packets, packetizer)
         .ok()
-        .is_some_and(|packets| sender.try_send(packets).is_ok());
+        .zip(info)
+        .is_some_and(|(packets, info)| {
+            sender
+                .try_send(OutboundVideoFrame {
+                    packets,
+                    metadata: StreamMetadata {
+                        stream_id: lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+                        codec: "lanvox-screen".into(),
+                        width: info.width as u16,
+                        height: info.height as u16,
+                        fps: pipeline.telemetry().target_fps,
+                        max_bitrate_kbps: pipeline.target_bitrate_kbps(),
+                        has_game_audio: false,
+                    },
+                    first_frame_id: info.frame_id,
+                    keyframe: info.keyframe,
+                })
+                .is_ok()
+        });
     if !queued {
         // Drop a whole excess/oversized frame, not individual fragments. The
         // next published frame must not reference an unsent codec frame.
@@ -374,6 +483,7 @@ struct ScreenShareWorkerState {
     pipeline: ScreenSharePipeline,
     // Cache only the fitted frame. IPC clones the Arc and encodes outside locks.
     preview: Option<Arc<CapturedFrame>>,
+    terminal_error: Option<String>,
 }
 
 struct ScreenShareSession {
@@ -389,6 +499,9 @@ impl ScreenShareSession {
         forwarder: Option<VideoPacketForwarder>,
     ) -> Result<(Self, VideoTelemetry), String> {
         let initial_telemetry = pipeline.telemetry();
+        let publication = forwarder
+            .as_ref()
+            .and_then(|forwarder| forwarder.publication.clone());
         let outbound = forwarder.as_ref().map(|forwarder| {
             (
                 forwarder.sender.clone(),
@@ -404,6 +517,7 @@ impl ScreenShareSession {
             shared: Arc::new(Mutex::new(ScreenShareWorkerState {
                 pipeline,
                 preview: None,
+                terminal_error: None,
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -415,41 +529,72 @@ impl ScreenShareSession {
             thread::Builder::new()
                 .name("lanvox-screen-share".into())
                 .spawn(move || {
-                    while !stop_flag.load(Ordering::Relaxed) {
-                        let delay = {
-                            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                            if outbound
+                    let _stop = StopStreamOnDrop(publication.clone());
+                    let mut failed_since = None::<Instant>;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            if publication
                                 .as_ref()
-                                .is_some_and(|(_, request)| request.swap(false, Ordering::Relaxed))
+                                .is_some_and(|publication| !publication.is_current())
                             {
-                                shared.pipeline.request_keyframe();
+                                break;
                             }
-                            // Capture/encode errors remain in pipeline telemetry.
-                            if let Ok(Some(packets)) = shared.pipeline.poll_outbound() {
-                                shared.preview = shared
-                                    .pipeline
-                                    .latest_preview_frame()
-                                    .and_then(|frame| resize_rgba_to_fit(frame, 640, 360).ok())
-                                    .map(Arc::new);
-                                if let Some((sender, _)) = &outbound {
-                                    // No runtime calls or transport waits on this OS thread.
-                                    queue_video_frame(
-                                        &mut shared.pipeline,
-                                        packets,
-                                        &mut packetizer,
-                                        sender,
-                                    );
+                            let delay = {
+                                let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                if outbound.as_ref().is_some_and(|(_, request)| {
+                                    request.swap(false, Ordering::Relaxed)
+                                }) {
+                                    shared.pipeline.request_keyframe();
                                 }
-                            }
-                            shared
-                                .pipeline
-                                .time_until_next_frame(Instant::now())
-                                .min(Duration::from_millis(50))
-                        };
-                        // Never hold a mutex while waiting. Unpark makes stop
-                        // immediate even at 1 FPS; the cap also bounds idle waits.
-                        thread::park_timeout(delay);
+                                match shared.pipeline.poll_outbound() {
+                                    Ok(Some(packets)) => {
+                                        failed_since = None;
+                                        shared.preview = shared
+                                            .pipeline
+                                            .latest_preview_frame()
+                                            .and_then(|frame| {
+                                                resize_rgba_to_fit(frame, 640, 360).ok()
+                                            })
+                                            .map(Arc::new);
+                                        if let Some((sender, _)) = &outbound {
+                                            // No runtime calls or transport waits on this OS thread.
+                                            queue_video_frame(
+                                                &mut shared.pipeline,
+                                                packets,
+                                                &mut packetizer,
+                                                sender,
+                                            );
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        let first_failure =
+                                            failed_since.get_or_insert_with(Instant::now);
+                                        if first_failure.elapsed() >= CAPTURE_ERROR_GRACE {
+                                            shared.terminal_error = Some(error.to_string());
+                                            break;
+                                        }
+                                    }
+                                };
+                                shared
+                                    .pipeline
+                                    .time_until_next_frame(Instant::now())
+                                    .min(Duration::from_millis(50))
+                            };
+                            // Never hold a mutex while waiting. Unpark makes stop
+                            // immediate even at 1 FPS; the cap also bounds idle waits.
+                            thread::park_timeout(delay);
+                        }
+                    }));
+                    if let Some(publication) = &publication {
+                        publication.stop();
                     }
+                    let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if result.is_err() {
+                        shared.terminal_error = Some("screen-share worker panicked".into());
+                    }
+                    shared.pipeline.stop();
+                    shared.preview = None;
                 })
                 .map_err(|e| e.to_string())?,
         );
@@ -457,11 +602,12 @@ impl ScreenShareSession {
     }
 
     fn telemetry(&self) -> VideoTelemetry {
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pipeline
-            .telemetry()
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut telemetry = shared.pipeline.telemetry();
+        if let Some(error) = &shared.terminal_error {
+            telemetry.last_error = Some(error.clone());
+        }
+        telemetry
     }
 
     fn preview(&self) -> Option<Arc<CapturedFrame>> {
@@ -484,6 +630,9 @@ impl ScreenShareSession {
         shared.pipeline.stop();
         shared.preview = None;
         let mut telemetry = shared.pipeline.telemetry();
+        if let Some(error) = &shared.terminal_error {
+            telemetry.last_error = Some(error.clone());
+        }
         if panicked {
             telemetry.last_error = Some("screen-share worker panicked".into());
         }
@@ -500,7 +649,7 @@ impl Drop for ScreenShareSession {
 #[derive(Default)]
 struct ScreenShareManager {
     session: Option<ScreenShareSession>,
-    frame_counter: Arc<std::sync::atomic::AtomicU32>,
+    frame_timeline: FrameTimeline,
 }
 
 impl ScreenShareManager {
@@ -513,11 +662,16 @@ impl ScreenShareManager {
         forwarder: Option<VideoPacketForwarder>,
     ) -> Result<VideoTelemetry, String> {
         self.stop();
+        let frame_timeline = forwarder
+            .as_ref()
+            .and_then(|forwarder| forwarder.publication.as_ref())
+            .map(|publication| publication.frame_timeline())
+            .unwrap_or_else(|| self.frame_timeline.clone());
         let software_h264 = config.preferred_codecs.contains(&VideoCodec::H264);
         let mut pipeline = if config.preferred_codecs.contains(&VideoCodec::H264) {
             let encoder = lanvox_video::h264::H264ScreenEncoder::new(&config)
                 .map_err(|e| e.to_string())?
-                .with_frame_counter(self.frame_counter.clone());
+                .with_frame_timeline(frame_timeline.clone());
             ScreenSharePipeline::with_components(
                 capturer,
                 Box::new(encoder),
@@ -526,7 +680,15 @@ impl ScreenShareManager {
                 lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
             )
         } else {
-            ScreenSharePipeline::new(capturer, config, lanvox_core::VIDEO_MEDIA_STREAM_ID as u8)
+            ScreenSharePipeline::with_components(
+                capturer,
+                Box::new(
+                    lanvox_video::LanVoxScreenCodec::new().with_frame_timeline(frame_timeline),
+                ),
+                Box::new(lanvox_video::LanVoxScreenCodec::new()),
+                config,
+                lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+            )
         }
         .map_err(|e| e.to_string())?;
         if software_h264 {
@@ -830,6 +992,7 @@ async fn leave_room(
     if let Some(task) = state.voice_monitor.lock().unwrap().take() {
         task.abort();
     }
+    state.stop_screen_share();
     state.engine.leave_room().await.map_err(|e| e.to_string())?;
     mobile::stop_voice(&app).await;
     Ok(RoomSnapshotDto::from(state.engine.snapshot()))
@@ -1661,8 +1824,8 @@ mod tests {
         assert_eq!(receiver.len(), VIDEO_FORWARD_QUEUE_CAPACITY);
         assert!(pipeline.latest_preview_frame().is_some());
         let mut remote = lanvox_video::RemoteVideoRegistry::new();
-        while let Ok(packets) = receiver.try_recv() {
-            for packet in packets {
+        while let Ok(frame) = receiver.try_recv() {
+            for packet in frame.packets {
                 remote.receive_packet("local", packet).unwrap();
             }
         }
@@ -1673,7 +1836,7 @@ mod tests {
             .unwrap();
         assert!(recovery[0].header.flags.is_key_frame());
         queue_video_frame(&mut pipeline, recovery, &mut packetizer, &sender);
-        for packet in receiver.try_recv().unwrap() {
+        for packet in receiver.try_recv().unwrap().packets {
             remote.receive_packet("local", packet).unwrap();
         }
         assert_eq!(remote.peer_stats()[0].frames_decoded, 3);
@@ -1708,9 +1871,10 @@ mod tests {
         let forwarder = VideoPacketForwarder::start(engine).unwrap();
         let sender = forwarder.sender.clone();
         let mut pipeline = synthetic_pipeline();
-        sender
-            .try_send(pipeline.poll_outbound().unwrap().unwrap())
-            .unwrap();
+        let packets = pipeline.poll_outbound().unwrap().unwrap();
+        let mut packetizer =
+            VideoPacketizer::with_max_payload_bytes(2, QUIC_VIDEO_MAX_PAYLOAD_BYTES).unwrap();
+        queue_video_frame(&mut pipeline, packets, &mut packetizer, &sender);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !forwarder.keyframe_requested.load(Ordering::Relaxed) {
                 tokio::task::yield_now().await;

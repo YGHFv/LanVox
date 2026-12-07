@@ -1,8 +1,12 @@
 //! Bounded, receive-only screen decoding for independently authenticated peers.
-//! One negotiated LanVox Screen stream is admitted per peer. Call `remove_peer`
-//! before restarting its frame-ID timeline or changing its stream ID/codec.
+//! One negotiated LanVox Screen stream is admitted per peer. Confirmed policies
+//! survive decoder cleanup; only an actual overlay departure may forget them.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +20,33 @@ use crate::{
 pub const DEFAULT_MAX_REMOTE_STREAMS: usize = 8;
 const MAX_PEER_ID_BYTES: usize = 256;
 const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_secs(1);
+const MAX_STREAM_POLICIES: usize = 64;
+
+/// Authenticated stream declaration. Identity and revision ordering are checked
+/// by the member-state owner before installing this receive policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoStreamFence {
+    pub session_id: [u8; 16],
+    pub stream_generation: u64,
+    pub first_frame_id: u32,
+}
+
+/// Local queue lease, never serialized. A changed policy invalidates all old
+/// leases even when the same numeric frame floor might later be observed.
+#[derive(Debug, Clone)]
+pub struct VideoReceiveFence(Option<Arc<()>>);
+
+#[derive(Debug)]
+struct StreamPolicy {
+    active: Option<VideoStreamFence>,
+    last_active: Option<VideoStreamFence>,
+    lease: Arc<()>,
+}
+
+/// RFC1982 comparison including equality, excluding the ambiguous half-space.
+pub fn frame_at_or_after(frame_id: u32, first_frame_id: u32) -> bool {
+    frame_id.wrapping_sub(first_frame_id) < (1_u32 << 31)
+}
 
 /// Cumulative counters for one admitted peer, reset on removal/expiry/eviction.
 /// Packets include duplicates and rejected datagrams offered to an existing peer.
@@ -148,6 +179,7 @@ pub struct RemoteVideoRegistry {
     // Small bounded collection, kept in receive order to break equal-time LRU
     // ties without a sequence counter that could wrap or grow a history queue.
     peers: Vec<RemotePeerVideo>,
+    policies: BTreeMap<String, StreamPolicy>,
 }
 
 impl Default for RemoteVideoRegistry {
@@ -155,6 +187,7 @@ impl Default for RemoteVideoRegistry {
         Self {
             max_streams: DEFAULT_MAX_REMOTE_STREAMS,
             peers: Vec::new(),
+            policies: BTreeMap::new(),
         }
     }
 }
@@ -173,7 +206,107 @@ impl RemoteVideoRegistry {
         Ok(Self {
             max_streams,
             peers: Vec::new(),
+            policies: BTreeMap::new(),
         })
+    }
+
+    /// None is an explicit confirmed stop, never a return to legacy admission.
+    /// Repeating the same state is harmless. A stopped generation cannot be
+    /// reused within its presence session; a new session is independently valid.
+    pub fn set_stream_policy(
+        &mut self,
+        peer_id: &str,
+        active: Option<VideoStreamFence>,
+    ) -> Result<bool, VideoError> {
+        validate_peer_id(peer_id)?;
+        if active.is_some_and(|fence| fence.stream_generation == 0) {
+            return Err(VideoError::InvalidConfig(
+                "stream generation must be nonzero",
+            ));
+        }
+        if let Some(policy) = self.policies.get(peer_id) {
+            if policy.active == active {
+                return Ok(false);
+            }
+            if let (Some(last), Some(next)) = (policy.last_active, active) {
+                if last.session_id == next.session_id
+                    && (next.stream_generation <= last.stream_generation
+                        || next.first_frame_id == last.first_frame_id
+                        || !frame_at_or_after(next.first_frame_id, last.first_frame_id))
+                {
+                    return Err(VideoError::InvalidConfig(
+                        "stream generation or frame timeline regressed",
+                    ));
+                }
+            }
+        } else if self.policies.len() >= MAX_STREAM_POLICIES {
+            return Err(VideoError::InvalidConfig(
+                "remote stream policy capacity reached",
+            ));
+        }
+        let last_active = active.or_else(|| self.policies.get(peer_id).and_then(|p| p.last_active));
+        self.policies.insert(
+            peer_id.to_owned(),
+            StreamPolicy {
+                active,
+                last_active,
+                lease: Arc::new(()),
+            },
+        );
+        self.remove_peer(peer_id);
+        Ok(true)
+    }
+
+    pub fn is_receive_fence_current(&self, peer_id: &str, fence: &VideoReceiveFence) -> bool {
+        match (self.policies.get(peer_id), &fence.0) {
+            (None, None) => true,
+            (Some(policy), Some(lease)) => {
+                policy.active.is_some() && Arc::ptr_eq(&policy.lease, lease)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn capture_receive_fence(
+        &self,
+        peer_id: &str,
+        packet: &VideoPacket,
+    ) -> Option<VideoReceiveFence> {
+        if validate_peer_id(peer_id).is_err() {
+            return None;
+        }
+        match self.policies.get(peer_id) {
+            None => Some(VideoReceiveFence(None)),
+            Some(policy) => {
+                let active = policy.active?;
+                (packet.header.stream_id == 2
+                    && frame_at_or_after(packet.header.frame_id, active.first_frame_id))
+                .then(|| VideoReceiveFence(Some(policy.lease.clone())))
+            }
+        }
+    }
+
+    pub fn receive_packet_fenced(
+        &mut self,
+        peer_id: &str,
+        packet: VideoPacket,
+        fence: &VideoReceiveFence,
+    ) -> Result<bool, VideoError> {
+        if !self.is_receive_fence_current(peer_id, fence) {
+            return Ok(false);
+        }
+        self.receive_packet(peer_id, packet)
+    }
+
+    /// Releases codec state while preserving room-lifetime policies/tombstones.
+    pub fn clear_decoders(&mut self) {
+        self.peers.clear();
+    }
+
+    /// Only for actual overlay departure, after retiring its transport/queues.
+    pub fn forget_peer(&mut self, peer_id: &str) {
+        self.remove_peer(peer_id);
+        self.policies.remove(peer_id);
     }
 
     /// Returns true only when a new preview was decoded for this peer. A malformed
@@ -196,10 +329,9 @@ impl RemoteVideoRegistry {
         packet: VideoPacket,
         now: Instant,
     ) -> Result<bool, VideoError> {
-        if peer_id.is_empty() || peer_id.len() > MAX_PEER_ID_BYTES {
-            return Err(VideoError::InvalidPacket(
-                "peer ID must contain between 1 and 256 UTF-8 bytes",
-            ));
+        validate_peer_id(peer_id)?;
+        if self.capture_receive_fence(peer_id, &packet).is_none() {
+            return Ok(false);
         }
         if let Some(index) = self
             .peers
@@ -241,6 +373,22 @@ impl RemoteVideoRegistry {
     /// one PLI per second, regardless of other peers' cooldowns.
     pub fn take_keyframe_requests(&mut self) -> Vec<String> {
         self.take_keyframe_requests_at(Instant::now())
+    }
+
+    pub fn take_keyframe_requests_fenced(&mut self) -> Vec<(String, VideoReceiveFence)> {
+        self.take_keyframe_requests()
+            .into_iter()
+            .filter_map(|peer| {
+                let lease = match self.policies.get(&peer) {
+                    Some(policy) if policy.active.is_some() => {
+                        VideoReceiveFence(Some(policy.lease.clone()))
+                    }
+                    Some(_) => return None,
+                    None => VideoReceiveFence(None),
+                };
+                Some((peer, lease))
+            })
+            .collect()
     }
 
     pub fn take_keyframe_requests_at(&mut self, now: Instant) -> Vec<String> {
@@ -295,6 +443,15 @@ impl RemoteVideoRegistry {
             true
         });
     }
+}
+
+fn validate_peer_id(peer_id: &str) -> Result<(), VideoError> {
+    if peer_id.is_empty() || peer_id.len() > MAX_PEER_ID_BYTES {
+        return Err(VideoError::InvalidPacket(
+            "peer ID must contain between 1 and 256 UTF-8 bytes",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -907,5 +1064,141 @@ mod tests {
         assert!(registry
             .take_keyframe_requests_at(start + Duration::from_secs(2))
             .is_empty());
+    }
+
+    fn fence(generation: u64, first_frame_id: u32) -> VideoStreamFence {
+        VideoStreamFence {
+            session_id: [1; 16],
+            stream_generation: generation,
+            first_frame_id,
+        }
+    }
+
+    #[test]
+    fn authenticated_stream_stop_and_replacement_fence_real_packets_and_queued_leases() {
+        let mut registry = RemoteVideoRegistry::new();
+        let mut sender = Sender::new(2, 32, 32, 4);
+        let (old_frame, old_key) = sender.next(true);
+        let legacy = registry.capture_receive_fence("peer", &old_key[0]).unwrap();
+        assert_eq!(deliver(&mut registry, "peer", &old_key, Instant::now()), 1);
+        assert!(registry
+            .set_stream_policy("peer", Some(fence(1, 0)))
+            .unwrap());
+        assert!(!registry.is_receive_fence_current("peer", &legacy));
+        assert!(!registry
+            .receive_packet_fenced("peer", old_key[0].clone(), &legacy)
+            .unwrap());
+        assert!(registry.latest_frame("peer").is_none());
+        let first_lease = registry.capture_receive_fence("peer", &old_key[0]).unwrap();
+        for packet in &old_key {
+            registry
+                .receive_packet_fenced("peer", packet.clone(), &first_lease)
+                .unwrap();
+        }
+        assert_eq!(registry.latest_frame("peer"), Some(&old_frame));
+        assert!(!registry
+            .set_stream_policy("peer", Some(fence(1, 0)))
+            .unwrap());
+        assert!(registry.is_receive_fence_current("peer", &first_lease));
+        assert_eq!(stats(&registry, "peer").frames_decoded, 1);
+        let queued_delta = sender.next(false).1; // frame 1, queued before stop
+        assert!(registry.set_stream_policy("peer", None).unwrap());
+        assert!(registry.latest_frame("peer").is_none());
+        assert!(registry.peer_stats().is_empty());
+        for packet in old_key.iter().chain(&queued_delta) {
+            assert!(registry.capture_receive_fence("peer", packet).is_none());
+            assert!(!registry.receive_packet("peer", packet.clone()).unwrap());
+            assert!(!registry
+                .receive_packet_fenced("peer", packet.clone(), &first_lease)
+                .unwrap());
+        }
+        registry.clear_decoders();
+        assert!(registry
+            .set_stream_policy("peer", Some(fence(1, 2)))
+            .is_err());
+        assert!(registry
+            .set_stream_policy("peer", Some(fence(2, 1 << 31)))
+            .is_err());
+        let (new_frame, new_key) = sender.next(true); // frame 2
+        assert!(registry
+            .set_stream_policy("peer", Some(fence(2, 2)))
+            .unwrap());
+        let second_lease = registry.capture_receive_fence("peer", &new_key[0]).unwrap();
+        assert!(!registry.is_receive_fence_current("peer", &first_lease));
+        for packet in &old_key {
+            assert!(!registry
+                .receive_packet_fenced("peer", packet.clone(), &second_lease)
+                .unwrap());
+        }
+        assert_eq!(deliver(&mut registry, "peer", &new_key, Instant::now()), 1);
+        assert_eq!(registry.latest_frame("peer"), Some(&new_frame));
+        assert_eq!(stats(&registry, "peer").frames_decoded, 1);
+        registry.remove_peer("peer"); // e.g. media connection replacement
+        assert!(registry.is_receive_fence_current("peer", &second_lease));
+        assert!(registry
+            .capture_receive_fence("peer", &old_key[0])
+            .is_none());
+        // Losing the new keyframe requests recovery with this exact lease.
+        let delta = sender.next(false).1;
+        assert_eq!(
+            reject_frame(&mut registry, "peer", &delta, Instant::now()),
+            VideoError::KeyframeRequired
+        );
+        let requests = registry.take_keyframe_requests_fenced();
+        assert_eq!(requests.len(), 1);
+        assert!(registry.is_receive_fence_current(&requests[0].0, &requests[0].1));
+        registry.set_stream_policy("peer", None).unwrap();
+        assert!(!registry.is_receive_fence_current(&requests[0].0, &requests[0].1));
+        assert!(registry.take_keyframe_requests_fenced().is_empty());
+        // Only a new confirmed presence session may restart its ID space.
+        let restarted = VideoStreamFence {
+            session_id: [2; 16],
+            ..fence(1, 0)
+        };
+        registry.set_stream_policy("peer", Some(restarted)).unwrap();
+        assert_eq!(deliver(&mut registry, "peer", &old_key, Instant::now()), 1);
+        registry.forget_peer("peer");
+        assert!(registry
+            .capture_receive_fence("peer", &old_key[0])
+            .is_some());
+    }
+
+    #[test]
+    fn policy_tombstones_are_bounded_independent_of_decoder_lru_and_serial_wrap() {
+        let mut registry = RemoteVideoRegistry::with_capacity(1).unwrap();
+        let mut a = Sender::new(2, 16, 16, 0);
+        let packets = a.next(true).1;
+        registry.set_stream_policy("a", Some(fence(1, 0))).unwrap();
+        registry.set_stream_policy("b", Some(fence(1, 0))).unwrap();
+        deliver(&mut registry, "a", &packets, Instant::now());
+        deliver(&mut registry, "b", &packets, Instant::now());
+        assert_eq!(registry.peer_stats().len(), 1);
+        assert!(registry.latest_frame("a").is_none());
+        registry.set_stream_policy("a", None).unwrap();
+        for n in 2..MAX_STREAM_POLICIES {
+            registry.set_stream_policy(&format!("p{n}"), None).unwrap();
+        }
+        assert!(registry.set_stream_policy("extra", None).is_err());
+        registry.clear_decoders();
+        assert_eq!(registry.policies.len(), MAX_STREAM_POLICIES);
+        assert!(registry.capture_receive_fence("a", &packets[0]).is_none());
+        registry.forget_peer("a");
+        registry.set_stream_policy("extra", None).unwrap();
+        assert_eq!(registry.policies.len(), MAX_STREAM_POLICIES);
+        assert!(frame_at_or_after(0, u32::MAX));
+        assert!(frame_at_or_after(u32::MAX, u32::MAX));
+        assert!(!frame_at_or_after(u32::MAX, 0));
+        assert!(!frame_at_or_after(1 << 31, 0));
+        registry.forget_peer("extra");
+        registry
+            .set_stream_policy("wrap", Some(fence(1, u32::MAX)))
+            .unwrap();
+        let mut packet = packets[0].clone();
+        packet.header.frame_id = 0;
+        assert!(registry.capture_receive_fence("wrap", &packet).is_some());
+        packet.header.frame_id = u32::MAX - 1;
+        assert!(registry.capture_receive_fence("wrap", &packet).is_none());
+        packet.header.frame_id = u32::MAX.wrapping_add(1 << 31);
+        assert!(registry.capture_receive_fence("wrap", &packet).is_none());
     }
 }

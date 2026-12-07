@@ -3195,6 +3195,7 @@ dependencies = [
 name = "lanvox-desktop"
 version = "0.1.2"
 dependencies = [
+ "async-trait",
  "jpeg-encoder",
  "lanvox-core",
  "lanvox-net",

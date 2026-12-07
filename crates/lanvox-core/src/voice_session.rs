@@ -21,7 +21,9 @@ use lanvox_proto::{
 use lanvox_transport::{
     CertificateFingerprint, QuicIdentity, QuicMediaEndpoint, QuicPeerSession, TransportError,
 };
-use lanvox_video::{CapturedFrame, RemotePeerVideoStats, RemoteVideoRegistry, VideoPacket};
+use lanvox_video::{
+    CapturedFrame, RemotePeerVideoStats, RemoteVideoRegistry, VideoPacket, VideoReceiveFence,
+};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -149,6 +151,7 @@ impl VoicePeerConnector {
 struct InboundVideo {
     peer_id: String,
     packet: VideoPacket,
+    stream_fence: VideoReceiveFence,
     // Queued packets from an old connection cannot resurrect a removed preview.
     finished: Arc<AtomicBool>,
 }
@@ -322,7 +325,10 @@ impl VoiceSession {
         let connections: Connections = Arc::new(Mutex::new(BTreeMap::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let decoder_shutdown = Arc::new(Notify::new());
-        let remote_video = Arc::new(Mutex::new(RemoteVideoRegistry::new()));
+        let remote_video = member_sync.as_ref().map_or_else(
+            || Arc::new(Mutex::new(RemoteVideoRegistry::new())),
+            |bridge| bridge.remote_video.clone(),
+        );
         let (video_tx, mut video_rx) = mpsc::channel::<InboundVideo>(VIDEO_RECEIVE_QUEUE_CAPACITY);
         let media = PeerMedia {
             channels: channels.clone(),
@@ -359,10 +365,14 @@ impl VoiceSession {
                         break;
                     }
                     let mut registry = registry.lock().unwrap();
-                    if !incoming.finished.load(Ordering::Acquire) {
-                        if let Err(error) =
-                            registry.receive_packet(&incoming.peer_id, incoming.packet)
-                        {
+                    if !stopped.load(Ordering::Acquire)
+                        && !incoming.finished.load(Ordering::Acquire)
+                    {
+                        if let Err(error) = registry.receive_packet_fenced(
+                            &incoming.peer_id,
+                            incoming.packet,
+                            &incoming.stream_fence,
+                        ) {
                             tracing::debug!(%error, peer_id = %incoming.peer_id, "remote video packet rejected");
                         }
                     }
@@ -454,14 +464,31 @@ impl VoiceSession {
                 let mut tick = tokio::time::interval(Duration::from_millis(200));
                 loop {
                     tick.tick().await;
-                    let ids = registry.lock().unwrap().take_keyframe_requests();
+                    // Never acquire connections while holding the registry:
+                    // registration/cleanup take connections -> registry.
+                    let pending = registry.lock().unwrap().take_keyframe_requests_fenced();
                     let requests: Vec<_> = {
                         let peers = connections.lock().unwrap();
-                        ids.iter()
-                            .filter_map(|id| peers.get(id).map(|p| p.transport.clone()))
+                        pending
+                            .into_iter()
+                            .filter_map(|(id, fence)| {
+                                peers
+                                    .get(&id)
+                                    .map(|p| (id, fence, p.transport.clone(), p.finished.clone()))
+                            })
                             .collect()
                     };
-                    for peer in requests {
+                    for (id, fence, peer, finished) in requests {
+                        if finished.load(Ordering::Acquire)
+                            || !registry
+                                .lock()
+                                .unwrap()
+                                .is_receive_fence_current(&id, &fence)
+                        {
+                            continue;
+                        }
+                        // Locks are released before transport admission. A PLI
+                        // already queued on the reliable stream is not revocable.
                         let _ = tokio::time::timeout(
                             Duration::from_millis(100),
                             peer.send_control(SignalingMessage::RequestKeyFrame {
@@ -649,7 +676,11 @@ impl VoiceSession {
     }
 
     fn close(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        // An already stopped old object may outlive its replacement, sharing
+        // the room registry. Drop must not clear the new object's decoder.
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
         // notify_one retains a permit even if the worker has not begun waiting.
         self.decoder_shutdown.notify_one();
         for task in &self.tasks {
@@ -657,7 +688,7 @@ impl VoiceSession {
         }
         self.connections.lock().unwrap().clear();
         self.media.take();
-        *self.remote_video.lock().unwrap() = RemoteVideoRegistry::new();
+        self.remote_video.lock().unwrap().clear_decoders();
         if let Some(endpoint) = &self.endpoint {
             endpoint.close();
         }
@@ -746,11 +777,15 @@ fn register_peer(
                             {
                                 // recv_media already decoded/validated the versioned
                                 // media header. VideoPacket uses exactly that framing.
-                                let _ = media.video_tx.try_send(InboundVideo {
-                                    peer_id: id.clone(),
-                                    packet: VideoPacket { header, payload: payload.to_vec() },
-                                    finished: finished.clone(),
-                                });
+                                let packet = VideoPacket { header, payload: payload.to_vec() };
+                                let stream_fence = media.video.lock().unwrap()
+                                    .capture_receive_fence(&id, &packet);
+                                if let Some(stream_fence) = stream_fence {
+                                    let _ = media.video_tx.try_send(InboundVideo {
+                                        peer_id: id.clone(), packet, stream_fence,
+                                        finished: finished.clone(),
+                                    });
+                                }
                             }
                         }
                         Err(TransportError::Protocol(_)) => continue,

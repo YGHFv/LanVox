@@ -11,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lanvox_audio::{AudioChannels, AudioControls, AudioDeviceSelection, AudioPipelineConfig};
 use lanvox_net::{LocalEndpoint, NetError, NetworkAdapter, PeerNodeInfo, PeerTopologyEvent};
-use lanvox_proto::{NetworkMode, PeerLinkMetrics, PeerMemberState, ProtoError, RoomTicket};
+use lanvox_proto::{
+    MemberStreamState, NetworkMode, PeerLinkMetrics, PeerMemberState, ProtoError, RoomTicket,
+    StreamMetadata,
+};
 use lanvox_transport::TransportConfig;
 use lanvox_video::VideoEncoderConfig;
 use serde::{Deserialize, Serialize};
@@ -30,6 +33,31 @@ pub use voice_session::VIDEO_MEDIA_STREAM_ID;
 pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
 
 const MAX_LOG_ENTRIES: usize = 100;
+
+/// Authority for one pending or published local share. Only the engine can
+/// create it; callbacks retain a clone rather than reconstructing identifiers.
+#[derive(Debug, Clone)]
+pub struct LocalStreamLease {
+    room_generation: [u8; 16],
+    stream_generation: u64,
+    frame_timeline: lanvox_video::FrameTimeline,
+}
+
+impl PartialEq for LocalStreamLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.room_generation == other.room_generation
+            && self.stream_generation == other.stream_generation
+    }
+}
+impl Eq for LocalStreamLease {}
+
+impl LocalStreamLease {
+    /// Every encoder in this presence lifetime must share the same frame space,
+    /// including replacements and codec fallbacks. Rejoining creates a new one.
+    pub fn frame_timeline(&self) -> lanvox_video::FrameTimeline {
+        self.frame_timeline.clone()
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,6 +202,11 @@ struct EngineState {
     member_sync_status: BTreeMap<String, MemberSyncStatus>,
     room_generation: Option<[u8; 16]>,
     local_member_tx: Option<tokio::sync::watch::Sender<(lanvox_proto::LocalMemberState, u64)>>,
+    local_stream_generation: u64,
+    local_stream_lease: Option<LocalStreamLease>,
+    local_stream_last_frame: Option<u32>,
+    local_frame_timeline: lanvox_video::FrameTimeline,
+    remote_video: Arc<std::sync::Mutex<lanvox_video::RemoteVideoRegistry>>,
     topology: TopologyDecision,
     audio: LocalAudioUiState,
     // Distinguish untouched per-launch selections from an explicit reset to
@@ -200,6 +233,13 @@ impl EngineState {
             member_sync_status: BTreeMap::new(),
             room_generation: None,
             local_member_tx: None,
+            local_stream_generation: 0,
+            local_stream_lease: None,
+            local_stream_last_frame: None,
+            local_frame_timeline: lanvox_video::FrameTimeline::new(),
+            remote_video: Arc::new(std::sync::Mutex::new(
+                lanvox_video::RemoteVideoRegistry::new(),
+            )),
             topology: Self::idle_topology(),
             audio: LocalAudioUiState::from_config(&config.audio),
             audio_devices_selected: false,
@@ -331,7 +371,76 @@ impl EngineState {
         self.member_sync_status.clear();
         self.room_generation = None;
         self.local_member_tx = None;
+        self.local_stream_lease = None;
+        self.local_stream_last_frame = None;
+        self.local_frame_timeline = lanvox_video::FrameTimeline::new();
+        self.remote_video = Arc::new(std::sync::Mutex::new(
+            lanvox_video::RemoteVideoRegistry::new(),
+        ));
         self.topology = Self::idle_topology();
+    }
+
+    fn stream_lease_is_current(&self, lease: &LocalStreamLease) -> bool {
+        self.room_generation == Some(lease.room_generation)
+            && self.local_stream_lease.as_ref() == Some(lease)
+            && self.local_member_tx.is_some()
+    }
+
+    fn stream_packets_are_current(
+        &self,
+        lease: &LocalStreamLease,
+        packets: &[VideoPacket],
+    ) -> bool {
+        if !self.stream_lease_is_current(lease) || packets.is_empty() {
+            return false;
+        }
+        let Some(active) = self
+            .local_member_tx
+            .as_ref()
+            .and_then(|tx| tx.borrow().0.active_stream.clone())
+        else {
+            return false;
+        };
+        active.stream_generation == lease.stream_generation
+            && packets.iter().all(|packet| {
+                packet.header.stream_id == VIDEO_MEDIA_STREAM_ID as u8
+                    && packet.header.packet_type == lanvox_proto::MediaPacketType::Video
+                    && lanvox_video::frame_at_or_after(
+                        packet.header.frame_id,
+                        active.first_frame_id,
+                    )
+            })
+    }
+
+    /// Change only the local member-owned stream and preserve audio/name state.
+    /// None means invalid state or exhausted authority, Some(false) is a no-op.
+    fn set_local_stream(&mut self, stream: Option<MemberStreamState>) -> Option<bool> {
+        let (mut owned, revision) = self.local_member_tx.as_ref()?.borrow().clone();
+        if owned.active_stream == stream {
+            return Some(false);
+        }
+        owned.active_stream = stream;
+        owned.validate().ok()?;
+        let Some(revision) = revision.checked_add(1) else {
+            self.local_member_tx = None;
+            self.local_stream_lease = None;
+            self.log(
+                "error",
+                "Member state revision exhausted; rejoin to establish a fresh session",
+            );
+            return None;
+        };
+        let id = self.endpoint.as_ref()?.peer_id.clone();
+        let member = self.room_state.members.get_mut(&id)?;
+        member.active_stream = owned
+            .active_stream
+            .as_ref()
+            .map(|stream| stream.metadata.clone());
+        member.state_version = revision;
+        self.local_member_tx
+            .as_ref()?
+            .send_replace((owned, revision));
+        Some(true)
     }
 
     fn update_peer(&mut self, peer: PeerNodeInfo) -> bool {
@@ -1039,6 +1148,123 @@ impl LanVoxEngine {
                 .insert(trusted.peer_id, announcement);
         }
         registered.len()
+    }
+
+    /// Replace local share authority before starting capture. The share remains
+    /// pending until its first successfully encoded frame is published.
+    pub fn begin_local_stream(&self) -> Option<LocalStreamLease> {
+        let mut state = self.state.write().unwrap();
+        let room_generation = state.room_generation?;
+        state.local_member_tx.as_ref()?;
+        state.local_stream_lease = None;
+        let changed = state.set_local_stream(None)?;
+        let Some(stream_generation) = state.local_stream_generation.checked_add(1) else {
+            state.local_member_tx = None;
+            state.log(
+                "error",
+                "Local stream generation exhausted; restart to establish fresh authority",
+            );
+            state.publish(&self.snapshots_tx);
+            return None;
+        };
+        state.local_stream_generation = stream_generation;
+        let lease = LocalStreamLease {
+            room_generation,
+            stream_generation,
+            frame_timeline: state.local_frame_timeline.clone(),
+        };
+        state.local_stream_lease = Some(lease.clone());
+        if changed {
+            state.publish(&self.snapshots_tx);
+        }
+        Some(lease)
+    }
+
+    /// Publish actual encoder output once. Repeated identical publication is
+    /// harmless; a different first frame or metadata requires a new lease.
+    pub fn publish_local_stream(
+        &self,
+        lease: &LocalStreamLease,
+        metadata: StreamMetadata,
+        first_frame_id: u32,
+    ) -> bool {
+        let mut state = self.state.write().unwrap();
+        if !state.stream_lease_is_current(lease) {
+            return false;
+        }
+        if metadata.codec != "lanvox-screen"
+            || u64::from(metadata.width) * u64::from(metadata.height)
+                > lanvox_video::MAX_FRAME_PIXELS
+        {
+            return false;
+        }
+        let stream = MemberStreamState {
+            metadata,
+            stream_generation: lease.stream_generation,
+            first_frame_id,
+        };
+        if let Some(active) = state
+            .local_member_tx
+            .as_ref()
+            .and_then(|tx| tx.borrow().0.active_stream.clone())
+        {
+            return active == stream;
+        }
+        if state.local_stream_last_frame.is_some_and(|floor| {
+            first_frame_id == floor || !lanvox_video::frame_at_or_after(first_frame_id, floor)
+        }) {
+            return false;
+        }
+        match state.set_local_stream(Some(stream)) {
+            Some(changed) => {
+                state.local_stream_last_frame = Some(first_frame_id);
+                if changed {
+                    state.publish(&self.snapshots_tx);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop only this lease. Late callbacks cannot clear a replacement share.
+    pub fn stop_local_stream(&self, lease: &LocalStreamLease) -> bool {
+        let mut state = self.state.write().unwrap();
+        if !state.stream_lease_is_current(lease) {
+            return false;
+        }
+        state.local_stream_lease = None;
+        match state.set_local_stream(None) {
+            Some(changed) => {
+                if changed {
+                    state.publish(&self.snapshots_tx);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn is_local_stream_current(&self, lease: &LocalStreamLease) -> bool {
+        self.state.read().unwrap().stream_lease_is_current(lease)
+    }
+
+    /// Admit a frame only after acquiring the current room lock and rechecking
+    /// capture authority. Pending/retired shares and old serial frames fail closed.
+    pub async fn send_video_packets_for_stream(
+        &self,
+        lease: &LocalStreamLease,
+        packets: Vec<VideoPacket>,
+    ) -> usize {
+        let room = self.session.lock().await;
+        let state = self.state.read().unwrap();
+        if !state.stream_packets_are_current(lease, &packets) {
+            return 0;
+        }
+        room.as_ref()
+            .filter(|room| room.generation == lease.room_generation)
+            .and_then(|room| room.voice.as_ref())
+            .map_or(0, |voice| voice.send_video_packets(&packets))
     }
 
     /// Best-effort packet/peer deliveries admitted to the QUIC QoS queues; this

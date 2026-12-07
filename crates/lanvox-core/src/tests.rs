@@ -1731,6 +1731,587 @@ async fn observe_engine_voice_pair(a: &LanVoxEngine, b: &LanVoxEngine) {
     }
 }
 
+fn stream_test_metadata() -> StreamMetadata {
+    StreamMetadata {
+        stream_id: 2,
+        codec: "lanvox-screen".into(),
+        width: 16,
+        height: 16,
+        fps: 30,
+        max_bitrate_kbps: 1000,
+        has_game_audio: false,
+    }
+}
+
+fn stream_test_packets(timeline: lanvox_video::FrameTimeline) -> Vec<VideoPacket> {
+    use lanvox_video::VideoEncoder;
+    let frame = CapturedFrame::new(16, 16, 0, vec![127; 16 * 16 * 4]).unwrap();
+    let encoded = lanvox_video::LanVoxScreenCodec::new()
+        .with_frame_timeline(timeline)
+        .encode(&frame, true)
+        .unwrap();
+    lanvox_video::VideoPacketizer::new(2)
+        .packetize(&encoded)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn local_stream_leases_publish_once_and_isolate_stop_replacement_and_rooms() {
+    let engine = Arc::new(LanVoxEngine::new(
+        Arc::new(TestAdapter::new(NetworkMode::Tailscale, 16)),
+        EngineConfig::default(),
+    ));
+    assert!(engine.begin_local_stream().is_none());
+    let current = engine.clone();
+    let mut body = tokio::spawn(async move {
+        let ticket = current
+            .create_room(
+                "streams".into(),
+                NetworkMode::Tailscale,
+                "local".into(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        let metadata = stream_test_metadata();
+        let first = current.begin_local_stream().unwrap();
+        let first_packets = stream_test_packets(first.frame_timeline());
+        assert_eq!(first_packets[0].header.frame_id, 0);
+        assert!(!current
+            .state
+            .read()
+            .unwrap()
+            .stream_packets_are_current(&first, &first_packets));
+        assert!(current.is_local_stream_current(&first));
+        assert_eq!(
+            current.snapshot().room_state.members["local-test"].state_version,
+            1
+        );
+        assert!(current.snapshot().room_state.members["local-test"]
+            .active_stream
+            .is_none());
+        let mut invalid = metadata.clone();
+        invalid.width = 0;
+        assert!(!current.publish_local_stream(&first, invalid, 10));
+        assert!(current.publish_local_stream(&first, metadata.clone(), 10));
+        assert!(current.publish_local_stream(&first, metadata.clone(), 10));
+        assert!(!current.publish_local_stream(&first, metadata.clone(), 11));
+        assert_eq!(
+            current.snapshot().room_state.members["local-test"].state_version,
+            2
+        );
+        let mut packets = first_packets.clone();
+        for packet in &mut packets {
+            packet.header.frame_id = 10;
+        }
+        assert!(current
+            .state
+            .read()
+            .unwrap()
+            .stream_packets_are_current(&first, &packets));
+        for packet in &mut packets {
+            packet.header.frame_id = 9;
+        }
+        assert!(!current
+            .state
+            .read()
+            .unwrap()
+            .stream_packets_are_current(&first, &packets));
+        for packet in &mut packets {
+            packet.header.frame_id = 10_u32.wrapping_add(1 << 31);
+        }
+        assert!(!current
+            .state
+            .read()
+            .unwrap()
+            .stream_packets_are_current(&first, &packets));
+        current.update_audio_state(true, false, NoiseSuppressionMode::Off);
+        assert_eq!(
+            current.snapshot().room_state.members["local-test"].active_stream,
+            Some(metadata.clone())
+        );
+        let second = current.begin_local_stream().unwrap();
+        assert_eq!(
+            stream_test_packets(second.frame_timeline())[0]
+                .header
+                .frame_id,
+            1
+        );
+        assert!(!current
+            .state
+            .read()
+            .unwrap()
+            .stream_packets_are_current(&first, &first_packets));
+        assert!(!current.is_local_stream_current(&first));
+        assert!(!current.stop_local_stream(&first));
+        assert!(!current.publish_local_stream(&first, metadata.clone(), 12));
+        assert_eq!(
+            current.snapshot().room_state.members["local-test"].state_version,
+            4
+        );
+        assert!(!current.publish_local_stream(&second, metadata.clone(), 10));
+        assert!(!current.publish_local_stream(
+            &second,
+            metadata.clone(),
+            10_u32.wrapping_add(1 << 31)
+        ));
+        assert!(current.publish_local_stream(&second, metadata.clone(), 11));
+        assert!(current.stop_local_stream(&second));
+        assert!(!current.stop_local_stream(&second));
+        assert!(!current.is_local_stream_current(&second));
+        assert_eq!(
+            current.snapshot().room_state.members["local-test"].state_version,
+            6
+        );
+        let pending = current.begin_local_stream().unwrap();
+        assert!(current.stop_local_stream(&pending));
+        assert_eq!(
+            current.snapshot().room_state.members["local-test"].state_version,
+            6
+        );
+        let old_room = current.begin_local_stream().unwrap();
+        // Race a queued callback against leave/rejoin while it is waiting on
+        // the session lock. Authority must be checked after acquiring it.
+        let guard = current.session.lock().await;
+        let queued_engine = current.clone();
+        let queued_lease = old_room.clone();
+        let queued = tokio::spawn(async move {
+            queued_engine
+                .send_video_packets_for_stream(&queued_lease, first_packets)
+                .await
+        });
+        current.state.write().unwrap().room_generation = None;
+        drop(guard);
+        assert_eq!(queued.await.unwrap(), 0);
+        current.leave_room().await.unwrap();
+        current.join_room(&ticket).await.unwrap();
+        let new_room = current.begin_local_stream().unwrap();
+        assert_eq!(
+            stream_test_packets(new_room.frame_timeline())[0]
+                .header
+                .frame_id,
+            0
+        );
+        assert!(!current.is_local_stream_current(&old_room));
+        assert!(!current.stop_local_stream(&old_room));
+        assert!(!current.publish_local_stream(&old_room, metadata.clone(), 12));
+        assert!(current.publish_local_stream(&new_room, metadata, 0));
+        assert_eq!(
+            current.snapshot().room_state.members["local-test"].state_version,
+            2
+        );
+    });
+    let result = timeout(Duration::from_secs(5), &mut body).await;
+    if result.is_err() {
+        body.abort();
+        let _ = body.await;
+    }
+    engine.leave_room().await.unwrap();
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "local stream lifecycle failed: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn authenticated_stream_declarations_fence_queued_frames_without_audio_devices() {
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let a = PresenceTestAdapter::new("alice", 1, routes.clone()).await;
+    let b = PresenceTestAdapter::new("bob", 2, routes).await;
+    a.add(b.peer());
+    b.add(a.peer());
+    let alice = Arc::new(LanVoxEngine::new(a.clone(), EngineConfig::default()));
+    let bob = Arc::new(LanVoxEngine::new(b.clone(), EngineConfig::default()));
+    let aa = alice.clone();
+    let bb = bob.clone();
+    let mut body = tokio::spawn(async move {
+        let ticket = aa
+            .create_room(
+                "shared stream".into(),
+                NetworkMode::Tailscale,
+                "Alice".into(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        bb.join_room(&ticket).await.unwrap();
+        aa.start_room_presence().await.unwrap();
+        bb.start_room_presence().await.unwrap();
+        observe_presence(&bb, |snapshot| {
+            snapshot.member_sync_status.get("alice") == Some(&MemberSyncStatus::Fresh)
+        })
+        .await;
+        let registry = bb.state.read().unwrap().remote_video.clone();
+        assert!(Arc::ptr_eq(
+            &registry,
+            &bb.session
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .member_bridge
+                .as_ref()
+                .unwrap()
+                .remote_video
+        ));
+        let first = aa.begin_local_stream().unwrap();
+        let packets = stream_test_packets(first.frame_timeline());
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .capture_receive_fence("alice", &packets[0])
+                .is_none(),
+            "confirmed idle never falls back to legacy"
+        );
+        let metadata = stream_test_metadata();
+        assert!(aa.publish_local_stream(&first, metadata.clone(), packets[0].header.frame_id));
+        observe_presence(&bb, |snapshot| {
+            snapshot.room_state.members["alice"].active_stream.as_ref() == Some(&metadata)
+        })
+        .await;
+        let old_token = registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("alice", &packets[0])
+            .unwrap();
+        for packet in &packets {
+            registry
+                .lock()
+                .unwrap()
+                .receive_packet_fenced("alice", packet.clone(), &old_token)
+                .unwrap();
+        }
+        assert!(registry.lock().unwrap().latest_frame("alice").is_some());
+        // A freshness timeout clears the declaration display but does not
+        // fabricate a signed stop or change the authenticated video authority.
+        let generation = bb.session.lock().await.as_ref().unwrap().generation;
+        let socket: Arc<dyn AsyncDatagramSocket> = b.socket.clone();
+        crate::room_voice::process_sync_actions(
+            &bb,
+            &socket,
+            generation,
+            &bb.snapshot().peers,
+            vec![crate::member_sync::MemberSyncAction::Stale {
+                peer_id: "alice".into(),
+            }],
+        )
+        .await;
+        assert!(registry
+            .lock()
+            .unwrap()
+            .is_receive_fence_current("alice", &old_token));
+        assert!(aa.stop_local_stream(&first));
+        observe_presence(&bb, |snapshot| {
+            snapshot.room_state.members["alice"].active_stream.is_none()
+                && snapshot.room_state.members["alice"].state_version == 3
+        })
+        .await;
+        assert!(registry.lock().unwrap().latest_frame("alice").is_none());
+        assert!(!registry
+            .lock()
+            .unwrap()
+            .is_receive_fence_current("alice", &old_token));
+        assert!(!registry
+            .lock()
+            .unwrap()
+            .receive_packet_fenced("alice", packets[0].clone(), &old_token)
+            .unwrap());
+        assert!(registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("alice", &packets[0])
+            .is_none());
+        let second = aa.begin_local_stream().unwrap();
+        let replacement = stream_test_packets(second.frame_timeline());
+        assert!(replacement[0].header.frame_id > packets[0].header.frame_id);
+        assert!(aa.publish_local_stream(&second, metadata.clone(), replacement[0].header.frame_id));
+        observe_presence(&bb, |snapshot| {
+            snapshot.room_state.members["alice"].active_stream.as_ref() == Some(&metadata)
+                && snapshot.room_state.members["alice"].state_version == 4
+        })
+        .await;
+        assert!(registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("alice", &packets[0])
+            .is_none());
+        let token = registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("alice", &replacement[0])
+            .unwrap();
+        for packet in replacement {
+            registry
+                .lock()
+                .unwrap()
+                .receive_packet_fenced("alice", packet, &token)
+                .unwrap();
+        }
+        assert!(registry.lock().unwrap().latest_frame("alice").is_some());
+        let identity = {
+            let room = aa.session.lock().await;
+            let room = room.as_ref().unwrap();
+            lanvox_proto::MemberIdentity {
+                peer_id: "alice".into(),
+                session_id: room.member_session_id,
+                fingerprint: room.presence_identity.fingerprint(),
+            }
+        };
+        // Signed member fields remain usable if its video description is
+        // unsupported or exceeds the decoder's pixel ceiling.
+        for (revision, mut unsupported) in [(5, metadata.clone()), (6, metadata.clone())] {
+            if revision == 5 {
+                unsupported.codec = "unknown".into();
+            } else {
+                unsupported.width = 8192;
+                unsupported.height = 8192;
+            }
+            crate::room_voice::process_sync_actions(
+                &bb,
+                &socket,
+                generation,
+                &bb.snapshot().peers,
+                vec![crate::member_sync::MemberSyncAction::Apply {
+                    identity: identity.clone(),
+                    state_revision: revision,
+                    state: lanvox_proto::LocalMemberState {
+                        display_name: "Still Alice".into(),
+                        is_muted: true,
+                        is_deafened: false,
+                        active_stream: Some(lanvox_proto::MemberStreamState {
+                            metadata: unsupported,
+                            stream_generation: second.stream_generation,
+                            first_frame_id: 1,
+                        }),
+                    },
+                    new_session: false,
+                }],
+            )
+            .await;
+            let member = &bb.snapshot().room_state.members["alice"];
+            assert_eq!(member.display_name, "Still Alice");
+            assert!(member.is_muted && member.active_stream.is_none());
+            assert_eq!(member.state_version, revision);
+            assert!(registry.lock().unwrap().latest_frame("alice").is_none());
+            assert!(!registry
+                .lock()
+                .unwrap()
+                .is_receive_fence_current("alice", &token));
+        }
+        assert!(
+            aa.voice_audio_channels().await.is_none() && bb.voice_audio_channels().await.is_none()
+        );
+    });
+    let result = timeout(Duration::from_secs(15), &mut body).await;
+    if result.is_err() {
+        body.abort();
+        let _ = body.await;
+    }
+    let mut cleaned_up = true;
+    for engine in [&alice, &bob] {
+        cleaned_up &= matches!(
+            timeout(Duration::from_secs(4), engine.leave_room()).await,
+            Ok(Ok(()))
+        );
+    }
+    assert!(cleaned_up, "both no-audio stream rooms shut down");
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "signed stream integration failed: {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_voice_transitions_to_managed_video_authority_without_legacy_bypass() {
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let a = PresenceTestAdapter::new("alice", 1, routes.clone()).await;
+    let b = PresenceTestAdapter::new("bob", 2, routes).await;
+    a.allow_media.store(true, Ordering::Relaxed);
+    b.allow_media.store(true, Ordering::Relaxed);
+    a.add(b.peer());
+    b.add(a.peer());
+    let alice = Arc::new(LanVoxEngine::new(a.clone(), EngineConfig::default()));
+    let bob = Arc::new(LanVoxEngine::new(b.clone(), EngineConfig::default()));
+    let aa = alice.clone();
+    let bb = bob.clone();
+    let mut body = tokio::spawn(async move {
+        let ticket = aa
+            .create_room(
+                "voice transition".into(),
+                NetworkMode::Tailscale,
+                "Alice".into(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        bb.join_room(&ticket).await.unwrap();
+        let a_identity = aa
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .presence_identity
+            .clone();
+        let b_identity = bb
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .presence_identity
+            .clone();
+        for (engine, identity, peer_id, remote) in [
+            (&aa, &a_identity, "bob", &b_identity),
+            (&bb, &b_identity, "alice", &a_identity),
+        ] {
+            engine
+                .start_voice_session(
+                    identity,
+                    vec![TrustedVoicePeer {
+                        peer_id: peer_id.into(),
+                        fingerprint: remote.fingerprint(),
+                    }],
+                    VoiceSessionConfig::default(),
+                )
+                .await
+                .unwrap();
+        }
+        aa.connect_voice_peer("bob", b.endpoint.virtual_addr)
+            .await
+            .unwrap();
+        observe_engine_voice_pair(&aa, &bb).await;
+        let old_packets = stream_test_packets(lanvox_video::FrameTimeline::new());
+        assert!(aa.send_video_packets(old_packets.clone()).await > 0);
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while bb.remote_video_preview("alice").await.is_none() {
+            tick.tick().await;
+        }
+        // Retain the old connector, including its queue sender, while switching
+        // modes. Presence startup must close the old endpoint/worker itself.
+        let old_connector = bb
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .voice
+            .as_ref()
+            .unwrap()
+            .peer_connector()
+            .unwrap();
+        for engine in [&aa, &bb] {
+            timeout(Duration::from_secs(5), engine.start_room_presence())
+                .await
+                .expect("standalone teardown is bounded")
+                .unwrap();
+            assert!(
+                engine.voice_audio_channels().await.is_none(),
+                "presence alone does not reopen device/media I/O"
+            );
+        }
+        assert!(timeout(
+            Duration::from_millis(500),
+            old_connector.connect_peer("alice", a.endpoint.virtual_addr)
+        )
+        .await
+        .expect("old connector is stopped immediately")
+        .is_err());
+        for (engine, peer) in [(&aa, "bob"), (&bb, "alice")] {
+            observe_presence(engine, |snapshot| {
+                snapshot.member_sync_status.get(peer) == Some(&MemberSyncStatus::Fresh)
+            })
+            .await;
+        }
+        let registry = bb.state.read().unwrap().remote_video.clone();
+        assert!(registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("alice", &old_packets[0])
+            .is_none());
+        for engine in [&aa, &bb] {
+            engine
+                .start_room_voice(VoiceSessionConfig::default())
+                .await
+                .unwrap();
+        }
+        observe_engine_voice_pair(&aa, &bb).await;
+        // Even the legacy public send entry cannot bypass a confirmed idle
+        // policy on the replacement receiver's shared registry.
+        assert!(aa.send_video_packets(old_packets.clone()).await > 0);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            assert!(bb.remote_video_preview("alice").await.is_none());
+            tick.tick().await;
+        }
+        let lease = aa.begin_local_stream().unwrap();
+        let packets = stream_test_packets(lease.frame_timeline());
+        let metadata = stream_test_metadata();
+        assert!(aa.publish_local_stream(&lease, metadata.clone(), packets[0].header.frame_id));
+        observe_presence(&bb, |snapshot| {
+            snapshot.room_state.members["alice"].active_stream.as_ref() == Some(&metadata)
+        })
+        .await;
+        assert!(
+            aa.send_video_packets_for_stream(&lease, packets.clone())
+                .await
+                > 0
+        );
+        while bb.remote_video_preview("alice").await.is_none() {
+            tick.tick().await;
+        }
+        assert!(
+            registry.lock().unwrap().latest_frame("alice").is_some(),
+            "managed decoder uses the authority registry"
+        );
+        assert!(aa.stop_local_stream(&lease));
+        observe_presence(&bb, |snapshot| {
+            snapshot.room_state.members["alice"].active_stream.is_none()
+                && snapshot.room_state.members["alice"].state_version == 3
+        })
+        .await;
+        assert!(bb.remote_video_preview("alice").await.is_none());
+        assert!(registry
+            .lock()
+            .unwrap()
+            .capture_receive_fence("alice", &packets[0])
+            .is_none());
+        assert!(aa.send_video_packets(packets).await > 0);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            assert!(bb.remote_video_preview("alice").await.is_none());
+            tick.tick().await;
+        }
+    });
+    let result = timeout(Duration::from_secs(15), &mut body).await;
+    if result.is_err() {
+        body.abort();
+        let _ = body.await;
+    }
+    let mut cleaned_up = true;
+    for engine in [&alice, &bob] {
+        cleaned_up &= matches!(
+            timeout(Duration::from_secs(4), engine.leave_room()).await,
+            Ok(Ok(()))
+        );
+    }
+    assert!(cleaned_up, "both transition rooms shut down within budget");
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "standalone-to-managed transition failed: {result:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn room_member_state_crosses_real_quic_and_retires_old_member_sessions() {
     use crate::member_bridge::AuthenticatedMemberUpdate;
@@ -1895,6 +2476,29 @@ async fn room_member_state_crosses_real_quic_and_retires_old_member_sessions() {
         )
         .await
         .expect("invalid bridge contexts cannot advance remote revision");
+        // Both directions of the real QUIC bridge carry full share authority,
+        // while v2 UDP remains blocked. No capture device is involved.
+        let stream = aa.begin_local_stream().unwrap();
+        let metadata = stream_test_metadata();
+        assert!(aa.publish_local_stream(&stream, metadata.clone(), 10));
+        timeout(
+            Duration::from_millis(500),
+            observe_presence(&bb, |snapshot| {
+                snapshot.room_state.members["alice"].active_stream.as_ref() == Some(&metadata)
+            }),
+        )
+        .await
+        .expect("real QUIC carries a signed share declaration");
+        assert!(aa.stop_local_stream(&stream));
+        timeout(
+            Duration::from_millis(500),
+            observe_presence(&bb, |snapshot| {
+                snapshot.room_state.members["alice"].active_stream.is_none()
+                    && snapshot.room_state.members["alice"].state_version == 5
+            }),
+        )
+        .await
+        .expect("real QUIC carries an explicit share stop");
         eprintln!(
             "member QUIC stage: bridge authentication passed; rejoining Bob {:?}",
             began.elapsed()
