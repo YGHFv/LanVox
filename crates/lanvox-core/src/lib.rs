@@ -1154,6 +1154,21 @@ impl LanVoxEngine {
     /// pending until its first successfully encoded frame is published.
     pub fn begin_local_stream(&self) -> Option<LocalStreamLease> {
         let mut state = self.state.write().unwrap();
+        self.begin_local_stream_in_state(&mut state)
+    }
+
+    /// Replace capture authority only while the caller's lease still belongs
+    /// to the active share. Validation and replacement share one state lock,
+    /// so a late metadata callback cannot attach itself to a different room.
+    pub fn replace_local_stream(&self, old: &LocalStreamLease) -> Option<LocalStreamLease> {
+        let mut state = self.state.write().unwrap();
+        if !state.stream_lease_is_current(old) {
+            return None;
+        }
+        self.begin_local_stream_in_state(&mut state)
+    }
+
+    fn begin_local_stream_in_state(&self, state: &mut EngineState) -> Option<LocalStreamLease> {
         let room_generation = state.room_generation?;
         state.local_member_tx.as_ref()?;
         state.local_stream_lease = None;

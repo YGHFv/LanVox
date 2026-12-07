@@ -322,7 +322,7 @@ impl StreamPublication {
             return false;
         }
         if replace {
-            let Some(next) = self.engine.begin_local_stream() else {
+            let Some(next) = self.engine.replace_local_stream(&lease) else {
                 return false;
             };
             *lease = next;

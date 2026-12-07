@@ -162,6 +162,8 @@ QUIC 只给 UDP 已经挑战确认的 `(peer_id, session_id, fingerprint)` 提�
 
 standalone 语音转换为托管 presence 前，先停止其持有独立 legacy registry 的旧实例，再安装 bridge 共享 registry，防止后来声明只约束另一个未被解码线程使用的 registry。已入 transport 的 PLI 无法撤回，停止竞态最多产生多余关键帧请求，不能恢复旧画面。
 
+元数据变化使用 `replace_local_stream(&old_lease)`，在同一次核心 state 写锁内校验旧 authority 并签发替换 lease。不能把 `is_local_stream_current` 与不带旧 lease 的 `begin_local_stream` 分开调用来替换：两次调用间离房重入会使旧采集回调获得新房间权限。定向核心回归验证旧、停止及跨房间 lease 的替换均失败且不改变当前快照与代计数；桌面四项生命周期回归及两工作区严格 Clippy 在该后续修复上通过。
+
 兼容性：从未确认 v2 的旧节点继续沿用 legacy 媒体。已经确认 v2 的节点，其 `active_stream: None` 是停止权威；阶段 1–3 的过渡版本虽然支持 v2 状态，却没有发布采集生命周期，因此它们发出的视频会被升级后的接收端拒绝。需要两端升级才能使用 v2 共享，不能宣称对所有旧 v2 版本共享兼容。认证声明和实际新帧活动仍分别展示，声明不证明视频持续推进。
 
 集中测试与 Android 编译结果见实施台账；本机合成采集、真实编解码和回环 QUIC 不替代 Windows↔Android 或跨运营商设备验收。

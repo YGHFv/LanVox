@@ -1833,7 +1833,18 @@ async fn local_stream_leases_publish_once_and_isolate_stop_replacement_and_rooms
             current.snapshot().room_state.members["local-test"].active_stream,
             Some(metadata.clone())
         );
-        let second = current.begin_local_stream().unwrap();
+        let second = current.replace_local_stream(&first).unwrap();
+        assert_eq!(first.room_generation, second.room_generation);
+        assert!(second.stream_generation > first.stream_generation);
+        let after_replacement = current.snapshot();
+        let next_generation = current.state.read().unwrap().local_stream_generation;
+        assert!(current.replace_local_stream(&first).is_none());
+        assert_eq!(current.snapshot(), after_replacement);
+        assert_eq!(
+            current.state.read().unwrap().local_stream_generation,
+            next_generation
+        );
+        assert!(current.is_local_stream_current(&second));
         assert_eq!(
             stream_test_packets(second.frame_timeline())[0]
                 .header
@@ -1861,6 +1872,7 @@ async fn local_stream_leases_publish_once_and_isolate_stop_replacement_and_rooms
         assert!(current.publish_local_stream(&second, metadata.clone(), 11));
         assert!(current.stop_local_stream(&second));
         assert!(!current.stop_local_stream(&second));
+        assert!(current.replace_local_stream(&second).is_none());
         assert!(!current.is_local_stream_current(&second));
         assert_eq!(
             current.snapshot().room_state.members["local-test"].state_version,
@@ -1887,6 +1899,7 @@ async fn local_stream_leases_publish_once_and_isolate_stop_replacement_and_rooms
         drop(guard);
         assert_eq!(queued.await.unwrap(), 0);
         current.leave_room().await.unwrap();
+        assert!(current.replace_local_stream(&old_room).is_none());
         current.join_room(&ticket).await.unwrap();
         let new_room = current.begin_local_stream().unwrap();
         assert_eq!(
@@ -1899,6 +1912,16 @@ async fn local_stream_leases_publish_once_and_isolate_stop_replacement_and_rooms
         assert!(!current.stop_local_stream(&old_room));
         assert!(!current.publish_local_stream(&old_room, metadata.clone(), 12));
         assert!(current.publish_local_stream(&new_room, metadata, 0));
+        let new_room_snapshot = current.snapshot();
+        let new_room_generation = current.state.read().unwrap().local_stream_generation;
+        assert!(current.replace_local_stream(&old_room).is_none());
+        assert!(current.replace_local_stream(&first).is_none());
+        assert_eq!(current.snapshot(), new_room_snapshot);
+        assert_eq!(
+            current.state.read().unwrap().local_stream_generation,
+            new_room_generation
+        );
+        assert!(current.is_local_stream_current(&new_room));
         assert_eq!(
             current.snapshot().room_state.members["local-test"].state_version,
             2
