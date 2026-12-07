@@ -579,6 +579,48 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 10px; heigh
 .button-danger-soft { background: #e07c8b1c; border-color: #e07c8b44; color: #f0a4b0; min-height: 32px; padding: 6px 11px; font-size: 12px; }
 .button-danger-soft:hover { background: #e07c8b2c; border-color: #e07c8b66; }
 
+/* Coexisting self-hosted Docker server (account + assisted networking + lobby) */
+.docker-assist-card { margin-bottom: 22px; padding: 16px 18px; border: 1px solid #8d75b330; border-radius: 12px; background: linear-gradient(125deg, #212233b8, #1a212ec4); box-shadow: 0 8px 26px #0000001c; }
+.docker-assist-card.is-connected { border-color: #4fd1a036; background: linear-gradient(125deg, #1b2829b5, #1e2130c8); }
+.docker-assist-top { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.docker-assist-identity { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+.docker-assist-identity > div { min-width: 0; }
+.docker-icon { background: #64998e20; border: 1px solid #64998e3d; color: #7ad3ba; }
+.docker-assist-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.docker-assist-title-row strong { font-size: 13px; color: #dce4f1; font-weight: 600; }
+.docker-assist-identity p { margin: 4px 0 0; font-size: 11px; color: #8c9db5; line-height: 1.55; overflow-wrap: anywhere; }
+.docker-assist-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.rotate-180 { transform: rotate(180deg); transition: transform .18s; }
+.docker-auth-form, .docker-settings-form { margin-top: 15px; padding-top: 15px; border-top: 1px solid #ffffff0c; display: flex; flex-direction: column; gap: 12px; }
+.docker-settings-form { margin-top: 12px; padding-top: 0; border-top: 0; }
+.docker-auth-tabs { display: inline-flex; padding: 3px; border-radius: 8px; background: #141720; border: 1px solid #ffffff0c; width: fit-content; }
+.docker-auth-tabs button { padding: 5px 12px; border: 0; border-radius: 6px; background: transparent; color: #7e8da6; font-size: 11px; cursor: pointer; transition: background .15s, color .15s; }
+.docker-auth-tabs button.active { background: #2d2642; color: #e2d9f7; }
+.docker-auth-fields { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 10px; }
+.docker-auth-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.docker-auth-footer > span { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: #7893a3; }
+.docker-lobby-strip { margin-top: 14px; padding-top: 14px; border-top: 1px solid #ffffff0d; }
+.docker-lobby-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 11px; color: #9ab0c7; }
+.docker-lobby-head > span { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
+.docker-lobby-head > small { color: #677992; font-size: 10px; }
+.docker-lobby-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+.docker-lobby-room { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 12px; border: 1px solid #ffffff0d; border-radius: 9px; background: #14182299; }
+.docker-lobby-room-meta { min-width: 0; }
+.docker-lobby-room-meta strong { display: block; font-size: 12px; color: #dce4f1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 6px; }
+.docker-lobby-room-meta > div { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 10px; color: #7a8da8; }
+.coexist-pill { display: flex; align-items: flex-start; gap: 9px; margin: 12px 0 0; padding: 10px 12px; border: 1px solid #4fd1a036; border-radius: 8px; background: #4fd1a010; color: #7ad3ba; }
+.coexist-pill > svg { margin-top: 2px; flex-shrink: 0; }
+.coexist-pill p { margin: 0; font-size: 11px; line-height: 1.55; }
+.coexist-pill strong { display: block; color: #bdf1e1; font-size: 11px; margin-bottom: 2px; }
+.coexist-pill span { color: #8eb5aa; }
+.docker-account-pill { width: 100%; display: flex; align-items: center; gap: 9px; margin-bottom: 14px; padding: 9px 11px; border: 1px solid #ffffff0f; border-radius: 9px; background: #1c202c; color: #9cb0c8; text-align: left; cursor: pointer; transition: border-color .15s, background .15s; }
+.docker-account-pill:hover { border-color: #a28ad448; background: #232638; }
+.docker-account-pill.is-online { border-color: #4fd1a036; background: #182728; color: #7ad3ba; }
+.docker-account-pill > span { min-width: 0; flex: 1; }
+.docker-account-pill strong { display: block; font-size: 11px; color: #dce4f1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.docker-account-pill small { display: block; font-size: 10px; color: #798ca6; margin-top: 2px; }
+@media (max-width: 900px) { .docker-auth-fields { grid-template-columns: 1fr; } }
+
 @media (max-width: 1500px) {
   .netgraph { position: relative; top: auto; right: auto; width: auto; display: grid; grid-template-columns: 1fr 250px; align-items: center; margin: 0; border: 0; border-top: 1px solid #ffffff07; border-radius: 0; background: #171b23; backdrop-filter: none; box-shadow: none; }
   .netgraph-heading { flex-direction: column; align-items: flex-start; justify-content: center; gap: 10px; padding: 15px; border: 0; }

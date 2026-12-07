@@ -4,6 +4,42 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type NetworkMode = "easytier" | "tailscale" | "docker";
 export type NoiseSuppressionMode = "Off" | "RnNoise" | "DeepFilterNet3";
 
+export interface DockerAccount {
+  userId: string;
+  username: string;
+  displayName: string;
+  role: "owner" | "member";
+  loggedInAt: number;
+}
+
+export interface DockerLobbyRoom {
+  roomId: string;
+  roomName: string;
+  mode: NetworkMode;
+  hostName: string;
+  memberCount: number;
+  maxMembers: number;
+  ticketUri: string;
+  assistedRelay: boolean;
+}
+
+export interface DockerServerConnectOptions {
+  serverUrl: string;
+  username: string;
+  password: string;
+  mode: "login" | "register";
+}
+
+export interface DockerServerSession {
+  serverUrl: string;
+  account: DockerAccount;
+  assistEasyTierRelay: string;
+  assistTailscaleControlUrl: string;
+  sfuEndpoint: string;
+  lobbyRooms: DockerLobbyRoom[];
+  simulated: boolean;
+}
+
 export interface PeerNodeInfo {
   peer_id: string;
   virtual_addr: string;
@@ -166,7 +202,78 @@ async function createDemoRoom(options: CreateRoomOptions, ticket?: string): Prom
   return clone(demoSnapshot);
 }
 
+function extractServerHost(serverUrl: string): string {
+  try {
+    const normalized = /^https?:\/\//i.test(serverUrl) ? serverUrl : `https://${serverUrl}`;
+    const parsed = new URL(normalized);
+    return parsed.hostname || "127.0.0.1";
+  } catch {
+    return serverUrl.replace(/^https?:\/\//i, "").split(/[/:]/)[0] || "127.0.0.1";
+  }
+}
+
 export const lanvoxApi = {
+  async connectDockerServer(options: DockerServerConnectOptions): Promise<DockerServerSession> {
+    const cleanUrl = options.serverUrl.trim().replace(/\/+$/, "");
+    const username = options.username.trim();
+    if (!cleanUrl) throw new Error("请填写自建 Docker 服务器地址。");
+    if (!username) throw new Error("请填写账号用户名。");
+    if (options.password.trim().length < 4) throw new Error("密码长度至少需要 4 位。");
+
+    await delay();
+    const host = extractServerHost(cleanUrl);
+    const assistEasyTierRelay = `tcp://${host}:11010`;
+    const assistTailscaleControlUrl = /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`;
+    const sfuEndpoint = `${host}:5000`;
+
+    return {
+      serverUrl: cleanUrl,
+      account: {
+        userId: `usr-${username.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "player"}`,
+        username,
+        displayName: username,
+        role: options.mode === "register" ? "member" : "owner",
+        loggedInAt: Date.now(),
+      },
+      assistEasyTierRelay,
+      assistTailscaleControlUrl,
+      sfuEndpoint,
+      lobbyRooms: [
+        {
+          roomId: "guild-apex-squad",
+          roomName: "公会一号房 · Apex 上分车队",
+          mode: "easytier",
+          hostName: "Kuro",
+          memberCount: 3,
+          maxMembers: 6,
+          ticketUri: encodeDemoTicket("公会一号房 · Apex 上分车队", "easytier"),
+          assistedRelay: true,
+        },
+        {
+          roomId: "guild-val-scrim",
+          roomName: "瓦罗兰特 5 排 · 战术复盘",
+          mode: "tailscale",
+          hostName: "Nova",
+          memberCount: 4,
+          maxMembers: 8,
+          ticketUri: encodeDemoTicket("瓦罗兰特 5 排 · 战术复盘", "tailscale"),
+          assistedRelay: true,
+        },
+        {
+          roomId: "guild-raid-sfu",
+          roomName: "12 人团本高清观战厅",
+          mode: "docker",
+          hostName: "Echo",
+          memberCount: 7,
+          maxMembers: 24,
+          ticketUri: encodeDemoTicket("12 人团本高清观战厅", "docker"),
+          assistedRelay: true,
+        },
+      ],
+      simulated: true,
+    };
+  },
+
   createRoom(options: CreateRoomOptions): Promise<RoomSnapshot> {
     return isTauri ? invoke<RoomSnapshot>("create_room", { ...options }) : createDemoRoom(options);
   },

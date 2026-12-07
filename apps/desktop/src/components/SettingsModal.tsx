@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, AudioLines, Check, ChevronRight, Fingerprint, Headphones, Info, LockKeyhole, Mic, Monitor, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
-import { useLanVoxStore, describeError, type Preferences } from "../store/useLanVoxStore";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { AlertTriangle, AudioLines, Check, ChevronRight, Container, Fingerprint, Headphones, Info, KeyRound, LockKeyhole, LogOut, Mic, Monitor, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Sparkles, UserCheck, Volume2, X } from "lucide-react";
+import { useLanVoxStore, describeError, type Preferences, type SettingsTab } from "../store/useLanVoxStore";
 import { Badge, IconButton, Spinner } from "./ui";
 
 function ToggleRow({ label, description, checked, onChange, disabled = false }: { label: string; description: string; checked: boolean; onChange: (value: boolean) => void; disabled?: boolean }) {
@@ -180,9 +180,85 @@ function OverlaySettings() {
   </>;
 }
 
+function DockerServerSettings() {
+  const { dockerServer, dockerBusy, connectDockerServer, disconnectDockerServer, updateDockerAssistConfig } = useLanVoxStore();
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [serverUrl, setServerUrl] = useState(dockerServer.serverUrl);
+  const [username, setUsername] = useState(dockerServer.account?.username ?? "");
+  const [password, setPassword] = useState("");
+  const [validation, setValidation] = useState("");
+
+  useEffect(() => {
+    setServerUrl(dockerServer.serverUrl);
+  }, [dockerServer.serverUrl]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setValidation("");
+    if (!serverUrl.trim()) { setValidation("请填写自建 Docker 服务器地址。"); return; }
+    if (!username.trim()) { setValidation("请填写账户用户名。"); return; }
+    if (password.trim().length < 4) { setValidation("密码至少需要 4 位字符。"); return; }
+    const ok = await connectDockerServer({
+      serverUrl: serverUrl.trim(),
+      username: username.trim(),
+      password: password.trim(),
+      mode: authMode,
+    });
+    if (ok) setPassword("");
+  }
+
+  return <>
+    <SettingsSection icon={<Container size={17} />} title="自建 Docker 协同服务器（账户 + 辅助组网）">
+      <div className="settings-note">
+        <Info size={14} />
+        <p>自建 Docker 服务器可与 EasyTier、Tailscale 共存：负责公会账户登录、免邀请码房间大厅、私有中继节点下发以及按需 SFU 兜底。不挂载时仍支持纯零服务器 P2P 直连。</p>
+      </div>
+      {dockerServer.connected && dockerServer.account ? <div className="security-card safe">
+        <span><UserCheck size={24} /></span>
+        <div>
+          <h4>已登录 @{dockerServer.account.username} · 协同服在线</h4>
+          <p className="mono">{dockerServer.serverUrl}</p>
+        </div>
+        <button type="button" className="button button-sm button-danger-soft" onClick={() => disconnectDockerServer()}><LogOut size={12} /> 断开注销</button>
+      </div> : <form className="docker-settings-form" onSubmit={(event) => void submit(event)}>
+        <div className="docker-auth-tabs" role="tablist" aria-label="服务器认证方式">
+          <button type="button" role="tab" aria-selected={authMode === "login"} className={authMode === "login" ? "active" : ""} onClick={() => setAuthMode("login")}>登录已有账户</button>
+          <button type="button" role="tab" aria-selected={authMode === "register"} className={authMode === "register" ? "active" : ""} onClick={() => setAuthMode("register")}>注册新账户</button>
+        </div>
+        <div className="field-grid">
+          <label className="field">服务器地址<input value={serverUrl} onChange={(event) => setServerUrl(event.target.value)} placeholder="https://voice.myguild.gg:8443" spellCheck={false} required /></label>
+          <label className="field">用户名<input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="公会账号名" maxLength={32} required /></label>
+        </div>
+        <label className="field">密码<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="至少 4 位密码" required /></label>
+        {validation && <p className="field-error" role="alert">{validation}</p>}
+        <button type="submit" className="button button-primary button-sm" disabled={dockerBusy}>
+          {dockerBusy ? <><Spinner /> 正在连接…</> : <><KeyRound size={13} /> {authMode === "login" ? "登录并挂载协同服" : "注册并挂载协同服"}</>}
+        </button>
+      </form>}
+    </SettingsSection>
+    <SettingsSection icon={<Server size={17} />} title="与 EasyTier / Tailscale 共存策略">
+      <div className="settings-toggle-group">
+        <ToggleRow
+          label="自动注入私有 EasyTier 辅助中继"
+          description={dockerServer.assistEasyTierRelay ? `创建 EasyTier 房间时优先附加 ${dockerServer.assistEasyTierRelay}，提升对称 NAT 打洞率` : "挂载 Docker 服务器后自动下发私有引导中继"}
+          checked={dockerServer.autoInjectRelay}
+          onChange={(autoInjectRelay) => updateDockerAssistConfig({ autoInjectRelay })}
+        />
+        <ToggleRow
+          label="允许 P2P 失败或大房观战时回落 Docker SFU"
+          description={dockerServer.sfuEndpoint ? `保留小队 P2P 直连零带宽成本，必要时自动切流至 ${dockerServer.sfuEndpoint}` : "平时走 EasyTier / Tailscale 直连，极端弱网自动兜底"}
+          checked={dockerServer.sfuFallbackEnabled}
+          onChange={(sfuFallbackEnabled) => updateDockerAssistConfig({ sfuFallbackEnabled })}
+        />
+      </div>
+    </SettingsSection>
+  </>;
+}
+
 export function SettingsModal() {
-  const setSettingsOpen = useLanVoxStore((state) => state.setSettingsOpen);
-  const [tab, setTab] = useState<"audio" | "security" | "overlay">("audio");
+  const { setSettingsOpen, settingsTab, setSettingsTab } = useLanVoxStore();
+  const tab = settingsTab;
+  const setTab = (next: SettingsTab) => setSettingsTab(next);
   const dialog = useRef<HTMLDialogElement>(null);
   const lastFocus = useRef<HTMLElement | null>(null);
   useEffect(() => {
@@ -191,5 +267,5 @@ export function SettingsModal() {
     element?.showModal();
     return () => { element?.close(); lastFocus.current?.focus(); };
   }, []);
-  return <dialog className="settings-dialog" ref={dialog} aria-labelledby="settings-title" onCancel={() => setSettingsOpen(false)} onClick={(event) => { if (event.target === event.currentTarget) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) setSettingsOpen(false); } }}><div className="settings-modal"><header className="settings-header"><span><span className="eyebrow">MAKE IT YOURS</span><h2 id="settings-title">设置你的游戏空间</h2></span><IconButton label="关闭设置" onClick={() => setSettingsOpen(false)}><X size={20} /></IconButton></header><div className="settings-body"><nav className="settings-nav" aria-label="设置分类">{([{ id: "audio", title: "音频与语音", icon: Headphones }, { id: "security", title: "网络与安全", icon: ShieldCheck }, { id: "overlay", title: "游戏 Overlay", icon: Monitor }] as const).map(({ id, title, icon: Icon }) => <button type="button" key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined}><Icon size={15} />{title}<ChevronRight size={12} /></button>)}<div className="settings-nav-footer"><span>LANVOX DESKTOP</span><small>v0.1.0 · Tauri v2</small><Badge tone="green"><ShieldCheck size={10} /> NO INJECTION</Badge></div></nav><div className="settings-content">{tab === "audio" ? <AudioSettings /> : tab === "security" ? <SecuritySettings /> : <OverlaySettings />}</div></div><footer className="settings-footer"><span><Check size={12} /> 本地预设自动保存 · 降噪通过 IPC 同步</span><button type="button" className="button button-primary button-sm" onClick={() => setSettingsOpen(false)}>完成</button></footer></div></dialog>;
+  return <dialog className="settings-dialog" ref={dialog} aria-labelledby="settings-title" onCancel={() => setSettingsOpen(false)} onClick={(event) => { if (event.target === event.currentTarget) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) setSettingsOpen(false); } }}><div className="settings-modal"><header className="settings-header"><span><span className="eyebrow">MAKE IT YOURS</span><h2 id="settings-title">设置你的游戏空间</h2></span><IconButton label="关闭设置" onClick={() => setSettingsOpen(false)}><X size={20} /></IconButton></header><div className="settings-body"><nav className="settings-nav" aria-label="设置分类">{([{ id: "audio", title: "音频与语音", icon: Headphones }, { id: "server", title: "自建 Docker", icon: Container }, { id: "security", title: "网络与安全", icon: ShieldCheck }, { id: "overlay", title: "游戏 Overlay", icon: Monitor }] as const).map(({ id, title, icon: Icon }) => <button type="button" key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined}><Icon size={15} />{title}<ChevronRight size={12} /></button>)}<div className="settings-nav-footer"><span>LANVOX DESKTOP</span><small>v0.1.0 · Tauri v2</small><Badge tone="green"><ShieldCheck size={10} /> NO INJECTION</Badge></div></nav><div className="settings-content">{tab === "audio" ? <AudioSettings /> : tab === "server" ? <DockerServerSettings /> : tab === "security" ? <SecuritySettings /> : <OverlaySettings />}</div></div><footer className="settings-footer"><span><Check size={12} /> 本地预设自动保存 · 降噪通过 IPC 同步</span><button type="button" className="button button-primary button-sm" onClick={() => setSettingsOpen(false)}>完成</button></footer></div></dialog>;
 }

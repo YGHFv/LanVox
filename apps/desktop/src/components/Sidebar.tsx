@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AudioLines, ChevronDown, Headphones, LogOut, Mic, MicOff, Radio, Settings2, ShieldCheck, Signal, SlidersHorizontal, Users, Volume2, VolumeX, Wifi } from "lucide-react";
+import { AudioLines, ChevronDown, Headphones, LogOut, Mic, MicOff, Radio, Server, Settings2, ShieldCheck, Signal, SlidersHorizontal, UserCheck, Users, Volume2, VolumeX, Wifi } from "lucide-react";
 import { isBrowserDemo, type PeerNodeInfo } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
 import { Badge, CopyInvite, IconButton, Logo, modeLabels, NoTunBadge, peerName, Spinner, virtualIp } from "./ui";
@@ -33,7 +33,7 @@ function VoiceDock() {
 }
 
 export function Sidebar() {
-  const { snapshot, displayName, busy, leaveRoom, setSettingsOpen } = useLanVoxStore();
+  const { snapshot, displayName, dockerServer, busy, leaveRoom, setSettingsOpen } = useLanVoxStore();
   const [demoSpeaker, setDemoSpeaker] = useState(0);
   useEffect(() => {
     if (!isBrowserDemo || !snapshot.connected) return;
@@ -43,6 +43,9 @@ export function Sidebar() {
   return <aside className="sidebar" aria-label="房间与语音控制">
     <div className="brand"><Logo /><span><strong>LanVox<span className="brand-period">.</span></strong><small>PLAY TOGETHER. STAY CLOSE.</small></span></div>
     <div className="sidebar-scroll">
+      <button type="button" className={`docker-account-pill ${dockerServer.connected ? "is-online" : ""}`} onClick={() => setSettingsOpen(true, "server")}>
+        {dockerServer.connected && dockerServer.account ? <><UserCheck size={13} /><span><strong>@{dockerServer.account.username}</strong><small>Docker 辅助组网已共存</small></span><Badge tone="green">SYNC</Badge></> : <><Server size={13} /><span><strong>零服务器直连模式</strong><small>可挂载自建 Docker 账户</small></span><Badge>可选</Badge></>}
+      </button>
       <div className="workspace-label"><span>你的游戏空间</span><NoTunBadge /></div>
       <div className={`room-card ${snapshot.connected ? "connected" : ""}`}>
         <div className="room-card-heading"><span className={`status-dot ${snapshot.connected ? "live" : ""}`} /><span>{snapshot.connected ? "语音已连接" : "准备好，下一场"}</span>{snapshot.connected && <Signal size={14} className="text-success ml-auto" />}</div>
