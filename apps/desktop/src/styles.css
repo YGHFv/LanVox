@@ -553,6 +553,32 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 10px; heigh
   .room-layout.with-inspector { grid-template-columns: minmax(0, 1fr) 310px; }
   .room-main { padding: 35px 40px 20px; }
 }
+/* Neon UI upgrades: clickable listen URLs, snapshot refresh, and real-time mic level meter */
+.inspector-title-actions { display: flex; align-items: center; gap: 6px; }
+.inspector-title-actions .icon-button { width: 24px; height: 24px; color: #71839c; }
+.spin-icon { animation: lanvox-spin 0.8s linear infinite; }
+@keyframes lanvox-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.listen-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 17px 0 8px; }
+.listen-label-row .listen-label { margin: 0; }
+.listen-loopback-btn { font-size: 10px; color: #9c86c4; }
+.listen-loopback-btn:hover { color: #c7b1ee; }
+.listen-url-copy { width: 100%; text-align: left; cursor: pointer; transition: border-color .15s, background .15s; }
+.listen-url-copy:hover { border-color: #a28ad438; background: #a28ad40c; }
+.listen-url-copy code { flex: 1; }
+.listen-copy-icon { display: inline-flex; color: #677a94; flex-shrink: 0; }
+.mic-tester { margin-top: 14px; padding: 13px 14px; border: 1px solid #ffffff08; border-radius: 8px; background: #15182180; }
+.mic-tester-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.mic-monitor-toggle { display: inline-flex; align-items: center; gap: 6px; color: #7d8da5; font-size: 11px; cursor: pointer; }
+.mic-monitor-toggle input { accent-color: #9b84c8; }
+.mic-db { margin-left: auto; color: #8c9eb8; font-size: 11px; }
+.mic-meter { display: grid; grid-template-columns: repeat(24, 1fr); gap: 3px; margin-top: 12px; height: 14px; }
+.mic-meter-bar { border-radius: 2px; background: #262c38; transition: background .06s; }
+.mic-meter-bar.lit-ok { background: #4fd1a0; }
+.mic-meter-bar.lit-warm { background: #dcb577; }
+.mic-meter-bar.lit-hot { background: #e07c8b; }
+.button-danger-soft { background: #e07c8b1c; border-color: #e07c8b44; color: #f0a4b0; min-height: 32px; padding: 6px 11px; font-size: 12px; }
+.button-danger-soft:hover { background: #e07c8b2c; border-color: #e07c8b66; }
+
 @media (max-width: 1500px) {
   .netgraph { position: relative; top: auto; right: auto; width: auto; display: grid; grid-template-columns: 1fr 250px; align-items: center; margin: 0; border: 0; border-top: 1px solid #ffffff07; border-radius: 0; background: #171b23; backdrop-filter: none; box-shadow: none; }
   .netgraph-heading { flex-direction: column; align-items: flex-start; justify-content: center; gap: 10px; padding: 15px; border: 0; }

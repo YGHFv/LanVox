@@ -1,8 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, ArrowDownToLine, Check, ChevronRight, CircleDot, Code2, Globe2, Network, Pause, Play, Radio, Search, Server, Terminal, Trash2 } from "lucide-react";
+import { Activity, ArrowDownToLine, Check, ChevronRight, CircleDot, Code2, Copy, Globe2, Network, Pause, Play, Radio, RefreshCw, Search, Server, Terminal, Trash2 } from "lucide-react";
 import { isBrowserDemo, type EngineLogEntry } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
 import { Badge, IconButton, modeLabels, peerName, topologyLabel, virtualIp } from "./ui";
+
+function toLoopbackListenUrl(url: string): string {
+  return url
+    .replace("://0.0.0.0:", "://127.0.0.1:")
+    .replace("://[::]:", "://127.0.0.1:");
+}
 
 export function NetGraph() {
   const { snapshot } = useLanVoxStore();
@@ -45,12 +51,36 @@ function EngineConsole() {
 }
 
 export function NetworkPanel() {
-  const { snapshot } = useLanVoxStore();
+  const { snapshot, refresh, notify } = useLanVoxStore();
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const direct = snapshot.peers.filter((peer) => peer.is_direct_p2p).length;
+  const loopbackUrl = snapshot.listen_urls.length ? toLoopbackListenUrl(snapshot.listen_urls[0]) : null;
+
+  async function copyListenUrl(value: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedUrl(value);
+      notify(`已复制${label}：${value}`);
+      setTimeout(() => setCopiedUrl((current) => (current === value ? null : current)), 1800);
+    } catch {
+      notify(`复制失败，请手动复制：${value}`);
+    }
+  }
+
+  async function handleRefresh() {
+    setRefreshing(true);
+    try {
+      await refresh();
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
   return <aside className="network-panel" aria-label="网络诊断与引擎日志">
-    <header className="inspector-title"><span><Activity size={15} /> 网络观察站</span><Badge tone={isBrowserDemo ? "amber" : "green"}>{isBrowserDemo ? "模拟数据" : "实时引擎"}</Badge></header>
+    <header className="inspector-title"><span><Activity size={15} /> 网络观察站</span><div className="inspector-title-actions"><IconButton label="刷新网络快照" disabled={refreshing} onClick={() => void handleRefresh()}><RefreshCw size={13} className={refreshing ? "spin-icon" : ""} /></IconButton><Badge tone={isBrowserDemo ? "amber" : "green"}>{isBrowserDemo ? "模拟数据" : "实时引擎"}</Badge></div></header>
     <div className="network-overview"><div className="network-overview-title"><span className="status-dot live" />{modeLabels[snapshot.mode]}<span className="mono">CONNECTED</span></div><div className="network-metrics"><div><strong>{snapshot.peers.length}<span>nodes</span></strong><small>已发现节点</small></div><div><strong>{direct}<span>/{snapshot.peers.length}</span></strong><small>P2P 直连</small></div><div><strong>{snapshot.peers.length ? Math.round(snapshot.peers.reduce((total, peer) => total + peer.rtt_ms, 0) / snapshot.peers.length) : "—"}<span>ms</span></strong><small>平均 RTT</small></div></div></div>
-    <div className="inspector-details"><div className="inspector-section-heading"><h3><Globe2 size={13} /> 本地端点</h3><Badge tone="green"><Check size={9} /> ONLINE</Badge></div><div className="endpoint-row"><span>虚拟地址</span><strong className="mono">{virtualIp(snapshot.local_virtual_addr)}</strong></div><div className="endpoint-row"><span>权限模式</span><strong>{snapshot.privilege_mode.toLowerCase().includes("notun") || snapshot.privilege_mode.toLowerCase().includes("no_tun") ? "Userspace · No-TUN" : snapshot.privilege_mode}</strong></div><div className="listen-label"><Radio size={11} /> LISTEN URLS</div>{snapshot.listen_urls.length ? snapshot.listen_urls.map((url) => <div className="listen-url" key={url}><span className="status-dot live" /><code>{url}</code></div>) : <p className="listen-empty">此内核未提供本地监听地址</p>}<details className="ticket-details"><summary><ChevronRight size={12} /> 邀请码原文 <span>私密</span></summary><textarea readOnly value={snapshot.ticket_uri ?? ""} aria-label="完整房间邀请码" onFocus={(event) => event.target.select()} rows={3} /></details></div>
+    <div className="inspector-details"><div className="inspector-section-heading"><h3><Globe2 size={13} /> 本地端点</h3><Badge tone="green"><Check size={9} /> ONLINE</Badge></div><div className="endpoint-row"><span>虚拟地址</span><strong className="mono">{virtualIp(snapshot.local_virtual_addr)}</strong></div><div className="endpoint-row"><span>权限模式</span><strong>{snapshot.privilege_mode.toLowerCase().includes("notun") || snapshot.privilege_mode.toLowerCase().includes("no_tun") ? "Userspace · No-TUN" : snapshot.privilege_mode}</strong></div><div className="listen-label-row"><div className="listen-label"><Radio size={11} /> LISTEN URLS</div>{loopbackUrl && <button type="button" className="text-button listen-loopback-btn" onClick={() => void copyListenUrl(loopbackUrl, "本机双开地址")}>复制本机联调地址</button>}</div>{snapshot.listen_urls.length ? snapshot.listen_urls.map((url) => <button type="button" className="listen-url listen-url-copy" key={url} onClick={() => void copyListenUrl(url, "监听地址")} title="点击复制监听地址"><span className="status-dot live" /><code>{url}</code><span className="listen-copy-icon">{copiedUrl === url ? <Check size={11} className="text-success" /> : <Copy size={11} />}</span></button>) : <p className="listen-empty">此内核未提供本地监听地址</p>}<details className="ticket-details"><summary><ChevronRight size={12} /> 邀请码原文 <span>私密</span></summary><textarea readOnly value={snapshot.ticket_uri ?? ""} aria-label="完整房间邀请码" onFocus={(event) => event.target.select()} rows={3} /></details></div>
     <div className="peer-diagnostics"><div className="inspector-section-heading"><h3><Server size={13} /> 连接路径</h3><span className="muted">RTT</span></div>{snapshot.peers.length ? snapshot.peers.map((peer) => <div className="diagnostic-peer" key={peer.peer_id}><CircleDot size={11} className={peer.is_direct_p2p ? "text-success" : "text-warning"} /><span title={peer.peer_id}>{peerName(peer.peer_id)}</span><small className={peer.is_direct_p2p ? "text-success" : "text-warning"}>{peer.is_direct_p2p ? "P2P" : "RELAY"}</small><code>{Math.round(peer.rtt_ms)}<span> ms</span></code></div>) : <p className="listen-empty">分享邀请码，等待其他节点加入。</p>}</div>
     <EngineConsole />
   </aside>;

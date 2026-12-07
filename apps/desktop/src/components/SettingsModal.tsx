@@ -11,6 +11,121 @@ function SettingsSection({ icon, title, children }: { icon: ReactNode; title: st
   return <section className="settings-section"><h3>{icon}{title}</h3>{children}</section>;
 }
 
+function MicLevelTester({ deviceId, inputGain }: { deviceId: string; inputGain: number }) {
+  const [testing, setTesting] = useState(false);
+  const [monitorAudio, setMonitorAudio] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [peakDb, setPeakDb] = useState(-60);
+  const [testError, setTestError] = useState("");
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const monitorGainRef = useRef<GainNode | null>(null);
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (gainNodeRef.current) {
+      gainNodeRef.current.gain.value = inputGain / 100;
+    }
+  }, [inputGain]);
+
+  useEffect(() => {
+    if (monitorGainRef.current) {
+      monitorGainRef.current.gain.value = monitorAudio ? 0.85 : 0;
+    }
+  }, [monitorAudio]);
+
+  useEffect(() => () => { cleanupRef.current?.(); }, []);
+
+  async function toggleTest() {
+    if (testing) {
+      cleanupRef.current?.();
+      cleanupRef.current = null;
+      setTesting(false);
+      setLevel(0);
+      setPeakDb(-60);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setTestError("当前环境不支持 WebAudio 麦克风试音。");
+      return;
+    }
+    setTestError("");
+    try {
+      const audioConstraint: MediaTrackConstraints | boolean =
+        deviceId && deviceId !== "default" ? { deviceId: { exact: deviceId } } : true;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      const ctx = new AudioContext();
+      const source = ctx.createMediaStreamSource(stream);
+      const gain = ctx.createGain();
+      gain.gain.value = inputGain / 100;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.72;
+      const monitorGain = ctx.createGain();
+      monitorGain.gain.value = monitorAudio ? 0.85 : 0;
+
+      source.connect(gain);
+      gain.connect(analyser);
+      gain.connect(monitorGain);
+      monitorGain.connect(ctx.destination);
+
+      gainNodeRef.current = gain;
+      monitorGainRef.current = monitorGain;
+
+      const buffer = new Float32Array(analyser.fftSize);
+      let rafId = 0;
+      const sample = () => {
+        analyser.getFloatTimeDomainData(buffer);
+        let sumSq = 0;
+        for (let i = 0; i < buffer.length; i += 1) {
+          sumSq += buffer[i] * buffer[i];
+        }
+        const rms = Math.sqrt(sumSq / buffer.length);
+        const db = rms > 1e-4 ? Math.max(-60, Math.min(0, 20 * Math.log10(rms))) : -60;
+        const normalized = Math.max(0, Math.min(1, (db + 60) / 60));
+        setLevel(normalized);
+        setPeakDb(Math.round(db));
+        rafId = requestAnimationFrame(sample);
+      };
+      rafId = requestAnimationFrame(sample);
+
+      cleanupRef.current = () => {
+        cancelAnimationFrame(rafId);
+        stream.getTracks().forEach((track) => track.stop());
+        gainNodeRef.current = null;
+        monitorGainRef.current = null;
+        void ctx.close();
+      };
+      setTesting(true);
+    } catch (error) {
+      setTestError(`试麦启动失败：${describeError(error)}`);
+    }
+  }
+
+  const bars = 24;
+  const activeBars = Math.round(level * bars);
+
+  return <div className="mic-tester">
+    <div className="mic-tester-top">
+      <button type="button" className={`button button-sm ${testing ? "button-danger-soft" : "button-stage"}`} onClick={() => void toggleTest()}>
+        <Mic size={13} /> {testing ? "停止试麦" : "开始试麦检测"}
+      </button>
+      <label className="mic-monitor-toggle">
+        <input type="checkbox" checked={monitorAudio} onChange={(event) => setMonitorAudio(event.target.checked)} />
+        <span>本地回听（建议戴耳机）</span>
+      </label>
+      <span className="mono mic-db">{testing ? `${peakDb} dB` : "IDLE"}</span>
+    </div>
+    <div className="mic-meter" role="meter" aria-label="麦克风输入电平" aria-valuemin={-60} aria-valuemax={0} aria-valuenow={peakDb}>
+      {Array.from({ length: bars }, (_, idx) => {
+        const lit = testing && idx < activeBars;
+        const zone = idx >= 20 ? "hot" : idx >= 15 ? "warm" : "ok";
+        return <span key={idx} className={`mic-meter-bar ${lit ? `lit-${zone}` : ""}`} />;
+      })}
+    </div>
+    {testError && <p className="field-error" role="alert">{testError}</p>}
+  </div>;
+}
+
 function AudioSettings() {
   const { snapshot, preferences, setPreferences, setAudio, audioPending } = useLanVoxStore();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -43,7 +158,7 @@ function AudioSettings() {
     { key: "dtx", label: "Opus DTX · 静音检测", description: "不说话时减少无效音频数据传输" },
   ];
   return <>
-    <SettingsSection icon={<Headphones size={17} />} title="音频输入与输出"><div className="settings-note"><Info size={14} /><p>设备、增益和 3A 为本地预设，原生媒体管线接入后生效。下方降噪、静音与耳聋状态已通过 IPC 同步。</p></div><div className="field-grid"><label className="field"><span><Mic size={12} /> 输入设备</span><select value={preferences.inputDevice} onChange={(event) => setPreferences({ inputDevice: event.target.value })}><option value="default">系统默认麦克风</option>{deviceOptions("audioinput")}</select></label><label className="field"><span><Volume2 size={12} /> 输出设备</span><select value={preferences.outputDevice} onChange={(event) => setPreferences({ outputDevice: event.target.value })}><option value="default">系统默认扬声器</option>{deviceOptions("audiooutput")}</select></label></div><div className="device-refresh"><button type="button" className="text-button" onClick={() => void authorize()} disabled={deviceBusy}>{deviceBusy ? <Spinner /> : <RefreshCw size={12} />} 授权并刷新设备</button><span>仅获取设备名称，不持续录音</span></div>{deviceError && <p className="field-error" role="alert">{deviceError}</p>}<label className="settings-range">麦克风输入增益 <span>{preferences.inputGain}%</span><input type="range" min="0" max="200" step="5" value={preferences.inputGain} onChange={(event) => setPreferences({ inputGain: Number(event.target.value) })} /></label></SettingsSection>
+    <SettingsSection icon={<Headphones size={17} />} title="音频输入与输出"><div className="settings-note"><Info size={14} /><p>设备、增益和 3A 为本地预设，原生媒体管线接入后生效。下方降噪、静音与耳聋状态已通过 IPC 同步。</p></div><div className="field-grid"><label className="field"><span><Mic size={12} /> 输入设备</span><select value={preferences.inputDevice} onChange={(event) => setPreferences({ inputDevice: event.target.value })}><option value="default">系统默认麦克风</option>{deviceOptions("audioinput")}</select></label><label className="field"><span><Volume2 size={12} /> 输出设备</span><select value={preferences.outputDevice} onChange={(event) => setPreferences({ outputDevice: event.target.value })}><option value="default">系统默认扬声器</option>{deviceOptions("audiooutput")}</select></label></div><div className="device-refresh"><button type="button" className="text-button" onClick={() => void authorize()} disabled={deviceBusy}>{deviceBusy ? <Spinner /> : <RefreshCw size={12} />} 授权并刷新设备</button><span>仅获取设备名称，不持续录音</span></div>{deviceError && <p className="field-error" role="alert">{deviceError}</p>}<label className="settings-range">麦克风输入增益 <span>{preferences.inputGain}%</span><input type="range" min="0" max="200" step="5" value={preferences.inputGain} onChange={(event) => setPreferences({ inputGain: Number(event.target.value) })} /></label><MicLevelTester deviceId={preferences.inputDevice} inputGain={preferences.inputGain} /></SettingsSection>
     <SettingsSection icon={<Sparkles size={17} />} title="AI 降噪"><div className="noise-options" role="radiogroup" aria-label="AI 降噪算法">{([{ value: "Off", name: "关闭", text: "保留原始声音" }, { value: "RnNoise", name: "RNNoise", text: "轻量、均衡，适合日常开黑" }, { value: "DeepFilterNet3", name: "DeepFilterNet3", text: "更强噪声抑制，适合嘈杂环境" }] as const).map((option) => <button type="button" key={option.value} role="radio" aria-checked={snapshot.noise_suppression === option.value} disabled={audioPending > 0} className={`noise-option ${snapshot.noise_suppression === option.value ? "selected" : ""}`} onClick={() => void setAudio({ noiseSuppression: option.value })}><strong>{option.name}{snapshot.noise_suppression === option.value && <Check size={12} />}</strong><small>{option.text}</small></button>)}</div></SettingsSection>
     <SettingsSection icon={<SlidersHorizontal size={17} />} title="语音处理 · 3A 与 Opus"><div className="settings-toggle-group">{audioSwitches.map((item) => <ToggleRow key={item.key} label={item.label} description={item.description} checked={preferences[item.key]} onChange={(value) => setPreferences({ [item.key]: value })} />)}</div><p className="settings-caption">ANR（噪声抑制）由上方 AI 降噪算法提供。以上 3A 与 Opus 选项当前仅保存为本地预设。</p></SettingsSection>
   </>;
