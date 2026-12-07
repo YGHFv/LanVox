@@ -147,6 +147,61 @@ impl Drop for HttpServer {
     }
 }
 
+struct EventStream {
+    response: Response,
+    buffered: Vec<u8>,
+}
+
+impl EventStream {
+    async fn open(request: RequestBuilder) -> Self {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        Self {
+            response,
+            buffered: Vec::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(end) = self.buffered.windows(2).position(|pair| pair == b"\n\n") {
+                    let frame: Vec<_> = self.buffered.drain(..end + 2).collect();
+                    let frame = std::str::from_utf8(&frame).expect("UTF-8 SSE frame");
+                    let event = frame.lines().find_map(|line| line.strip_prefix("event: "));
+                    let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
+                    if let Some(data) = data {
+                        let value: Value = serde_json::from_str(data).expect("JSON SSE data");
+                        assert_eq!(event, value["type"].as_str());
+                        return value;
+                    }
+                    continue; // Ignore keep-alive comments.
+                }
+                let chunk = self
+                    .response
+                    .chunk()
+                    .await
+                    .expect("read SSE chunk")
+                    .expect("SSE stream ended before the expected event");
+                self.buffered.extend_from_slice(&chunk);
+                assert!(self.buffered.len() < 64 * 1024, "Unbounded SSE frame");
+            }
+        })
+        .await
+        .expect("timed out waiting for SSE event")
+    }
+
+    async fn expect_update(&mut self, revision: u64, room_id: Option<&str>) {
+        let mut expected = json!({"type": "rooms_updated", "revision": revision});
+        if let Some(room_id) = room_id {
+            expected["roomId"] = json!(room_id);
+        }
+        assert_eq!(self.next().await, expected);
+    }
+}
+
 async fn body(response: Response, expected: StatusCode) -> Value {
     let status = response.status();
     let text = response.text().await.unwrap();
@@ -257,6 +312,413 @@ async fn registration_login_and_me_match_the_frontend_contract() {
         "Identical passwords must have unique salts"
     );
     assert!(alice["account"].get("passwordHash").is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn logout_revokes_only_the_calling_session_and_returns_an_empty_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let first = server.register("alice").await;
+    let second = server.login("alice").await;
+    let response = server
+        .request(Method::POST, "/api/v1/auth/logout", Some(token(&first)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(response.bytes().await.unwrap().is_empty());
+    for (method, path) in [
+        (Method::GET, "/api/v1/auth/me"),
+        (Method::GET, "/api/v1/rooms"),
+        (Method::POST, "/api/v1/auth/logout"),
+        (Method::PATCH, "/api/v1/auth/profile"),
+        (Method::GET, "/api/v1/events"),
+    ] {
+        body(
+            server
+                .request(method, path, Some(token(&first)))
+                .json(&json!({"displayName": "Revoked"}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    let current = body(
+        server
+            .request(Method::GET, "/api/v1/auth/me", Some(token(&second)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(current["account"], second["account"]);
+    assert_eq!(current["expiresAt"], second["expiresAt"]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn profile_updates_return_a_session_propagate_memberships_and_survive_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), assisted_config()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let another_session = server.login("alice").await;
+    let owned = server.create_room(token(&alice), "Owned", "easytier").await;
+    let joined = server.create_room(token(&bob), "Joined", "docker").await;
+    server.invite(token(&bob), room_id(&joined), "alice").await;
+    let before = server.rooms(token(&alice)).await;
+    for display_name in [
+        "".to_owned(),
+        "   ".into(),
+        "x".repeat(65),
+        "bad\nname".into(),
+        "bad\0name".into(),
+    ] {
+        body(
+            server
+                .request(Method::PATCH, "/api/v1/auth/profile", Some(token(&alice)))
+                .json(&json!({"displayName": display_name}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    assert_eq!(server.rooms(token(&alice)).await, before);
+    let updated = body(
+        server
+            .request(Method::PATCH, "/api/v1/auth/profile", Some(token(&alice)))
+            .json(&json!({"displayName": "  新しい Alice  "}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["account"]["displayName"], "新しい Alice");
+    for key in ["userId", "username", "role", "loggedInAt"] {
+        assert_eq!(updated["account"][key], alice["account"][key]);
+    }
+    for key in [
+        "expiresAt",
+        "tokenType",
+        "serverUrl",
+        "assistEasyTierRelay",
+        "assistTailscaleControlUrl",
+        "sfuEndpoint",
+        "simulated",
+    ] {
+        assert_eq!(updated[key], alice[key]);
+    }
+    assert!(
+        updated.get("token").is_none(),
+        "Profile changes must not renew credentials"
+    );
+    let rooms = server.rooms(token(&alice)).await;
+    assert_eq!(updated["lobbyRooms"], json!(rooms));
+    for (previous, room) in before.iter().zip(&rooms) {
+        let mut expected = previous.clone();
+        let membership = expected["members"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|member| member["username"] == "alice")
+            .unwrap();
+        membership["displayName"] = json!("新しい Alice");
+        if room_id(room) == room_id(&owned) {
+            expected["hostName"] = json!("新しい Alice");
+        }
+        assert_eq!(
+            *room, expected,
+            "Only the matching profile fields should change"
+        );
+    }
+    for session in [&alice, &another_session] {
+        let me = body(
+            server
+                .request(Method::GET, "/api/v1/auth/me", Some(token(session)))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(me["account"]["displayName"], "新しい Alice");
+        assert_eq!(
+            me["account"]["loggedInAt"],
+            session["account"]["loggedInAt"]
+        );
+        if token(session) == token(&alice) {
+            assert_eq!(
+                me, updated,
+                "Profile and /me must return the same session shape"
+            );
+        }
+    }
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), assisted_config()).await;
+    let login = restarted.login("alice").await;
+    assert_eq!(login["account"]["displayName"], "新しい Alice");
+    assert_eq!(restarted.rooms(token(&login)).await, rooms);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn remembered_members_can_leave_and_room_owners_can_kick_durably() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let admin = server.register("admin").await;
+    let owner = server.register("owner").await;
+    let alice = server.register("alice").await;
+    server.register("bob").await;
+    let outsider = server.register("outsider").await;
+    let room = server
+        .create_room(token(&owner), "Membership", "easytier")
+        .await;
+    let id = room_id(&room);
+    for username in ["admin", "alice", "bob"] {
+        server.invite(token(&owner), id, username).await;
+    }
+    server.presence(token(&alice), id, true).await;
+    for caller in [&admin, &alice, &outsider] {
+        body(
+            server
+                .request(
+                    Method::DELETE,
+                    &format!("/api/v1/rooms/{id}/members/bob"),
+                    Some(token(caller)),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    let error = body(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{id}/members/owner"),
+                Some(token(&owner)),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(error["message"]
+        .as_str()
+        .unwrap()
+        .contains("delete the room"));
+    let left = body(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{id}/members/alice"),
+                Some(token(&alice)),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(!left["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["username"] == "alice"));
+    assert_eq!(member(&left, "owner")["role"], "owner");
+    let kicked = body(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{id}/members/@BOB"),
+                Some(token(&owner)),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(kicked["members"].as_array().unwrap().len(), 2);
+    assert!(!kicked["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["username"] == "bob"));
+    assert_eq!(server.rooms(token(&owner)).await, vec![kicked.clone()]);
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let login = restarted.login("owner").await;
+    assert_eq!(restarted.rooms(token(&login)).await, vec![kicked]);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn events_authenticate_bearer_and_eventsource_clients_and_publish_committed_updates() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let mut bearer =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    let mut eventsource = EventStream::open(
+        server
+            .request(Method::GET, "/api/v1/events", None)
+            .query(&[("token", token(&bob))]),
+    )
+    .await;
+    for stream in [&mut bearer, &mut eventsource] {
+        assert_eq!(
+            stream.next().await,
+            json!({"type": "connected", "revision": 0})
+        );
+    }
+    let room = server
+        .create_room(token(&alice), "Live room", "easytier")
+        .await;
+    let id = room_id(&room);
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_update(1, Some(id)).await;
+    }
+    server.invite(token(&alice), id, "bob").await;
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_update(2, Some(id)).await;
+    }
+    server.presence(token(&bob), id, true).await;
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_update(3, Some(id)).await;
+    }
+    body(
+        server
+            .request(Method::PATCH, "/api/v1/auth/profile", Some(token(&bob)))
+            .json(&json!({"displayName": "Live Bob"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_update(4, None).await;
+    }
+    body(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{id}/members/bob"),
+                Some(token(&alice)),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_update(5, Some(id)).await;
+    }
+    let response = server
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/rooms/{id}"),
+            Some(token(&alice)),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_update(6, Some(id)).await;
+    }
+    drop(bearer);
+    drop(eventsource);
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let login = restarted.login("alice").await;
+    let mut stream =
+        EventStream::open(restarted.request(Method::GET, "/api/v1/events", Some(token(&login))))
+            .await;
+    assert_eq!(
+        stream.next().await,
+        json!({"type": "connected", "revision": 6})
+    );
+    let room = restarted
+        .create_room(token(&login), "After restart", "docker")
+        .await;
+    stream.expect_update(7, Some(room_id(&room))).await;
+    drop(stream);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn events_reject_missing_invalid_duplicate_and_revoked_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    for request in [
+        server.request(Method::GET, "/api/v1/events", None),
+        server.request(Method::GET, "/api/v1/events?token=", None),
+        server.request(Method::GET, "/api/v1/events?token=invalid", None),
+        server.request(Method::GET, "/api/v1/events", Some(&"f".repeat(64))),
+        server
+            .request(Method::GET, "/api/v1/events", Some("invalid"))
+            .query(&[("token", token(&alice))]),
+        server
+            .request(Method::GET, "/api/v1/events", Some(token(&alice)))
+            .header("authorization", "Bearer duplicate"),
+        server
+            .request(Method::GET, "/api/v1/events", None)
+            .query(&[("token", token(&alice)), ("token", token(&alice))]),
+        server
+            .request(Method::GET, "/api/v1/auth/me", None)
+            .query(&[("token", token(&alice))]),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        body(response, StatusCode::UNAUTHORIZED).await;
+    }
+    let mut stream =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    stream.next().await;
+    let bob = server.register("bob").await;
+    let response = server
+        .request(Method::POST, "/api/v1/auth/logout", Some(token(&alice)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    server
+        .create_room(token(&bob), "Revocation wakeup", "docker")
+        .await;
+    let chunk = tokio::time::timeout(Duration::from_secs(5), stream.response.chunk())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        chunk.is_none(),
+        "A revoked stream must not receive room invalidations"
+    );
+    drop(stream);
+    body(
+        server
+            .request(Method::GET, "/api/v1/events", None)
+            .query(&[("token", token(&alice))])
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
     server.stop().await;
 }
 
@@ -620,6 +1082,27 @@ async fn cors_supports_tauri_loopback_and_configured_origins_without_cookies() {
             .get("access-control-allow-credentials")
             .is_none());
     }
+    let patch = server
+        .request(Method::OPTIONS, "/api/v1/auth/profile", None)
+        .header("origin", "tauri://localhost")
+        .header("access-control-request-method", "PATCH")
+        .header(
+            "access-control-request-headers",
+            "authorization,content-type",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch.status(), StatusCode::OK);
+    assert_eq!(
+        patch.headers()["access-control-allow-origin"],
+        "tauri://localhost"
+    );
+    assert!(patch.headers()["access-control-allow-methods"]
+        .to_str()
+        .unwrap()
+        .split(',')
+        .any(|method| method.trim() == "PATCH"));
     let blocked = server
         .request(Method::OPTIONS, "/api/v1/rooms", None)
         .header("origin", "https://untrusted.example")
@@ -640,6 +1123,18 @@ async fn all_account_and_room_routes_require_a_valid_bearer_token() {
     let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
     for (method, path, payload) in [
         (Method::GET, "/api/v1/auth/me", json!(null)),
+        (Method::POST, "/api/v1/auth/logout", json!(null)),
+        (
+            Method::PATCH,
+            "/api/v1/auth/profile",
+            json!({"displayName": "Alice"}),
+        ),
+        (Method::GET, "/api/v1/events", json!(null)),
+        (
+            Method::DELETE,
+            "/api/v1/rooms/fake/members/alice",
+            json!(null),
+        ),
         (Method::GET, "/api/v1/rooms", json!(null)),
         (
             Method::POST,
@@ -936,9 +1431,17 @@ async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
     let directory = tempfile::tempdir().unwrap();
     let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
     let alice = server.register("alice").await;
-    let original = server
+    server.register("bob").await;
+    let room = server
         .create_room(token(&alice), "Committed", "easytier")
         .await;
+    let original = server.invite(token(&alice), room_id(&room), "bob").await;
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 2})
+    );
     let state_path = directory.path().join("state.json");
     let backup = directory.path().join("state.backup");
     fs::rename(&state_path, &backup).unwrap();
@@ -953,8 +1456,16 @@ async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
             Some(token(&alice)),
         ),
         server
+            .request(Method::PATCH, "/api/v1/auth/profile", Some(token(&alice)))
+            .json(&json!({"displayName": "Must not persist"})),
+        server.request(
+            Method::DELETE,
+            &format!("/api/v1/rooms/{}/members/bob", room_id(&original)),
+            Some(token(&alice)),
+        ),
+        server
             .request(Method::POST, "/api/v1/auth/register", None)
-            .json(&json!({"username": "bob", "password": PASSWORD})),
+            .json(&json!({"username": "charlie", "password": PASSWORD})),
     ] {
         let error = body(
             request.send().await.unwrap(),
@@ -975,12 +1486,24 @@ async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(health["accountCount"], 1);
+    assert_eq!(health["accountCount"], 2);
+    let me = body(
+        server
+            .request(Method::GET, "/api/v1/auth/me", Some(token(&alice)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(me["account"], alice["account"]);
     fs::remove_dir(&state_path).unwrap();
     fs::rename(&backup, &state_path).unwrap();
     let retried = server
         .create_room(token(&alice), "Retried", "easytier")
         .await;
+    events.expect_update(3, Some(room_id(&retried))).await;
+    drop(events); // Failed commits must neither consume revisions nor publish invalidations.
     assert_eq!(
         fs::read_dir(directory.path()).unwrap().count(),
         1,

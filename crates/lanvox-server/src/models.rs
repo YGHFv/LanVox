@@ -62,6 +62,21 @@ pub struct ServerSession {
     pub simulated: bool,
 }
 
+/// Lightweight invalidations: clients refetch their session or room list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    Connected {
+        revision: u64,
+    },
+    RoomsUpdated {
+        revision: u64,
+        /// Omitted when a profile change or resynchronization affects all rooms.
+        #[serde(rename = "roomId", skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+    },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerHealth {

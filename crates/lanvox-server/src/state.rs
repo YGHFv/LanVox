@@ -9,12 +9,12 @@ use std::{
 
 use lanvox_proto::{NetworkMode, RoomTicket};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
+use tokio::sync::{broadcast, Mutex, OwnedMutexGuard, Semaphore};
 
 use crate::{
     auth::{self, Authenticated},
     error::ApiError,
-    models::{Account, LobbyRoom, Role, RoomMember, ServerHealth, ServerSession},
+    models::{Account, LobbyRoom, Role, RoomMember, ServerEvent, ServerHealth, ServerSession},
 };
 
 const STATE_FILE: &str = "state.json";
@@ -87,7 +87,14 @@ struct Inner {
     data_file: PathBuf,
     database: Arc<Mutex<Database>>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    events: broadcast::Sender<ServerEvent>,
     password_workers: Arc<Semaphore>,
+}
+
+/// A single-room invalidation, or a global one when a profile changes.
+enum RoomUpdate {
+    Room(String),
+    All,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -116,6 +123,9 @@ impl StoredAccount {
 #[serde(rename_all = "camelCase")]
 struct Database {
     schema_version: u32,
+    /// Optional in older state files; committed event revisions survive restarts.
+    #[serde(default)]
+    revision: u64,
     accounts: Vec<StoredAccount>,
     rooms: Vec<LobbyRoom>,
 }
@@ -124,6 +134,7 @@ impl Default for Database {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            revision: 0,
             accounts: Vec::new(),
             rooms: Vec::new(),
         }
@@ -176,6 +187,7 @@ impl ServerState {
                 data_file,
                 database: Arc::new(Mutex::new(database)),
                 sessions: Mutex::new(HashMap::new()),
+                events: broadcast::channel(256).0,
                 password_workers: Arc::new(Semaphore::new(2)),
             }),
         })
@@ -186,17 +198,45 @@ impl ServerState {
     async fn commit(
         &self,
         mut current: OwnedMutexGuard<Database>,
-        next: Database,
+        mut next: Database,
+        update: Option<RoomUpdate>,
     ) -> Result<(), ApiError> {
+        let event = if let Some(update) = update {
+            next.revision = current
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| ApiError::internal("Room revision overflow."))?;
+            Some(ServerEvent::RoomsUpdated {
+                revision: next.revision,
+                room_id: match update {
+                    RoomUpdate::Room(room_id) => Some(room_id),
+                    RoomUpdate::All => None,
+                },
+            })
+        } else {
+            None
+        };
         let path = self.inner.data_file.clone();
+        let events = self.inner.events.clone();
         tokio::task::spawn_blocking(move || {
             persist_database(&path, &next)?;
             *current = next;
+            // Publish while holding the transaction lock: revisions stay ordered,
+            // even if the caller disconnects before this worker finishes.
+            if let Some(event) = event {
+                let _ = events.send(event);
+            }
             Ok::<_, io::Error>(())
         })
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)
+    }
+
+    /// Subscribe and snapshot under the commit lock so no update falls in between.
+    pub(crate) async fn subscribe_events(&self) -> (u64, broadcast::Receiver<ServerEvent>) {
+        let current = self.inner.database.lock().await;
+        (current.revision, self.inner.events.subscribe())
     }
 
     pub(crate) async fn register(
@@ -255,7 +295,7 @@ impl ServerState {
         let mut next = current.clone();
         next.accounts.push(account.clone());
         let rooms = next.rooms.clone();
-        self.commit(current, next).await?;
+        self.commit(current, next, None).await?;
         Ok(self.issue_session(account, rooms).await)
     }
 
@@ -298,7 +338,16 @@ impl ServerState {
         let account = account
             .filter(|_| valid)
             .ok_or_else(ApiError::unauthorized)?;
-        let rooms = self.inner.database.lock().await.rooms.clone();
+        let current = self.inner.database.lock().await;
+        // Password verification may overlap a profile update; use its committed name.
+        let account = current
+            .accounts
+            .iter()
+            .find(|stored| stored.user_id == account.user_id)
+            .cloned()
+            .ok_or_else(ApiError::unauthorized)?;
+        let rooms = current.rooms.clone();
+        drop(current);
         Ok(self.issue_session(account, rooms).await)
     }
 
@@ -324,11 +373,12 @@ impl ServerState {
             return Err(ApiError::unauthorized());
         }
         let now = now_ms();
+        let token_digest = auth::token_digest(token);
         let session = {
             let mut sessions = self.inner.sessions.lock().await;
             sessions.retain(|_, session| session.expires_at > now);
             sessions
-                .get(&auth::token_digest(token))
+                .get(&token_digest)
                 .cloned()
                 .ok_or_else(ApiError::unauthorized)?
         };
@@ -341,7 +391,59 @@ impl ServerState {
         Ok(Authenticated {
             account: account.account(session.logged_in_at),
             expires_at: session.expires_at,
+            token_digest,
         })
+    }
+
+    pub(crate) async fn logout(&self, auth: Authenticated) -> Result<(), ApiError> {
+        self.inner
+            .sessions
+            .lock()
+            .await
+            .remove(&auth.token_digest)
+            .ok_or_else(ApiError::unauthorized)?;
+        Ok(())
+    }
+
+    /// Existing SSE connections stop receiving data after logout or expiry.
+    pub(crate) async fn session_is_active(&self, auth: &Authenticated) -> bool {
+        let now = now_ms();
+        self.inner
+            .sessions
+            .lock()
+            .await
+            .get(&auth.token_digest)
+            .is_some_and(|session| session.expires_at > now)
+    }
+
+    pub(crate) async fn update_profile(
+        &self,
+        auth: Authenticated,
+        display_name: String,
+    ) -> Result<ServerSession, ApiError> {
+        let display_name = clean_name(&display_name, 64, "Display name")?;
+        let current = self.inner.database.clone().lock_owned().await;
+        let mut next = current.clone();
+        let account = next
+            .accounts
+            .iter_mut()
+            .find(|account| account.user_id == auth.account.user_id)
+            .ok_or_else(ApiError::unauthorized)?;
+        account.display_name = display_name.clone();
+        let account = account.account(auth.account.logged_in_at);
+        for room in &mut next.rooms {
+            for member in &mut room.members {
+                if member.username == account.username {
+                    member.display_name = display_name.clone();
+                    if member.role == Role::Owner {
+                        room.host_name = display_name.clone();
+                    }
+                }
+            }
+        }
+        let rooms = next.rooms.clone();
+        self.commit(current, next, Some(RoomUpdate::All)).await?;
+        Ok(self.session_response(account, auth.expires_at, None, rooms))
     }
 
     fn session_response(
@@ -366,8 +468,15 @@ impl ServerState {
         }
     }
 
-    pub(crate) async fn me(&self, auth: Authenticated) -> ServerSession {
-        self.session_response(auth.account, auth.expires_at, None, self.rooms().await)
+    pub(crate) async fn me(&self, auth: Authenticated) -> Result<ServerSession, ApiError> {
+        let current = self.inner.database.lock().await;
+        let account = current
+            .accounts
+            .iter()
+            .find(|account| account.user_id == auth.account.user_id)
+            .ok_or_else(ApiError::unauthorized)?
+            .account(auth.account.logged_in_at);
+        Ok(self.session_response(account, auth.expires_at, None, current.rooms.clone()))
     }
 
     pub(crate) async fn rooms(&self) -> Vec<LobbyRoom> {
@@ -397,11 +506,17 @@ impl ServerState {
         if !config.sfu_endpoint.is_empty() {
             ticket.sfu_addr = Some(config.sfu_endpoint.clone());
         }
+        let current = self.inner.database.clone().lock_owned().await;
+        let account = current
+            .accounts
+            .iter()
+            .find(|account| account.user_id == auth.account.user_id)
+            .ok_or_else(ApiError::unauthorized)?;
         let room = LobbyRoom {
             room_id: ticket.room_id_hex(),
             room_name,
             mode,
-            host_name: auth.account.display_name.clone(),
+            host_name: account.display_name.clone(),
             max_members,
             ticket_uri: ticket.to_uri().map_err(ApiError::internal)?,
             assisted_relay: match mode {
@@ -411,18 +526,18 @@ impl ServerState {
             },
             persistent: true,
             members: vec![RoomMember {
-                username: auth.account.username,
-                display_name: auth.account.display_name,
+                username: account.username.clone(),
+                display_name: account.display_name.clone(),
                 role: Role::Owner,
                 online: false,
                 invited_by: None,
                 joined_at: now_ms(),
             }],
         };
-        let current = self.inner.database.clone().lock_owned().await;
         let mut next = current.clone();
         next.rooms.push(room.clone());
-        self.commit(current, next).await?;
+        self.commit(current, next, Some(RoomUpdate::Room(room.room_id.clone())))
+            .await?;
         Ok(room)
     }
 
@@ -449,7 +564,48 @@ impl ServerState {
         }
         let mut next = current.clone();
         next.rooms.retain(|room| room.room_id != room_id);
-        self.commit(current, next).await
+        self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
+            .await
+    }
+
+    pub(crate) async fn remove_member(
+        &self,
+        auth: Authenticated,
+        room_id: &str,
+        username: &str,
+    ) -> Result<LobbyRoom, ApiError> {
+        let username = auth::canonical_username(username)?;
+        let current = self.inner.database.clone().lock_owned().await;
+        let mut next = current.clone();
+        let room = next
+            .rooms
+            .iter_mut()
+            .find(|room| room.room_id == room_id)
+            .ok_or_else(|| ApiError::not_found("Room not found."))?;
+        let is_room_owner = room
+            .members
+            .iter()
+            .any(|member| member.username == auth.account.username && member.role == Role::Owner);
+        if !is_room_owner && username != auth.account.username {
+            return Err(ApiError::forbidden(
+                "Only the room owner can remove other members.",
+            ));
+        }
+        let index = room
+            .members
+            .iter()
+            .position(|member| member.username == username)
+            .ok_or_else(|| ApiError::not_found("Remembered room member not found."))?;
+        if room.members[index].role == Role::Owner {
+            return Err(ApiError::bad_request(
+                "The room owner cannot leave; delete the room instead.",
+            ));
+        }
+        room.members.remove(index);
+        let result = room.clone();
+        self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
+            .await?;
+        Ok(result)
     }
 
     pub(crate) async fn presence(
@@ -481,10 +637,16 @@ impl ServerState {
         if let Some(index) = index {
             room.members[index].online = online;
         } else if online {
+            // Read the profile under the transaction lock, not its earlier auth snapshot.
+            let account = current
+                .accounts
+                .iter()
+                .find(|account| account.user_id == auth.account.user_id)
+                .ok_or_else(ApiError::unauthorized)?;
             // Authenticated lobby users can join; remember their identity thereafter.
             room.members.push(RoomMember {
-                username: auth.account.username,
-                display_name: auth.account.display_name,
+                username: account.username.clone(),
+                display_name: account.display_name.clone(),
                 role: Role::Member,
                 online,
                 invited_by: None,
@@ -496,7 +658,8 @@ impl ServerState {
             ));
         }
         let result = room.clone();
-        self.commit(current, next).await?;
+        self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
+            .await?;
         Ok(result)
     }
 
@@ -542,7 +705,8 @@ impl ServerState {
             joined_at: now_ms(),
         });
         let result = room.clone();
-        self.commit(current, next).await?;
+        self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
+            .await?;
         Ok(result)
     }
 
@@ -697,6 +861,7 @@ mod tests {
                 .register("alice".into(), "test-password".into(), None)
                 .await
                 .unwrap();
+            let (_, mut events) = state.subscribe_events().await;
             let current = state.inner.database.clone().lock_owned().await;
             let mut next = current.clone();
             next.accounts[0].display_name = "Committed despite cancellation".into();
@@ -710,7 +875,7 @@ mod tests {
                 let _ = gate.recv();
             });
             ready.await.unwrap();
-            let mut transaction = Box::pin(state.commit(current, next));
+            let mut transaction = Box::pin(state.commit(current, next, Some(RoomUpdate::All)));
             poll_fn(|context| {
                 assert!(transaction.as_mut().poll(context).is_pending());
                 Poll::Ready(())
@@ -724,6 +889,13 @@ mod tests {
                 state.inner.database.lock().await.accounts[0].display_name,
                 "Committed despite cancellation"
             );
+            assert!(matches!(
+                events.try_recv(),
+                Ok(ServerEvent::RoomsUpdated {
+                    revision: 1,
+                    room_id: None
+                })
+            ));
             drop(state);
             let loaded = ServerState::open(directory.path(), ServerConfig::default())
                 .await

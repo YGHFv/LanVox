@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowDownToLine, Check, Copy, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
+import { Activity, AlertTriangle, ArrowDownToLine, Check, Copy, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
 import { type EngineLogEntry } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
-import { IconButton, modeLabels, peerName, virtualIp } from "./ui";
+import { IconButton, Tag, modeLabels, peerName, virtualIp } from "./ui";
 
 function toLoopbackListenUrl(url: string): string {
   return url.replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::]:", "://127.0.0.1:");
@@ -84,6 +84,68 @@ function LogConsole() {
         </button>
       </div>
     </section>
+  );
+}
+
+function AudioTelemetryCard() {
+  const telemetry = useLanVoxStore((state) => state.audioTelemetry);
+  const micDb = Math.max(-60, Math.min(0, Math.round(telemetry.microphone.dbfs)));
+  const meterPct = telemetry.running ? Math.max(0, Math.min(100, ((micDb + 60) / 60) * 100)) : 0;
+  const peerEntries = Object.entries(telemetry.peers);
+
+  return (
+    <div className="inspector-block audio-telemetry">
+      <div className="inspector-subhead">
+        <span className="telemetry-title">
+          <Activity size={12} /> 音频引擎遥测
+        </span>
+        <Tag tone={telemetry.running ? "green" : "neutral"}>{telemetry.running ? "运行中" : "待机"}</Tag>
+      </div>
+
+      <div className="telemetry-mic-row">
+        <span className={`dot ${telemetry.microphone.speaking ? "green" : ""}`} />
+        <div className="telemetry-meter" aria-label="麦克风输入电平">
+          <div
+            className={`telemetry-meter-fill ${telemetry.microphone.speaking ? "is-speaking" : ""}`}
+            style={{ width: `${meterPct}%` }}
+          />
+        </div>
+        <span className="mono muted">{telemetry.running ? `${micDb} dB` : "—"}</span>
+      </div>
+
+      <div className="kv-row">
+        <span>已编码 / DTX 抑制 / 丢弃</span>
+        <strong className="mono">
+          {telemetry.encoded_frames} / {telemetry.dtx_suppressed_frames ?? 0} / {telemetry.dropped_outgoing}
+        </strong>
+      </div>
+      <div className="kv-row">
+        <span>AGC 自动增益</span>
+        <strong className="mono">
+          {telemetry.running ? `${(telemetry.agc_gain_db ?? 0) >= 0 ? "+" : ""}${(telemetry.agc_gain_db ?? 0).toFixed(1)} dB` : "—"}
+        </strong>
+      </div>
+
+      {telemetry.last_device_error && (
+        <div className="telemetry-warn">
+          <AlertTriangle size={12} />
+          <span>{telemetry.last_device_error}</span>
+        </div>
+      )}
+
+      {peerEntries.length > 0 && (
+        <div className="telemetry-peers">
+          {peerEntries.map(([peerId, stats]) => (
+            <div className="telemetry-peer-row mono" key={peerId}>
+              <span className="path-name">{peerName(peerId)}</span>
+              <span>JB {stats.jitter.current_depth_ms}ms</span>
+              <span>丢包 {(stats.loss_ratio * 100).toFixed(1)}%</span>
+              {stats.jitter.concealed > 0 && <span className="text-amber">PLC {stats.jitter.concealed}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -231,6 +293,7 @@ export function NetworkPanel() {
         </div>
       )}
 
+      <AudioTelemetryCard />
       <LogConsole />
     </aside>
   );

@@ -1,27 +1,42 @@
+# Run from the repository root: docker compose -f deploy/docker-compose.yml up -d --build
+# This service is the HTTP control plane only. Run EasyTier relays and SFUs separately.
+# Put TLS at a reverse proxy; disable proxy buffering for /api/v1/events (SSE).
 services:
   lanvox-node:
-    image: ghcr.io/yourorg/lanvox-server:latest
+    image: lanvox-server:local
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     container_name: lanvox-node
     restart: unless-stopped
-    # 推荐 host 模式避免 Docker NAT 转发带来的 UDP 性能损耗
-    network_mode: host
+    ports:
+      - "${LANVOX_HTTP_PORT:-19443}:19443/tcp"
     environment:
-      - LANVOX_BIND_ADDR=0.0.0.0:19443
-      - LANVOX_ADMIN_TOKEN=change_me_strong
-      - LANVOX_ALLOW_PUBLIC_ROOMS=false
-      - LANVOX_ENABLE_EASYTIER_RELAY=true
-      - LANVOX_EASYTIER_PORT=11010
-      - LANVOX_ENABLE_MEDIA_SFU=true
-      - LANVOX_MAX_STREAM_BITRATE_KBPS=15000
-      - LANVOX_MAX_ROOMS=20
-      - LANVOX_METRICS_ADDR=127.0.0.1:9090
-      - RUST_LOG=info
+      # Container-side address and storage path; keep these aligned with ports/volumes.
+      LANVOX_BIND_ADDR: "0.0.0.0:19443"
+      LANVOX_DATA_DIR: "/var/lib/lanvox"
+      # Public HTTP(S) API URL advertised to clients, including a custom published port.
+      LANVOX_SERVER_URL: "${LANVOX_SERVER_URL:-http://localhost:19443}"
+      # Empty endpoints disable assistance. These settings advertise external services;
+      # they do not start a relay, Headscale, or a media forwarder inside this image.
+      LANVOX_ASSIST_EASYTIER_RELAY: "${LANVOX_ASSIST_EASYTIER_RELAY:-}"
+      LANVOX_ASSIST_TAILSCALE_CONTROL_URL: "${LANVOX_ASSIST_TAILSCALE_CONTROL_URL:-}"
+      LANVOX_SFU_ENDPOINT: "${LANVOX_SFU_ENDPOINT:-}"
+      LANVOX_ENABLE_EASYTIER_RELAY: "${LANVOX_ENABLE_EASYTIER_RELAY:-true}"
+      LANVOX_ENABLE_MEDIA_SFU: "${LANVOX_ENABLE_MEDIA_SFU:-true}"
+      # Tokens are in memory and expire after 1-86400 seconds; restarts revoke them.
+      LANVOX_TOKEN_TTL_SECONDS: "${LANVOX_TOKEN_TTL_SECONDS:-3600}"
+      # Comma-separated browser origins in addition to built-in Tauri/loopback origins.
+      LANVOX_CORS_ALLOWED_ORIGINS: "${LANVOX_CORS_ALLOWED_ORIGINS:-}"
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - ./data:/var/lib/lanvox
     healthcheck:
+      # Executes GET /healthz over loopback using LANVOX_BIND_ADDR's port.
       test: ["CMD", "/usr/local/bin/lanvox-server", "healthcheck"]
       interval: 30s
       timeout: 5s
+      start_period: 10s
       retries: 3
     logging:
       driver: "json-file"

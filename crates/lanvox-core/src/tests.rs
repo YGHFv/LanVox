@@ -343,6 +343,201 @@ fn audio_snapshots_and_log_history_are_bounded() {
 }
 
 #[test]
+fn engine_dsp_preferences_update_existing_and_new_audio_processors() {
+    use lanvox_audio::{pipeline::AudioProcessor, AudioFrame, FRAME_SAMPLES};
+    use std::time::Instant;
+
+    let engine = LanVoxEngine::with_default_adapters(EngineConfig {
+        audio: AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            dtx_enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert!(!engine.snapshot().audio.agc_enabled);
+    assert!(engine.snapshot().audio.dtx_enabled);
+    let mut processor =
+        AudioProcessor::new(&engine.config.audio, engine.audio_controls.clone()).unwrap();
+    let channels = processor.channels();
+    let start = Instant::now();
+    channels.push_capture(AudioFrame::default());
+    processor.process_tick(start);
+    assert!(channels.try_encoded().is_none());
+    engine.set_audio_dsp_options(false, false);
+    channels.push_capture(AudioFrame::default());
+    processor.process_tick(start + Duration::from_millis(20));
+    assert_eq!(channels.try_encoded().unwrap().sequence, 1);
+    engine.set_audio_dsp_options(true, true);
+    for n in 0..240 {
+        channels.push_capture(AudioFrame {
+            samples: [0.02; FRAME_SAMPLES],
+        });
+        processor.process_tick(start + Duration::from_millis(40 + n * 20));
+        assert!(channels.try_encoded().is_some());
+    }
+    assert!(engine.audio_telemetry().agc_gain_db > 15.0);
+    engine.set_audio_dsp_options(false, false);
+    let mut next =
+        AudioProcessor::new(&engine.config.audio, engine.audio_controls.clone()).unwrap();
+    let next_channels = next.channels();
+    next_channels.push_capture(AudioFrame::default());
+    next.process_tick(start + Duration::from_secs(5));
+    assert!(
+        next_channels.try_encoded().is_some(),
+        "new processor shares retained controls"
+    );
+    assert_eq!(engine.audio_telemetry().agc_gain_db, 0.0);
+    assert!(!engine.snapshot().audio.agc_enabled && !engine.snapshot().audio.dtx_enabled);
+}
+
+#[tokio::test]
+async fn audio_device_preferences_preserve_virtual_hosts_and_survive_room_changes() {
+    use lanvox_audio::AudioDeviceSelection;
+
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
+    let engine = LanVoxEngine::new(adapter, EngineConfig::default());
+    assert_eq!(engine.selected_audio_devices(), (None, None));
+    let hardware_config = || VoiceSessionConfig {
+        devices: Some(AudioDeviceSelection {
+            input_device_id: Some("per-launch-input".into()),
+            output_device_id: Some("per-launch-output".into()),
+        }),
+        ..Default::default()
+    };
+    let mut untouched = hardware_config();
+    engine
+        .state
+        .read()
+        .unwrap()
+        .apply_audio_preferences(&mut untouched);
+    assert_eq!(
+        untouched.devices.unwrap().input_device_id.as_deref(),
+        Some("per-launch-input")
+    );
+    engine.select_audio_devices(Some("saved-input".into()), Some("saved-output".into()));
+    engine.set_audio_dsp_options(false, true);
+    let mut events = engine.subscribe_snapshots();
+    engine.set_audio_dsp_options(false, true);
+    engine.select_audio_devices(Some("saved-input".into()), Some("saved-output".into()));
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    for name in ["first", "second"] {
+        let ticket = RoomTicket::generate(NetworkMode::EasyTier, name);
+        engine.join_room(&ticket).await.unwrap();
+        let mut config = hardware_config();
+        engine
+            .state
+            .read()
+            .unwrap()
+            .apply_audio_preferences(&mut config);
+        assert!(!config.audio.agc_enabled && config.audio.dtx_enabled);
+        let devices = config.devices.unwrap();
+        assert_eq!(devices.input_device_id.as_deref(), Some("saved-input"));
+        assert_eq!(devices.output_device_id.as_deref(), Some("saved-output"));
+        let mut virtual_host = VoiceSessionConfig::default();
+        engine
+            .state
+            .read()
+            .unwrap()
+            .apply_audio_preferences(&mut virtual_host);
+        assert!(
+            virtual_host.devices.is_none(),
+            "saved IDs must never enable CPAL"
+        );
+        engine.leave_room().await.unwrap();
+        assert_eq!(
+            engine.selected_audio_devices(),
+            (Some("saved-input".into()), Some("saved-output".into()))
+        );
+    }
+    engine.select_audio_devices(None, None);
+    let mut defaults = hardware_config();
+    engine
+        .state
+        .read()
+        .unwrap()
+        .apply_audio_preferences(&mut defaults);
+    let devices = defaults.devices.unwrap();
+    assert!(devices.input_device_id.is_none() && devices.output_device_id.is_none());
+    assert_eq!(engine.selected_audio_devices(), (None, None));
+}
+
+#[test]
+fn legacy_audio_snapshot_defaults_new_preferences_and_roundtrips_explicit_values() {
+    let mut json = serde_json::to_value(LocalAudioUiState::default()).unwrap();
+    let fields = json.as_object_mut().unwrap();
+    for field in [
+        "agc_enabled",
+        "dtx_enabled",
+        "input_device_id",
+        "output_device_id",
+    ] {
+        fields.remove(field);
+    }
+    let legacy: LocalAudioUiState = serde_json::from_value(json).unwrap();
+    assert!(legacy.agc_enabled && legacy.dtx_enabled);
+    assert!(legacy.input_device_id.is_none() && legacy.output_device_id.is_none());
+    let engine = LanVoxEngine::default();
+    engine.set_audio_dsp_options(false, false);
+    engine.select_audio_devices(Some("input".into()), None);
+    let snapshot = engine.snapshot();
+    let decoded: RoomSnapshot =
+        serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    assert_eq!(decoded, snapshot);
+}
+
+#[tokio::test]
+async fn authenticated_voice_registration_uses_only_the_current_room_credentials() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
+    let engine = LanVoxEngine::new(adapter, EngineConfig::default());
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "room");
+    let announcement = VoicePeerAnnouncement::sign(&ticket, "remote", [0x81; 32], 100_000);
+    assert!(matches!(
+        engine.register_authenticated_voice_peer(&announcement, 100_000),
+        Err(CoreError::NotInRoom)
+    ));
+    engine.join_room(&ticket).await.unwrap();
+    let before = engine.snapshot();
+    let trusted = engine
+        .register_authenticated_voice_peer(&announcement, 100_000)
+        .unwrap();
+    assert_eq!(trusted.peer_id, "remote");
+    assert_eq!(trusted.fingerprint, [0x81; 32]);
+    let mut forged = announcement.clone();
+    forged.fingerprint[0] ^= 1;
+    assert!(matches!(
+        engine.register_authenticated_voice_peer(&forged, 100_000),
+        Err(CoreError::Voice(VoiceSessionError::Trust(_)))
+    ));
+    assert!(engine
+        .register_authenticated_voice_peer(&announcement, 130_001)
+        .is_err());
+    assert!(engine
+        .register_authenticated_voice_peer(&announcement, 69_999)
+        .is_err());
+    assert_eq!(
+        engine.snapshot(),
+        before,
+        "authentication must not trust discovery or mutate room state"
+    );
+    let mut other = ticket.clone();
+    other.master_secret[0] ^= 1;
+    engine.join_room(&other).await.unwrap();
+    assert!(engine
+        .register_authenticated_voice_peer(&announcement, 100_000)
+        .is_err());
+    engine.leave_room().await.unwrap();
+    assert!(matches!(
+        engine.register_authenticated_voice_peer(&announcement, 100_000),
+        Err(CoreError::NotInRoom)
+    ));
+}
+
+#[test]
 fn member_states_still_use_lww_versions() {
     let mut room = RoomState::default();
     let member = PeerMemberState {

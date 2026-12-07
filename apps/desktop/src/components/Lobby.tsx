@@ -14,6 +14,7 @@ import {
   UserPlus,
   Users,
   Waypoints,
+  X,
 } from "lucide-react";
 import { type DockerLobbyRoom, type NetworkMode } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
@@ -29,8 +30,10 @@ function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
   const {
     busy,
     initialized,
+    dockerServer,
     joinDockerRoom,
     inviteMemberToDockerRoom,
+    removeMemberFromDockerRoom,
     removeDockerRoom,
     notify,
   } = useLanVoxStore();
@@ -128,15 +131,34 @@ function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
       {expanded && (
         <div className="docker-room-detail">
           <div className="member-chip-list">
-            {room.members.map((member) => (
-              <span className={`member-chip ${member.online ? "is-online" : ""}`} key={member.username}>
-                <span className={`dot ${member.online ? "green" : ""}`} />
-                <strong>{member.displayName}</strong>
-                <span className="mono muted">@{member.username}</span>
-                {member.role === "owner" && <span className="self-tag">房主</span>}
-                {member.invitedBy && <span className="chip-meta">由 @{member.invitedBy} 邀请</span>}
-              </span>
-            ))}
+            {room.members.map((member) => {
+              const myUsername = dockerServer.account?.username.toLowerCase();
+              const isMe = Boolean(myUsername && member.username.toLowerCase() === myUsername);
+              const amOwner = Boolean(
+                myUsername && room.members.some((m) => m.username.toLowerCase() === myUsername && m.role === "owner"),
+              );
+              const canRemove = member.role !== "owner" && (amOwner || isMe);
+              return (
+                <span className={`member-chip ${member.online ? "is-online" : ""}`} key={member.username}>
+                  <span className={`dot ${member.online ? "green" : ""}`} />
+                  <strong>{member.displayName}</strong>
+                  <span className="mono muted">@{member.username}</span>
+                  {member.role === "owner" && <span className="self-tag">房主</span>}
+                  {member.invitedBy && <span className="chip-meta">由 @{member.invitedBy} 邀请</span>}
+                  {canRemove && (
+                    <button
+                      type="button"
+                      className="member-chip-remove"
+                      title={isMe ? "退出该房记忆成员" : `移出 @${member.username}`}
+                      aria-label={isMe ? "退出该房记忆成员" : `移出 @${member.username}`}
+                      onClick={() => void removeMemberFromDockerRoom(room.roomId, member.username)}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
           </div>
 
           <form className="invite-inline-form" onSubmit={(e) => void handleInvite(e)}>

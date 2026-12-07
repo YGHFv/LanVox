@@ -135,7 +135,27 @@ struct AppState {
     engine: Arc<LanVoxEngine>,
 }
 
+fn normalize_audio_device_id(device_id: Option<String>) -> Option<String> {
+    device_id.filter(|id| !id.is_empty() && id != "default")
+}
+
 impl AppState {
+    fn set_audio_dsp_options(&self, agc_enabled: bool, dtx_enabled: bool) {
+        self.engine
+            .set_audio_dsp_options(agc_enabled, dtx_enabled);
+    }
+
+    fn select_audio_devices(
+        &self,
+        input_device_id: Option<String>,
+        output_device_id: Option<String>,
+    ) {
+        self.engine.select_audio_devices(
+            normalize_audio_device_id(input_device_id),
+            normalize_audio_device_id(output_device_id),
+        );
+    }
+
     fn set_input_gain(&self, gain_percent: u16) -> u16 {
         let applied = gain_percent.min(200);
         self.engine.set_input_gain(applied);
@@ -212,6 +232,30 @@ fn list_audio_devices(state: State<'_, AppState>) -> Vec<AudioDeviceInfo> {
 }
 
 #[tauri::command]
+fn set_audio_dsp_options(state: State<'_, AppState>, agc_enabled: bool, dtx_enabled: bool) {
+    state.set_audio_dsp_options(agc_enabled, dtx_enabled);
+}
+
+#[tauri::command]
+fn select_audio_devices(
+    state: State<'_, AppState>,
+    input_device_id: Option<String>,
+    output_device_id: Option<String>,
+) {
+    state.select_audio_devices(input_device_id, output_device_id);
+}
+
+#[tauri::command]
+fn list_capture_sources() -> Vec<lanvox_video::CaptureSourceDescriptor> {
+    lanvox_video::list_capture_sources()
+}
+
+#[tauri::command]
+fn probe_video_capabilities() -> lanvox_video::VideoCapabilities {
+    lanvox_video::probe_video_capabilities()
+}
+
+#[tauri::command]
 fn set_input_gain(state: State<'_, AppState>, gain_percent: u16) -> u16 {
     state.set_input_gain(gain_percent)
 }
@@ -259,6 +303,10 @@ pub fn run() {
             update_audio_state,
             get_platform_info,
             list_audio_devices,
+            set_audio_dsp_options,
+            select_audio_devices,
+            list_capture_sources,
+            probe_video_capabilities,
             set_input_gain,
             set_peer_volume,
             get_audio_telemetry,
@@ -315,6 +363,8 @@ mod tests {
                 "microphone": { "rms": 0.0, "dbfs": -120.0, "speaking": false },
                 "peers": {},
                 "encoded_frames": 0,
+                "dtx_suppressed_frames": 0,
+                "agc_gain_db": 0.0,
                 "dropped_outgoing": 0,
                 "running": false,
                 "last_device_error": null,
@@ -347,6 +397,8 @@ mod tests {
                 },
             },
             "encoded_frames": 42,
+            "dtx_suppressed_frames": 7,
+            "agc_gain_db": -3.5,
             "dropped_outgoing": 3,
             "running": true,
             "last_device_error": "device disconnected",
@@ -356,6 +408,95 @@ mod tests {
         assert_eq!(
             serde_json::to_value(telemetry).expect("serialize populated audio telemetry"),
             expected
+        );
+    }
+
+    #[test]
+    fn audio_device_selection_normalizes_defaults_and_preserves_ids() {
+        let state = AppState {
+            engine: Arc::new(LanVoxEngine::default()),
+        };
+
+        state.select_audio_devices(Some("default".into()), Some(String::new()));
+        assert_eq!(state.engine.selected_audio_devices(), (None, None));
+
+        state.select_audio_devices(
+            Some("input:usb-microphone".into()),
+            Some("output:usb-headphones".into()),
+        );
+        assert_eq!(
+            state.engine.selected_audio_devices(),
+            (
+                Some("input:usb-microphone".into()),
+                Some("output:usb-headphones".into()),
+            )
+        );
+        let snapshot = state.engine.snapshot();
+        assert!(snapshot.local_endpoint.is_none());
+        assert!(snapshot.ticket.is_none());
+    }
+
+    #[test]
+    fn audio_dsp_options_delegate_without_starting_a_room() {
+        let state = AppState {
+            engine: Arc::new(LanVoxEngine::default()),
+        };
+        state.set_audio_dsp_options(false, false);
+
+        let snapshot = state.engine.snapshot();
+        assert!(!snapshot.audio.agc_enabled);
+        assert!(!snapshot.audio.dtx_enabled);
+        assert!(snapshot.local_endpoint.is_none());
+        assert!(snapshot.ticket.is_none());
+    }
+
+    #[test]
+    fn video_capabilities_and_capture_sources_serialize_frontend_contract() {
+        let capabilities = serde_json::to_value(probe_video_capabilities())
+            .expect("serialize video capabilities");
+        let mut capability_fields: Vec<_> = capabilities
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        capability_fields.sort_unstable();
+        assert_eq!(
+            capability_fields,
+            [
+                "capture_backends",
+                "encoder_backends",
+                "max_fps",
+                "os",
+                "supported_codecs",
+                "supports_process_loopback",
+                "supports_wgc",
+            ]
+        );
+
+        let source = lanvox_video::CaptureSourceDescriptor {
+            id: "window:1".into(),
+            kind: lanvox_video::CaptureSourceKind::Window,
+            title: "Test window".into(),
+            width: 1280,
+            height: 720,
+            is_primary: false,
+            source: lanvox_video::CaptureSource::Window {
+                hwnd: 1,
+                title: "Test window".into(),
+            },
+        };
+        let source_json = serde_json::to_value(source).expect("serialize capture source");
+        let mut source_fields: Vec<_> = source_json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        source_fields.sort_unstable();
+        assert_eq!(
+            source_fields,
+            ["height", "id", "is_primary", "kind", "source", "title", "width"]
         );
     }
 

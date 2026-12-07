@@ -8,6 +8,7 @@ license.workspace = true
 argon2 = "0.5"
 axum = { version = "0.8", features = ["json"] }
 clap.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 lanvox-proto.workspace = true
 rand = "0.8"

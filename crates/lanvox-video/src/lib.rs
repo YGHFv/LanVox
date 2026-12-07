@@ -1,4 +1,35 @@
+//! Screen-share discovery, packetization, and congestion-control foundations.
+//! Capture and encoding engines are deliberately separate from these utilities.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod capture;
+pub mod pacing;
+pub mod packetizer;
+pub mod probe;
+
+pub use capture::{list_capture_sources, CaptureSourceDescriptor, CaptureSourceKind};
+pub use pacing::{BitrateController, BitrateDecision, FramePacer};
+pub use packetizer::{
+    EncodedVideoFrame, VideoDepacketizer, VideoDepacketizerConfig, VideoPacket, VideoPacketizer,
+    DEFAULT_VIDEO_MAX_PAYLOAD_BYTES, MAX_IN_FLIGHT_VIDEO_FRAMES,
+};
+pub use probe::{probe_video_capabilities, VideoCapabilities};
+
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum VideoError {
+    #[error("encoded video frame is empty")]
+    EmptyFrame,
+    #[error("video frame needs {fragments} fragments; at most 255 are supported")]
+    TooManyFragments { fragments: usize },
+    #[error("invalid video configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error("invalid video packet: {0}")]
+    InvalidPacket(&'static str),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodec {
@@ -21,7 +52,10 @@ pub enum CaptureSource {
     /// 优先：按游戏窗口 HWND 使用 WGC 采集
     Window { hwnd: u64, title: String },
     /// 兜底：整块显示器使用 DXGI Desktop Duplication 采集
-    Monitor { adapter_index: u32, output_index: u32 },
+    Monitor {
+        adapter_index: u32,
+        output_index: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

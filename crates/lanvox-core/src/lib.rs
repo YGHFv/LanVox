@@ -1,4 +1,5 @@
 pub mod topology;
+pub mod voice_auth;
 pub mod voice_session;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -20,6 +21,7 @@ pub use lanvox_audio::{
 };
 pub use lanvox_net::adapters::create_adapter;
 pub use topology::{MediaTopology, TopologyDecision, TopologyPlanner};
+pub use voice_auth::VoicePeerAnnouncement;
 pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
 
 const MAX_LOG_ENTRIES: usize = 100;
@@ -78,6 +80,18 @@ pub struct LocalAudioUiState {
     pub push_to_talk: bool,
     pub noise_suppression: NoiseSuppressionMode,
     pub system_capture: SystemAudioCaptureMode,
+    #[serde(default = "enabled_by_default")]
+    pub agc_enabled: bool,
+    #[serde(default = "enabled_by_default")]
+    pub dtx_enabled: bool,
+    #[serde(default)]
+    pub input_device_id: Option<String>,
+    #[serde(default)]
+    pub output_device_id: Option<String>,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 impl Default for LocalAudioUiState {
@@ -94,6 +108,10 @@ impl LocalAudioUiState {
             push_to_talk: false,
             noise_suppression: config.noise_suppression,
             system_capture: config.system_capture.clone(),
+            agc_enabled: config.agc_enabled,
+            dtx_enabled: config.dtx_enabled,
+            input_device_id: None,
+            output_device_id: None,
         }
     }
 }
@@ -121,6 +139,9 @@ struct EngineState {
     room_state: RoomState,
     topology: TopologyDecision,
     audio: LocalAudioUiState,
+    // Distinguish untouched per-launch selections from an explicit reset to
+    // default devices via select_audio_devices(None, None).
+    audio_devices_selected: bool,
     logs: VecDeque<EngineLogEntry>,
 }
 
@@ -134,6 +155,7 @@ impl EngineState {
             room_state: RoomState::default(),
             topology: Self::idle_topology(),
             audio: LocalAudioUiState::from_config(&config.audio),
+            audio_devices_selected: false,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         }
     }
@@ -170,6 +192,19 @@ impl EngineState {
             level: level.into(),
             message: message.into(),
         });
+    }
+
+    fn apply_audio_preferences(&self, config: &mut VoiceSessionConfig) {
+        config.audio.agc_enabled = self.audio.agc_enabled;
+        config.audio.dtx_enabled = self.audio.dtx_enabled;
+        // A virtual host must remain hardware-free even with saved device IDs.
+        // Unset engine preferences leave explicit per-launch IDs untouched.
+        if self.audio_devices_selected {
+            if let Some(devices) = config.devices.as_mut() {
+                devices.input_device_id = self.audio.input_device_id.clone();
+                devices.output_device_id = self.audio.output_device_id.clone();
+            }
+        }
     }
 
     fn clear_room(&mut self) {
@@ -538,6 +573,60 @@ impl LanVoxEngine {
         self.audio_controls.set_input_gain(gain_percent);
     }
 
+    /// Apply DSP options immediately and retain them across voice/room restarts.
+    pub fn set_audio_dsp_options(&self, agc_enabled: bool, dtx_enabled: bool) {
+        let mut state = self.state.write().unwrap();
+        self.audio_controls
+            .set_dsp_options(agc_enabled, dtx_enabled);
+        if state.audio.agc_enabled == agc_enabled && state.audio.dtx_enabled == dtx_enabled {
+            return;
+        }
+        state.audio.agc_enabled = agc_enabled;
+        state.audio.dtx_enabled = dtx_enabled;
+        state.publish(&self.snapshots_tx);
+    }
+
+    /// Save device IDs for the next hardware-enabled voice launch. None selects
+    /// that direction's default device; this never enables hardware implicitly
+    /// or interrupts a running stream. IDs must come from the current host list.
+    pub fn select_audio_devices(
+        &self,
+        input_device_id: Option<String>,
+        output_device_id: Option<String>,
+    ) {
+        let mut state = self.state.write().unwrap();
+        if state.audio_devices_selected
+            && state.audio.input_device_id == input_device_id
+            && state.audio.output_device_id == output_device_id
+        {
+            return;
+        }
+        state.audio.input_device_id = input_device_id;
+        state.audio.output_device_id = output_device_id;
+        state.audio_devices_selected = true;
+        state.publish(&self.snapshots_tx);
+    }
+
+    pub fn selected_audio_devices(&self) -> (Option<String>, Option<String>) {
+        let state = self.state.read().unwrap();
+        (
+            state.audio.input_device_id.clone(),
+            state.audio.output_device_id.clone(),
+        )
+    }
+
+    /// Verify a room-PSK announcement for a subsequent session's trusted list.
+    /// Does not pin discovery data or silently alter a live QUIC allowlist.
+    pub fn register_authenticated_voice_peer(
+        &self,
+        announcement: &VoicePeerAnnouncement,
+        now_ms: u64,
+    ) -> Result<TrustedVoicePeer, CoreError> {
+        let state = self.state.read().unwrap();
+        let ticket = state.ticket.as_ref().ok_or(CoreError::NotInRoom)?;
+        Ok(announcement.verify(ticket, now_ms, voice_auth::VOICE_PEER_AUTH_MAX_SKEW_MS)?)
+    }
+
     pub fn audio_telemetry(&self) -> AudioTelemetry {
         self.audio_controls.telemetry()
     }
@@ -549,22 +638,23 @@ impl LanVoxEngine {
         &self,
         identity: &lanvox_transport::QuicIdentity,
         trusted_peers: Vec<TrustedVoicePeer>,
-        config: VoiceSessionConfig,
+        mut config: VoiceSessionConfig,
     ) -> Result<std::net::SocketAddr, CoreError> {
         let mut room = self.session.lock().await;
         let room = room.as_mut().ok_or(CoreError::NotInRoom)?;
         if let Some(mut voice) = room.voice.take() {
             voice.stop().await;
         }
-        let id = self
-            .state
-            .read()
-            .unwrap()
-            .endpoint
-            .as_ref()
-            .ok_or(CoreError::NotInRoom)?
-            .peer_id
-            .clone();
+        let id = {
+            let state = self.state.read().unwrap();
+            state.apply_audio_preferences(&mut config);
+            state
+                .endpoint
+                .as_ref()
+                .ok_or(CoreError::NotInRoom)?
+                .peer_id
+                .clone()
+        };
         let voice = VoiceSession::start_with_controls(
             room.adapter.as_ref().ok_or(CoreError::NotInRoom)?.clone(),
             id,

@@ -3,7 +3,7 @@ use argon2::{
     Argon2,
 };
 use axum::{
-    extract::FromRequestParts,
+    extract::{FromRequestParts, Query},
     http::{header, request::Parts},
 };
 use rand::{rngs::OsRng, RngCore};
@@ -15,6 +15,33 @@ use crate::{error::ApiError, models::Account, state::ServerState};
 pub(crate) struct Authenticated {
     pub account: Account,
     pub expires_at: u64,
+    pub token_digest: [u8; 32],
+}
+
+/// Query-string credentials are accepted only by the EventSource endpoint.
+/// An explicitly supplied Authorization header always takes precedence.
+pub(crate) struct EventAuthenticated(pub Authenticated);
+
+impl FromRequestParts<ServerState> for EventAuthenticated {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ServerState,
+    ) -> Result<Self, Self::Rejection> {
+        if parts.headers.contains_key(header::AUTHORIZATION) {
+            return Authenticated::from_request_parts(parts, state)
+                .await
+                .map(Self);
+        }
+        #[derive(serde::Deserialize)]
+        struct Credential {
+            token: String,
+        }
+        let Query(credential) =
+            Query::<Credential>::try_from_uri(&parts.uri).map_err(|_| ApiError::unauthorized())?;
+        state.authenticate(&credential.token).await.map(Self)
+    }
 }
 
 impl FromRequestParts<ServerState> for Authenticated {

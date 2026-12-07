@@ -1,19 +1,26 @@
+use std::time::Duration;
+
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Request, State},
     http::{header, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
-    response::Response,
-    routing::{get, post},
+    response::{
+        sse::{Event, KeepAlive},
+        Response, Sse,
+    },
+    routing::{delete, get, patch, post},
     Json, Router,
 };
+use futures_util::{stream, Stream};
 use lanvox_proto::NetworkMode;
 use serde::Deserialize;
+use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::{
-    auth::Authenticated,
+    auth::{Authenticated, EventAuthenticated},
     error::ApiError,
-    models::{LobbyRoom, ServerHealth, ServerSession},
+    models::{LobbyRoom, ServerEvent, ServerHealth, ServerSession},
     state::ServerState,
 };
 
@@ -27,7 +34,7 @@ pub fn router(state: ServerState) -> Router {
                     .to_str()
                     .is_ok_and(|value| additional_origins.iter().any(|allowed| allowed == value))
         }))
-        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
         .max_age(std::time::Duration::from_secs(600));
     // No cookies or credentialed CORS: clients explicitly provide Bearer tokens.
@@ -36,10 +43,14 @@ pub fn router(state: ServerState) -> Router {
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/me", get(me))
+        .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/profile", patch(profile))
+        .route("/api/v1/events", get(events))
         .route("/api/v1/rooms", get(rooms).post(create_room))
+        .route("/api/v1/rooms/{room_id}", delete(delete_room))
         .route(
-            "/api/v1/rooms/{room_id}",
-            axum::routing::delete(delete_room),
+            "/api/v1/rooms/{room_id}/members/{username}",
+            delete(remove_member),
         )
         .route("/api/v1/rooms/{room_id}/presence", post(presence))
         .route("/api/v1/rooms/{room_id}/invite", post(invite))
@@ -129,6 +140,12 @@ struct InviteRequest {
     username: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileRequest {
+    display_name: String,
+}
+
 async fn register(
     State(state): State<ServerState>,
     json: Result<Json<RegisterRequest>, JsonRejection>,
@@ -148,8 +165,92 @@ async fn login(
     Ok(Json(state.login(request.username, request.password).await?))
 }
 
-async fn me(State(state): State<ServerState>, auth: Authenticated) -> Json<ServerSession> {
-    Json(state.me(auth).await)
+async fn me(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+) -> Result<Json<ServerSession>, ApiError> {
+    Ok(Json(state.me(auth).await?))
+}
+
+async fn logout(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+) -> Result<StatusCode, ApiError> {
+    state.logout(auth).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn profile(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+    json: Result<Json<ProfileRequest>, JsonRejection>,
+) -> Result<Json<ServerSession>, ApiError> {
+    let request = payload(json)?;
+    Ok(Json(
+        state.update_profile(auth, request.display_name).await?,
+    ))
+}
+
+async fn events(
+    State(state): State<ServerState>,
+    EventAuthenticated(auth): EventAuthenticated,
+) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
+    let (revision, receiver) = state.subscribe_events().await;
+    if !state.session_is_active(&auth).await {
+        return Err(ApiError::unauthorized());
+    }
+    let connected = Event::default()
+        .event("connected")
+        .json_data(ServerEvent::Connected { revision })
+        .map_err(ApiError::internal)?;
+    let stream = event_stream(state, auth, receiver, connected);
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+fn event_stream(
+    state: ServerState,
+    auth: Authenticated,
+    receiver: broadcast::Receiver<ServerEvent>,
+    connected: Event,
+) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    stream::unfold(
+        (state, auth, receiver, Some(connected)),
+        |(state, auth, mut receiver, initial)| async move {
+            if let Some(event) = initial {
+                return Some((Ok(event), (state, auth, receiver, None)));
+            }
+            loop {
+                let received = tokio::time::timeout(Duration::from_secs(15), receiver.recv()).await;
+                if !state.session_is_active(&auth).await {
+                    return None;
+                }
+                let update = match received {
+                    Ok(Ok(event)) => event,
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        // A slow client may have missed changes to several rooms.
+                        // Replace its backlog with one global invalidation and an
+                        // atomic subscription to everything after that revision.
+                        let (revision, fresh_receiver) = state.subscribe_events().await;
+                        receiver = fresh_receiver;
+                        ServerEvent::RoomsUpdated {
+                            revision,
+                            room_id: None,
+                        }
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => return None,
+                    Err(_) => continue,
+                };
+                let event = match Event::default().event("rooms_updated").json_data(update) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        tracing::error!(%error, "Could not serialize SSE event");
+                        return None;
+                    }
+                };
+                return Some((Ok(event), (state, auth, receiver, None)));
+            }
+        },
+    )
 }
 
 async fn rooms(State(state): State<ServerState>, _auth: Authenticated) -> Json<Vec<LobbyRoom>> {
@@ -179,6 +280,14 @@ async fn delete_room(
 ) -> Result<StatusCode, ApiError> {
     state.delete_room(auth, &room_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_member(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+    Path((room_id, username)): Path<(String, String)>,
+) -> Result<Json<LobbyRoom>, ApiError> {
+    Ok(Json(state.remove_member(auth, &room_id, &username).await?))
 }
 
 async fn presence(

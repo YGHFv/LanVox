@@ -128,9 +128,32 @@ export interface AudioTelemetry {
   microphone: MicrophoneTelemetry;
   peers: Record<string, PeerAudioTelemetry>;
   encoded_frames: number;
+  dtx_suppressed_frames?: number;
+  agc_gain_db?: number;
   dropped_outgoing: number;
   running: boolean;
   last_device_error: string | null;
+}
+
+export type CaptureSourceKind = "Window" | "Monitor";
+
+export interface CaptureSourceDescriptor {
+  id: string;
+  kind: CaptureSourceKind;
+  title: string;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export interface VideoCapabilities {
+  os: string;
+  capture_backends: string[];
+  encoder_backends: string[];
+  supported_codecs: string[];
+  max_fps: number;
+  supports_wgc: boolean;
+  supports_process_loopback: boolean;
 }
 
 /** The IPC snapshot is backend-owned; presentation-only state stays in Zustand. */
@@ -202,6 +225,8 @@ export function emptyAudioTelemetry(): AudioTelemetry {
     microphone: { rms: 0, dbfs: -120, speaking: false },
     peers: {},
     encoded_frames: 0,
+    dtx_suppressed_frames: 0,
+    agc_gain_db: 0,
     dropped_outgoing: 0,
     running: false,
     last_device_error: null,
@@ -332,7 +357,7 @@ async function dockerFetch<T>(
   serverUrl: string,
   path: string,
   options: {
-    method?: "GET" | "POST" | "DELETE";
+    method?: "GET" | "POST" | "PATCH" | "DELETE";
     token?: string | null;
     body?: unknown;
     timeoutMs?: number;
@@ -580,6 +605,66 @@ export const lanvoxApi = {
     });
   },
 
+  async removeDockerRoomMember(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+    username: string,
+  ): Promise<DockerLobbyRoom> {
+    return dockerFetch<DockerLobbyRoom>(
+      serverUrl,
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(username)}`,
+      {
+        method: "DELETE",
+        token,
+        timeoutMs: 5000,
+      },
+    );
+  },
+
+  async logoutDockerServer(serverUrl: string, token: string): Promise<void> {
+    await dockerFetch<void>(serverUrl, "/api/v1/auth/logout", {
+      method: "POST",
+      token,
+      timeoutMs: 3000,
+    });
+  },
+
+  async updateDockerProfile(serverUrl: string, token: string, displayName: string): Promise<DockerServerSession> {
+    const cleanUrl = normalizeServerBaseUrl(serverUrl);
+    const session = await dockerFetch<DockerServerSession>(cleanUrl, "/api/v1/auth/profile", {
+      method: "PATCH",
+      token,
+      body: { displayName },
+      timeoutMs: 4500,
+    });
+    return {
+      ...session,
+      token,
+      serverUrl: cleanUrl,
+      simulated: false,
+    };
+  },
+
+  subscribeDockerEvents(
+    serverUrl: string,
+    token: string,
+    onRoomsUpdated: () => void,
+  ): () => void {
+    const cleanUrl = normalizeServerBaseUrl(serverUrl);
+    if (!cleanUrl || !token || typeof EventSource === "undefined") {
+      return () => {};
+    }
+    const url = `${cleanUrl}/api/v1/events?token=${encodeURIComponent(token)}`;
+    const es = new EventSource(url);
+    const handler = () => onRoomsUpdated();
+    es.addEventListener("rooms_updated", handler);
+    return () => {
+      es.removeEventListener("rooms_updated", handler);
+      es.close();
+    };
+  },
+
   createRoom(options: CreateRoomOptions): Promise<RoomSnapshot> {
     return isTauri ? invoke<RoomSnapshot>("create_room", { ...options }) : createDemoRoom(options);
   },
@@ -647,6 +732,34 @@ export const lanvoxApi = {
   async getAudioTelemetry(): Promise<AudioTelemetry> {
     if (!isTauri) return emptyAudioTelemetry();
     return invoke<AudioTelemetry>("get_audio_telemetry", {});
+  },
+
+  async setAudioDspOptions(agcEnabled: boolean, dtxEnabled: boolean): Promise<void> {
+    if (!isTauri) return;
+    await invoke<void>("set_audio_dsp_options", { agcEnabled, dtxEnabled });
+  },
+
+  async selectAudioDevices(inputDeviceId: string | null, outputDeviceId: string | null): Promise<void> {
+    if (!isTauri) return;
+    await invoke<void>("select_audio_devices", { inputDeviceId, outputDeviceId });
+  },
+
+  async listCaptureSources(): Promise<CaptureSourceDescriptor[]> {
+    if (!isTauri) return [];
+    return invoke<CaptureSourceDescriptor[]>("list_capture_sources", {});
+  },
+
+  async probeVideoCapabilities(): Promise<VideoCapabilities> {
+    if (isTauri) return invoke<VideoCapabilities>("probe_video_capabilities", {});
+    return {
+      os: "web",
+      capture_backends: [],
+      encoder_backends: [],
+      supported_codecs: [],
+      max_fps: 0,
+      supports_wgc: false,
+      supports_process_loopback: false,
+    };
   },
 
   async updateAudioState(state: AudioState): Promise<RoomSnapshot> {

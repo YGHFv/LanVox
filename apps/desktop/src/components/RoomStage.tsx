@@ -1,24 +1,59 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  AppWindow,
   AudioLines,
+  CheckCircle2,
   Expand,
   Maximize2,
   Mic,
   MicOff,
   Monitor,
   Radio,
+  RefreshCw,
   ScreenShare,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
-import { isBrowserDemo } from "../lib/lanvoxApi";
+import { isBrowserDemo, isTauri, lanvoxApi, type CaptureSourceDescriptor } from "../lib/lanvoxApi";
 import { useLanVoxStore, type Preferences } from "../store/useLanVoxStore";
 import { NetworkPanel } from "./NetworkPanel";
 import { CopyInvite, IconButton, Select, Tag, peerName } from "./ui";
 
+interface PreviewCaptureSource {
+  id: string;
+  kind: "window" | "monitor";
+  title: string;
+  resolution: string;
+  primary?: boolean;
+}
+
+const fallbackPreviewSources: PreviewCaptureSource[] = [
+  { id: "win-game-1", kind: "window", title: "游戏窗口（WGC 优先捕获）", resolution: "1920 × 1080" },
+  { id: "win-game-2", kind: "window", title: "当前前台应用窗口", resolution: "2560 × 1440" },
+  { id: "mon-primary", kind: "monitor", title: "主显示器 1（DXGI Desktop）", resolution: "2560 × 1440", primary: true },
+  { id: "mon-secondary", kind: "monitor", title: "副显示器 2", resolution: "1920 × 1080" },
+];
+
+function mapNativeSource(src: CaptureSourceDescriptor): PreviewCaptureSource {
+  return {
+    id: src.id,
+    kind: src.kind === "Window" ? "window" : "monitor",
+    title: src.title,
+    resolution: src.width > 0 && src.height > 0 ? `${src.width} × ${src.height}` : "系统默认",
+    primary: src.is_primary,
+  };
+}
+
 function ScreenStage() {
-  const { preferences, setPreferences, notify } = useLanVoxStore();
+  const { preferences, videoCapabilities, setPreferences, notify } = useLanVoxStore();
   const [immersive, setImmersive] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [sourceKind, setSourceKind] = useState<"window" | "monitor">("window");
+  const [sources, setSources] = useState<PreviewCaptureSource[]>(fallbackPreviewSources);
+  const [sourcesLoading, setSourcesLoading] = useState(false);
+  const [usingNativeSources, setUsingNativeSources] = useState(false);
+  const [selectedSource, setSelectedSource] = useState<PreviewCaptureSource | null>(null);
 
   useEffect(() => {
     if (!immersive) return;
@@ -29,12 +64,44 @@ function ScreenStage() {
     return () => window.removeEventListener("keydown", handle);
   }, [immersive]);
 
+  async function loadCaptureSources() {
+    if (!isTauri) {
+      setSources(fallbackPreviewSources);
+      setUsingNativeSources(false);
+      return;
+    }
+    setSourcesLoading(true);
+    try {
+      const nativeList = await lanvoxApi.listCaptureSources();
+      if (nativeList.length > 0) {
+        setSources(nativeList.map(mapNativeSource));
+        setUsingNativeSources(true);
+      } else {
+        setSources([]);
+        setUsingNativeSources(true);
+      }
+    } catch {
+      setSources(fallbackPreviewSources);
+      setUsingNativeSources(false);
+    } finally {
+      setSourcesLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (pickerOpen) void loadCaptureSources();
+  }, [pickerOpen]);
+
+  const filteredSources = sources.filter((s) => s.kind === sourceKind);
+
   return (
     <section className={`panel stage-panel ${immersive ? "is-immersive" : ""}`} aria-label="屏幕共享">
       <div className="stage-head">
         <span className="stage-title">
           <Monitor size={14} /> 屏幕共享
-          <Tag>Phase 2</Tag>
+          <Tag tone={selectedSource ? "green" : "neutral"}>
+            {selectedSource ? "源已就绪" : videoCapabilities?.supports_wgc ? "WGC 就绪" : "Phase 2"}
+          </Tag>
         </span>
         <div className="stage-head-right">
           <span className="mono muted">
@@ -47,18 +114,116 @@ function ScreenStage() {
       </div>
 
       <div className="stage-viewport">
-        <div className="stage-placeholder">
-          <ScreenShare size={24} className="muted-icon" />
-          <strong>暂无屏幕共享</strong>
-          <small>原生 WGC 采集与 D3D11 零拷贝 HWND 渲染将在 Phase 2 接入</small>
-          <button
-            type="button"
-            className="btn btn-subtle btn-sm"
-            onClick={() => notify("屏幕采集与硬编解码将在 Phase 2 接入，下方参数已保存为预设。")}
-          >
-            共享屏幕（即将支持）
-          </button>
-        </div>
+        {pickerOpen ? (
+          <div className="source-picker">
+            <div className="source-picker-head">
+              <div className="seg-control seg-inline" role="tablist" aria-label="共享源类型">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sourceKind === "window"}
+                  className={sourceKind === "window" ? "is-active" : ""}
+                  onClick={() => setSourceKind("window")}
+                >
+                  <AppWindow size={12} /> 游戏窗口
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sourceKind === "monitor"}
+                  className={sourceKind === "monitor" ? "is-active" : ""}
+                  onClick={() => setSourceKind("monitor")}
+                >
+                  <Monitor size={12} /> 整块屏幕
+                </button>
+              </div>
+              <div className="server-bar-actions">
+                {usingNativeSources && <Tag tone="green">原生枚举</Tag>}
+                <IconButton label="刷新共享源" disabled={sourcesLoading} onClick={() => void loadCaptureSources()}>
+                  <RefreshCw size={13} className={sourcesLoading ? "spin-icon" : ""} />
+                </IconButton>
+                <IconButton label="取消选择" onClick={() => setPickerOpen(false)}>
+                  <X size={14} />
+                </IconButton>
+              </div>
+            </div>
+            <div className="source-grid">
+              {filteredSources.length === 0 ? (
+                <div className="sidebar-empty">
+                  {sourcesLoading ? "正在扫描系统窗口与显示器…" : "当前分类下未检测到可捕获目标"}
+                </div>
+              ) : (
+                filteredSources.map((src) => {
+                  const active = selectedSource?.id === src.id;
+                  return (
+                    <button
+                      key={src.id}
+                      type="button"
+                      className={`source-card ${active ? "is-active" : ""}`}
+                      onClick={() => {
+                        setSelectedSource(src);
+                        setPickerOpen(false);
+                        notify(
+                          `已选择共享源「${src.title}」，编码参数 ${preferences.resolution} ${preferences.fps}FPS ${preferences.codec}`,
+                        );
+                      }}
+                    >
+                      <div className="source-thumb" aria-hidden="true">
+                        {src.kind === "window" ? <AppWindow size={18} /> : <Monitor size={18} />}
+                      </div>
+                      <div className="source-meta">
+                        <strong>{src.title}</strong>
+                        <small className="mono">
+                          {src.resolution}
+                          {src.primary ? " · 主屏" : ""}
+                        </small>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : selectedSource ? (
+          <div className="source-ready-box">
+            <CheckCircle2 size={24} className="text-green" />
+            <strong>已选定：{selectedSource.title}</strong>
+            <small className="mono">
+              {selectedSource.resolution} → 目标 {preferences.resolution} · {preferences.fps} FPS · {preferences.codec} ·{" "}
+              {preferences.loopback === "process" ? "仅游戏进程音频" : "排除 LanVox 回声"}
+            </small>
+            <div className="source-ready-actions">
+              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setPickerOpen(true)}>
+                切换共享源
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger-ghost btn-sm"
+                onClick={() => {
+                  setSelectedSource(null);
+                  notify("已取消当前共享源预设");
+                }}
+              >
+                停止预备
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="stage-placeholder">
+            <ScreenShare size={24} className="muted-icon" />
+            <strong>暂无屏幕共享</strong>
+            <small>
+              {videoCapabilities
+                ? `已探测采集能力：${videoCapabilities.capture_backends.join(" / ") || "CPU"} · ${
+                    videoCapabilities.supports_process_loopback ? "支持进程内录" : "标准系统回环"
+                  } · 上限 ${videoCapabilities.max_fps} FPS`
+                : "原生 WGC 窗口采集与 D3D11 零拷贝编码底座正在接入"}
+            </small>
+            <button type="button" className="btn btn-subtle btn-sm" onClick={() => setPickerOpen(true)}>
+              选择共享窗口 / 屏幕
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="stage-toolbar">
@@ -123,6 +288,7 @@ function ScreenStage() {
 export function RoomStage() {
   const {
     snapshot,
+    audioTelemetry,
     displayName,
     dockerServer,
     inviteMemberToDockerRoom,
@@ -215,25 +381,34 @@ export function RoomStage() {
           )}
 
           <div className="participant-grid">
-            {participants.map((p) => (
-              <div className={`participant-card ${p.self ? "is-self" : ""}`} key={p.id}>
-                <span className={`avatar ${p.self ? "avatar-self" : ""}`}>{p.name.slice(0, 2).toUpperCase()}</span>
-                <div className="participant-meta">
-                  <strong>
-                    {p.name}
-                    {p.self && <span className="self-tag">你</span>}
-                  </strong>
-                  <small className="mono">
-                    {p.self ? "本机" : `${p.direct ? "P2P" : "中继"} · ${p.rtt}ms`}
-                  </small>
+            {participants.map((p) => {
+              const peerAudio = !p.self ? audioTelemetry.peers[p.id] : undefined;
+              return (
+                <div className={`participant-card ${p.self ? "is-self" : ""}`} key={p.id}>
+                  <span className={`avatar ${p.self ? "avatar-self" : ""}`}>{p.name.slice(0, 2).toUpperCase()}</span>
+                  <div className="participant-meta">
+                    <strong>
+                      {p.name}
+                      {p.self && <span className="self-tag">你</span>}
+                    </strong>
+                    <small className="mono">
+                      {p.self
+                        ? audioTelemetry.running
+                          ? `本机 · ${Math.max(-60, Math.round(audioTelemetry.microphone.dbfs))} dB`
+                          : "本机"
+                        : `${p.direct ? "P2P" : "中继"} · ${p.rtt}ms${
+                            peerAudio ? ` · JB ${peerAudio.jitter.current_depth_ms}ms` : ""
+                          }`}
+                    </small>
+                  </div>
+                  {p.self ? (
+                    snapshot.muted ? <MicOff size={14} className="text-danger" /> : <Mic size={14} className="text-green" />
+                  ) : (
+                    <AudioLines size={14} className="muted-icon" />
+                  )}
                 </div>
-                {p.self ? (
-                  snapshot.muted ? <MicOff size={14} className="text-danger" /> : <Mic size={14} className="text-green" />
-                ) : (
-                  <AudioLines size={14} className="muted-icon" />
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {activeDockerRoom && (

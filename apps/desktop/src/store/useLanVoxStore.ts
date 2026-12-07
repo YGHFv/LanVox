@@ -18,6 +18,7 @@ import {
   type NetworkMode,
   type PlatformInfo,
   type RoomSnapshot,
+  type VideoCapabilities,
 } from "../lib/lanvoxApi";
 
 export type ThemePreset = "dark" | "light";
@@ -192,6 +193,7 @@ function savedDockerAssist(): DockerAssistState {
 interface LanVoxStore {
   snapshot: RoomSnapshot;
   platformInfo: PlatformInfo | null;
+  videoCapabilities: VideoCapabilities | null;
   audioTelemetry: AudioTelemetry;
   displayName: string;
   preferences: Preferences;
@@ -233,6 +235,10 @@ interface LanVoxStore {
     roomId: string,
     targetUsername: string,
   ) => Promise<{ ok: boolean; message: string }>;
+  removeMemberFromDockerRoom: (
+    roomId: string,
+    targetUsername: string,
+  ) => Promise<{ ok: boolean; message: string }>;
   removeDockerRoom: (roomId: string) => Promise<void>;
   createRoom: (options: CreateRoomOptions) => Promise<void>;
   joinRoom: (options: JoinRoomOptions) => Promise<void>;
@@ -249,6 +255,8 @@ applyTheme(profile.preferences.theme);
 let audioQueue: Promise<void> = Promise.resolve();
 let mutedBeforeDeafen = false;
 let mutedBeforePtt = false;
+let stopDockerEvents: (() => void) | null = null;
+let profileSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function describeError(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -286,8 +294,23 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   const isLiveDocker = (ds: DockerAssistState): ds is DockerAssistState & { token: string } =>
     Boolean(ds.connected && !ds.simulated && ds.token);
 
+  const closeDockerEvents = () => {
+    stopDockerEvents?.();
+    stopDockerEvents = null;
+  };
+
+  const openDockerEvents = () => {
+    closeDockerEvents();
+    const ds = get().dockerServer;
+    if (!isLiveDocker(ds)) return;
+    stopDockerEvents = lanvoxApi.subscribeDockerEvents(ds.serverUrl, ds.token, () => {
+      void get().refreshDockerRooms();
+    });
+  };
+
   const handleDockerAuthFailure = (error: unknown): boolean => {
     if (error instanceof DockerApiError && error.status === 401) {
+      closeDockerEvents();
       const current = get().dockerServer;
       set({
         dockerServer: {
@@ -397,6 +420,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   return {
     snapshot: emptySnapshot(),
     platformInfo: null,
+    videoCapabilities: null,
     audioTelemetry: emptyAudioTelemetry(),
     displayName: profile.displayName,
     preferences: profile.preferences,
@@ -417,6 +441,28 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     setDisplayName: (displayName) => {
       set({ displayName });
       persistProfile();
+      if (profileSyncTimer) clearTimeout(profileSyncTimer);
+      const trimmed = displayName.trim();
+      if (!trimmed) return;
+      profileSyncTimer = setTimeout(() => {
+        const ds = get().dockerServer;
+        if (!isLiveDocker(ds)) return;
+        void lanvoxApi
+          .updateDockerProfile(ds.serverUrl, ds.token, trimmed)
+          .then((session) => {
+            set({
+              dockerServer: {
+                ...get().dockerServer,
+                account: session.account,
+                lobbyRooms: session.lobbyRooms.map((item) => normalizeLobbyRoom(item)),
+              },
+            });
+            persistDocker();
+          })
+          .catch((error) => {
+            handleDockerAuthFailure(error);
+          });
+      }, 650);
     },
     setPreferences: (patch) => {
       const next = { ...get().preferences, ...patch };
@@ -425,6 +471,17 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       persistProfile();
       if (typeof patch.inputGain === "number") {
         void lanvoxApi.setInputGain(patch.inputGain).catch(() => {});
+      }
+      if (typeof patch.agc === "boolean" || typeof patch.dtx === "boolean") {
+        void lanvoxApi.setAudioDspOptions(next.agc, next.dtx).catch(() => {});
+      }
+      if (typeof patch.inputDevice === "string" || typeof patch.outputDevice === "string") {
+        void lanvoxApi
+          .selectAudioDevices(
+            next.inputDevice === "default" ? null : next.inputDevice,
+            next.outputDevice === "default" ? null : next.outputDevice,
+          )
+          .catch(() => {});
       }
     },
     setSettingsOpen: (settingsOpen, tab) =>
@@ -471,10 +528,11 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           persistProfile();
         }
         persistDocker();
+        if (!session.simulated && session.token) openDockerEvents();
         set({
           notice: session.simulated
             ? `已挂载演示服务器（@${session.account.username} · 本地模拟），保留 ${initialRooms.length} 个常驻房间`
-            : `已连接真实自建服务器（@${session.account.username}），同步 ${initialRooms.length} 个常驻房间`,
+            : `已连接真实自建服务器（@${session.account.username} · SSE 实时同步），同步 ${initialRooms.length} 个常驻房间`,
         });
         return true;
       } catch (error) {
@@ -487,6 +545,10 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
     disconnectDockerServer: () => {
       const current = get().dockerServer;
+      closeDockerEvents();
+      if (isLiveDocker(current)) {
+        void lanvoxApi.logoutDockerServer(current.serverUrl, current.token).catch(() => {});
+      }
       set({
         dockerServer: {
           ...defaultDockerAssist,
@@ -494,7 +556,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           autoInjectRelay: current.autoInjectRelay,
           sfuFallbackEnabled: current.sfuFallbackEnabled,
         },
-        notice: "已断开自建 Docker 服务器，切回零服务器直连模式。",
+        notice: "已安全登出并断开自建 Docker 服务器，切回零服务器直连模式。",
       });
       persistDocker();
     },
@@ -654,6 +716,54 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       return { ok: true, message: "邀请已发送" };
     },
 
+    removeMemberFromDockerRoom: async (roomId, targetUsername) => {
+      const clean = targetUsername.trim().replace(/^@+/, "");
+      const { dockerServer } = get();
+      if (!dockerServer.connected || !dockerServer.account) {
+        return { ok: false, message: "请先挂载并登录自建 Docker 服务器" };
+      }
+      const room = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
+      if (!room) return { ok: false, message: "未找到目标房间" };
+
+      if (isLiveDocker(dockerServer)) {
+        try {
+          const updated = await lanvoxApi.removeDockerRoomMember(
+            dockerServer.serverUrl,
+            dockerServer.token,
+            roomId,
+            clean,
+          );
+          upsertRoomInState(updated);
+          set({ notice: `已将 @${clean} 移出「${updated.roomName}」成员列表` });
+          return { ok: true, message: "已移除成员" };
+        } catch (error) {
+          handleDockerAuthFailure(error);
+          return { ok: false, message: describeError(error) };
+        }
+      }
+
+      const isSelf = dockerServer.account.username.toLowerCase() === clean.toLowerCase();
+      const targetMember = room.members.find((m) => m.username.toLowerCase() === clean.toLowerCase());
+      if (!targetMember) return { ok: false, message: "该成员不在列表中" };
+      if (targetMember.role === "owner") return { ok: false, message: "房主不能移出自己，请直接移除房间" };
+      const callerIsOwner = room.members.some(
+        (m) => m.username.toLowerCase() === dockerServer.account!.username.toLowerCase() && m.role === "owner",
+      );
+      if (!isSelf && !callerIsOwner) return { ok: false, message: "仅房主可以移出其他成员" };
+
+      const nextRooms = dockerServer.lobbyRooms.map((r) =>
+        r.roomId === roomId
+          ? { ...r, members: r.members.filter((m) => m.username.toLowerCase() !== clean.toLowerCase()) }
+          : r,
+      );
+      set({
+        dockerServer: { ...dockerServer, lobbyRooms: nextRooms },
+        notice: `已将 @${clean} 移出「${room.roomName}」成员列表`,
+      });
+      persistDocker();
+      return { ok: true, message: "已移除成员" };
+    },
+
     removeDockerRoom: async (roomId) => {
       const { dockerServer } = get();
       const target = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
@@ -698,11 +808,23 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
       void (async () => {
         try {
-          const [platformInfo] = await Promise.all([
+          const prefs = get().preferences;
+          const [platformInfo, videoCapabilities] = await Promise.all([
             lanvoxApi.getPlatformInfo().catch(() => null),
-            lanvoxApi.setInputGain(get().preferences.inputGain).catch(() => null),
+            lanvoxApi.probeVideoCapabilities().catch(() => null),
+            lanvoxApi.setInputGain(prefs.inputGain).catch(() => null),
+            lanvoxApi.setAudioDspOptions(prefs.agc, prefs.dtx).catch(() => null),
+            lanvoxApi
+              .selectAudioDevices(
+                prefs.inputDevice === "default" ? null : prefs.inputDevice,
+                prefs.outputDevice === "default" ? null : prefs.outputDevice,
+              )
+              .catch(() => null),
           ]);
-          if (!disposed && platformInfo) set({ platformInfo });
+          if (!disposed) {
+            if (platformInfo) set({ platformInfo });
+            if (videoCapabilities) set({ videoCapabilities });
+          }
 
           const stop = await lanvoxApi.subscribe((snapshot) => {
             if (!disposed) {
@@ -736,6 +858,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
                   },
                 });
                 persistDocker();
+                openDockerEvents();
               }
             } catch (error) {
               if (!disposed) handleDockerAuthFailure(error);
@@ -760,6 +883,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       return () => {
         disposed = true;
         unlisten?.();
+        closeDockerEvents();
         if (telemetryTimer) clearInterval(telemetryTimer);
       };
     },

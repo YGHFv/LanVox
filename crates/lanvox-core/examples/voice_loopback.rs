@@ -4,33 +4,42 @@
 
 use std::error::Error;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use lanvox_audio::{
     dsp::rms, list_audio_devices, AudioDeviceSelection, AudioFrame, AudioPipelineConfig,
     DeviceAudioStream, NoiseSuppressionMode, FRAME_SAMPLES,
 };
-use lanvox_core::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig};
+use lanvox_core::{TrustedVoicePeer, VoicePeerAnnouncement, VoiceSession, VoiceSessionConfig};
 use lanvox_net::adapters::StdUdpDatagramSocket;
 use lanvox_proto::{
-    media::MEDIA_PROTO_VERSION, MediaFlags, MediaPacketHeader, MediaPacketType, SignalingMessage,
+    media::MEDIA_PROTO_VERSION, MediaFlags, MediaPacketHeader, MediaPacketType, NetworkMode,
+    RoomTicket, SignalingMessage,
 };
 use lanvox_transport::{QuicIdentity, QuicMediaEndpoint};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn trusted(peer_id: &str, identity: &QuicIdentity) -> TrustedVoicePeer {
-    TrustedVoicePeer {
-        peer_id: peer_id.into(),
-        fingerprint: identity.fingerprint(),
-    }
+fn trusted(
+    ticket: &RoomTicket,
+    peer_id: &str,
+    identity: &QuicIdentity,
+) -> Result<TrustedVoicePeer> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    Ok(
+        VoicePeerAnnouncement::sign(ticket, peer_id, identity.fingerprint(), now)
+            .verify(ticket, now, 30_000)?,
+    )
 }
 
 fn config() -> VoiceSessionConfig {
     VoiceSessionConfig {
         audio: AudioPipelineConfig {
             noise_suppression: NoiseSuppressionMode::Off,
+            // Baseline phases measure manual gain; DSP is exercised separately.
+            agc_enabled: false,
+            dtx_enabled: false,
             ..Default::default()
         },
         local_port: 0,
@@ -87,8 +96,9 @@ async fn observe(
         .collect();
     let late: u64 = telemetry.peers.values().map(|peer| peer.jitter.late).sum();
     let source_telemetry = source.telemetry();
-    println!("{label}: blocks={} tail_rms={rendered} first_audible_ms={first_audible:?} tx={} rx={received} lost={lost} late={late} target_ms={depth:?} mic_dbfs={:.1}",
-        levels.len(), source_telemetry.encoded_frames, source_telemetry.microphone.dbfs);
+    println!("{label}: blocks={} tail_rms={rendered} first_audible_ms={first_audible:?} tx={} rx={received} lost={lost} late={late} target_ms={depth:?} mic_dbfs={:.1} agc_db={:.2} dtx_suppressed={}",
+        levels.len(), source_telemetry.encoded_frames, source_telemetry.microphone.dbfs,
+        source_telemetry.agc_gain_db, source_telemetry.dtx_suppressed_frames);
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -102,20 +112,33 @@ async fn main() -> Result<()> {
     let alice_id = QuicIdentity::generate()?;
     let bob_id = QuicIdentity::generate()?;
     let probe_id = QuicIdentity::generate()?;
-    // Pins are provisioned out of band, never learned from discovery/Hello.
+    // Only room-PSK-authenticated announcements provision certificate pins.
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "loopback demo");
+    let announcement = VoicePeerAnnouncement::sign(&ticket, "bob", bob_id.fingerprint(), 100_000);
+    let mut forged = announcement.clone();
+    forged.fingerprint[0] ^= 1;
+    println!(
+        "auth: valid={} tampered_rejected={} expired_rejected={}",
+        announcement.verify(&ticket, 100_000, 30_000).is_ok(),
+        forged.verify(&ticket, 100_000, 30_000).is_err(),
+        announcement.verify(&ticket, 130_001, 30_000).is_err()
+    );
     for cycle in 1..=2 {
         let mut alice = VoiceSession::from_socket(
             Arc::new(StdUdpDatagramSocket::bind("127.0.0.1:0".parse()?).await?),
             "alice".into(),
             &alice_id,
-            vec![trusted("bob", &bob_id)],
+            vec![trusted(&ticket, "bob", &bob_id)?],
             config(),
         )?;
         let mut bob = VoiceSession::from_socket(
             Arc::new(StdUdpDatagramSocket::bind("127.0.0.1:0".parse()?).await?),
             "bob".into(),
             &bob_id,
-            vec![trusted("alice", &alice_id), trusted("probe", &probe_id)],
+            vec![
+                trusted(&ticket, "alice", &alice_id)?,
+                trusted(&ticket, "probe", &probe_id)?,
+            ],
             config(),
         )?;
         let alice_addr = alice.local_addr()?;
@@ -168,6 +191,17 @@ async fn main() -> Result<()> {
                 .set_audio_state(false, false, NoiseSuppressionMode::Off);
             observe("resume", &alice, &bob, 16, 0.2).await;
             observe("reverse", &bob, &alice, 16, 0.15).await;
+
+            alice.controls().set_input_gain(100);
+            bob.controls().set_peer_volume("alice", 100);
+            alice.controls().set_dsp_options(true, true);
+            observe("quiet-agc", &alice, &bob, 200, 0.02).await;
+            observe("short-dtx", &alice, &bob, 12, 0.0).await;
+            observe("short-dtx-resume", &alice, &bob, 20, 0.02).await;
+            observe("long-dtx", &alice, &bob, 100, 0.0).await;
+            observe("long-dtx-resume", &alice, &bob, 100, 0.02).await;
+            alice.controls().set_dsp_options(false, false);
+            observe("dtx-disabled-silence", &alice, &bob, 20, 0.0).await;
 
             // Exercise packet rejection over the real wire, not a parser import.
             let probe = QuicMediaEndpoint::bind_udp(

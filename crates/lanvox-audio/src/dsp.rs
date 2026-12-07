@@ -203,9 +203,17 @@ impl NoiseSuppressor {
     }
 }
 
+const AGC_TARGET_RMS: f32 = 0.12589254; // approximately -18 dBFS
+const AGC_GATE_RMS: f32 = 0.006; // approximately -44 dBFS; below this, never amplify
+const AGC_MIN_GAIN: f32 = 0.25;
+const AGC_MAX_GAIN: f32 = 8.0;
+
 pub struct CaptureDsp {
     suppressor: NoiseSuppressor,
     vad: VoiceActivityDetector,
+    agc_gain: f32,
+    applied_agc_gain: f32,
+    noise_floor: f32,
 }
 
 impl CaptureDsp {
@@ -213,15 +221,32 @@ impl CaptureDsp {
         Self {
             suppressor: NoiseSuppressor::new(mode),
             vad: VoiceActivityDetector::default(),
+            agc_gain: 1.0,
+            applied_agc_gain: 1.0,
+            noise_floor: 0.003,
         }
     }
 
+    /// Legacy entry point retained for callers that used CaptureDsp directly.
+    /// The pipeline uses `process_with_options` so its configuration defaults can
+    /// enable AGC without changing the historical low-level behavior.
     pub fn process(
         &mut self,
         frame: &mut AudioFrame,
         gain_percent: u16,
         mode: NoiseSuppressionMode,
         muted: bool,
+    ) -> MicrophoneLevel {
+        self.process_with_options(frame, gain_percent, mode, muted, false)
+    }
+
+    pub fn process_with_options(
+        &mut self,
+        frame: &mut AudioFrame,
+        gain_percent: u16,
+        mode: NoiseSuppressionMode,
+        muted: bool,
+        agc_enabled: bool,
     ) -> MicrophoneLevel {
         self.suppressor.set_mode(mode);
         let gain = f32::from(gain_percent.min(200)) / 100.0;
@@ -233,6 +258,12 @@ impl CaptureDsp {
             };
         }
         self.suppressor.process(frame);
+        if agc_enabled {
+            self.apply_agc(frame);
+        } else {
+            self.agc_gain = 1.0;
+            self.applied_agc_gain = 1.0;
+        }
         for sample in &mut frame.samples {
             *sample = soft_limit(*sample);
         }
@@ -249,6 +280,51 @@ impl CaptureDsp {
             rms: level_rms,
             dbfs: level_dbfs,
             speaking,
+        }
+    }
+
+    /// Gain applied at the end of the latest capture frame, including gating.
+    pub fn agc_gain_db(&self) -> f32 {
+        20.0 * self.applied_agc_gain.log10()
+    }
+
+    fn apply_agc(&mut self, frame: &mut AudioFrame) {
+        let level = rms(&frame.samples);
+        // Learn only the noise floor, never sustained speech. Gated frames may
+        // be attenuated, but must not inherit amplification from a talkspurt.
+        if level < self.noise_floor * 2.0 {
+            self.noise_floor = (self.noise_floor * 0.98 + level * 0.02).clamp(0.0001, 0.02);
+        }
+        let voiced = level > AGC_GATE_RMS.max(self.noise_floor * 3.0);
+        let target_gain = if voiced {
+            (AGC_TARGET_RMS / level).clamp(AGC_MIN_GAIN, AGC_MAX_GAIN)
+        } else {
+            1.0
+        };
+        let previous_db = 20.0 * self.agc_gain.log10();
+        let target_db = 20.0 * target_gain.log10();
+        // Fast attenuation (attack), slow amplification (release). Even a large
+        // level step changes gain by at most -1 / +0.25 dB per 20 ms frame.
+        let change_db = ((target_db - previous_db) * 0.1).clamp(-1.0, 0.25);
+        self.agc_gain = 10.0_f32.powf((previous_db + change_db) / 20.0);
+        let start_gain = if voiced {
+            self.applied_agc_gain
+        } else {
+            self.applied_agc_gain.min(1.0)
+        };
+        self.applied_agc_gain = if voiced {
+            self.agc_gain
+        } else {
+            self.agc_gain.min(1.0)
+        };
+        // Start the next talkspurt from the gated gain, not a hidden old boost.
+        self.agc_gain = self.applied_agc_gain;
+        // Interpolate within a block instead of stepping all 960 samples at
+        // the frame boundary. The noise gate takes precedence over boost slew.
+        let count = frame.samples.len() as f32;
+        for (index, sample) in frame.samples.iter_mut().enumerate() {
+            let mix = (index + 1) as f32 / count;
+            *sample *= start_gain + (self.applied_agc_gain - start_gain) * mix;
         }
     }
 }
@@ -305,6 +381,92 @@ mod tests {
             !dsp.process(&mut voice, 100, NoiseSuppressionMode::Off, true)
                 .speaking
         );
+    }
+
+    #[test]
+    fn agc_converges_to_minus_eighteen_dbfs_with_bounded_attack_and_release() {
+        let mut dsp = CaptureDsp::new(NoiseSuppressionMode::Off);
+        let mut previous_db = 0.0;
+        for amplitude in [0.02, 0.5] {
+            let mut output = AudioFrame::default();
+            for _ in 0..240 {
+                output.samples =
+                    std::array::from_fn(|n| if n % 2 == 0 { amplitude } else { -amplitude });
+                dsp.process_with_options(&mut output, 100, NoiseSuppressionMode::Off, false, true);
+                let gain_db = dsp.agc_gain_db();
+                let change = gain_db - previous_db;
+                assert!((-1.0001..=0.2501).contains(&change), "gain step: {change}");
+                assert!(output
+                    .samples
+                    .iter()
+                    .all(|x| x.is_finite() && x.abs() <= 1.0));
+                previous_db = gain_db;
+            }
+            assert!((dbfs(rms(&output.samples)) + 18.0).abs() < 0.01);
+            assert!(
+                (output.samples[0].abs() - output.samples[FRAME_SAMPLES - 1].abs()).abs() < 1e-5
+            );
+        }
+    }
+
+    #[test]
+    fn agc_gate_never_amplifies_silence_or_noise_even_after_speech() {
+        let mut dsp = CaptureDsp::new(NoiseSuppressionMode::Off);
+        for _ in 0..2 {
+            for amplitude in [0.0, 0.001, 0.003] {
+                for _ in 0..40 {
+                    let mut noise = AudioFrame {
+                        samples: std::array::from_fn(|n| {
+                            if n % 2 == 0 {
+                                amplitude
+                            } else {
+                                -amplitude
+                            }
+                        }),
+                    };
+                    dsp.process_with_options(
+                        &mut noise,
+                        100,
+                        NoiseSuppressionMode::Off,
+                        false,
+                        true,
+                    );
+                    assert!(rms(&noise.samples) <= amplitude + 1e-7);
+                    assert!(dsp.agc_gain_db() <= 0.0);
+                }
+            }
+            for _ in 0..240 {
+                let mut speech = AudioFrame {
+                    samples: [0.02; FRAME_SAMPLES],
+                };
+                dsp.process_with_options(&mut speech, 100, NoiseSuppressionMode::Off, false, true);
+            }
+            assert!(dsp.agc_gain_db() > 10.0);
+        }
+        let mut frame = AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        };
+        dsp.process_with_options(&mut frame, 100, NoiseSuppressionMode::Off, false, false);
+        assert_eq!(frame.samples, [0.2; FRAME_SAMPLES]);
+        assert_eq!(dsp.agc_gain_db(), 0.0);
+    }
+
+    #[test]
+    fn agc_limiter_handles_large_and_nonfinite_samples() {
+        let mut dsp = CaptureDsp::new(NoiseSuppressionMode::Off);
+        for amplitude in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e20, -1e20, 0.0] {
+            let mut frame = AudioFrame {
+                samples: [amplitude; FRAME_SAMPLES],
+            };
+            let level =
+                dsp.process_with_options(&mut frame, 200, NoiseSuppressionMode::Off, false, true);
+            assert!(frame
+                .samples
+                .iter()
+                .all(|x| x.is_finite() && x.abs() <= 1.0));
+            assert!(level.rms.is_finite() && level.dbfs.is_finite());
+            assert!(dsp.agc_gain_db().is_finite());
+        }
     }
 
     #[test]

@@ -26,6 +26,8 @@ struct ControlState {
     deafened: bool,
     gain_percent: u16,
     suppression: NoiseSuppressionMode,
+    agc_enabled: bool,
+    dtx_enabled: bool,
     volumes: BTreeMap<String, u16>,
 }
 
@@ -42,6 +44,10 @@ pub struct AudioTelemetry {
     pub microphone: MicrophoneLevel,
     pub peers: BTreeMap<String, PeerAudioTelemetry>,
     pub encoded_frames: u64,
+    #[serde(default)]
+    pub dtx_suppressed_frames: u64,
+    #[serde(default)]
+    pub agc_gain_db: f32,
     pub dropped_outgoing: u64,
     pub running: bool,
     pub last_device_error: Option<String>,
@@ -65,6 +71,8 @@ impl AudioControls {
                 deafened: false,
                 gain_percent: 100,
                 suppression: config.noise_suppression,
+                agc_enabled: config.agc_enabled,
+                dtx_enabled: config.dtx_enabled,
                 volumes: BTreeMap::new(),
             })),
             telemetry: Arc::new(RwLock::new(AudioTelemetry::default())),
@@ -92,6 +100,11 @@ impl AudioControls {
 
     pub fn set_input_gain(&self, gain_percent: u16) {
         self.state.write().unwrap().gain_percent = gain_percent.min(200);
+    }
+    pub fn set_dsp_options(&self, agc_enabled: bool, dtx_enabled: bool) {
+        let mut state = self.state.write().unwrap();
+        state.agc_enabled = agc_enabled;
+        state.dtx_enabled = dtx_enabled;
     }
     pub fn is_muted(&self) -> bool {
         self.muted.load(Ordering::Acquire)
@@ -195,6 +208,7 @@ pub struct AudioProcessor {
     sequence: u16,
     timestamp: u32,
     encoded_frames: u64,
+    dtx_suppressed_frames: u64,
     dropped_outgoing: u64,
 }
 
@@ -215,6 +229,7 @@ impl AudioProcessor {
             sequence: 0,
             timestamp: 0,
             encoded_frames: 0,
+            dtx_suppressed_frames: 0,
             dropped_outgoing: 0,
         })
     }
@@ -237,13 +252,17 @@ impl AudioProcessor {
             self.channels.capture.pop();
         }
         if let Some(mut frame) = self.channels.capture.pop() {
-            microphone = Some(self.dsp.process(
+            let level = self.dsp.process_with_options(
                 &mut frame,
                 state.gain_percent,
                 state.suppression,
                 state.muted,
-            ));
-            if !state.muted {
+                state.agc_enabled,
+            );
+            microphone = Some(level);
+            if !state.muted && state.dtx_enabled && !level.speaking {
+                self.dtx_suppressed_frames += 1;
+            } else if !state.muted {
                 if let Ok(payload) = self.encoder.encode(&frame) {
                     let packet = EncodedAudioFrame {
                         sequence: self.sequence,
@@ -331,6 +350,12 @@ impl AudioProcessor {
         meter.microphone = microphone.unwrap_or_default();
         meter.peers = telemetry;
         meter.encoded_frames = self.encoded_frames;
+        meter.dtx_suppressed_frames = self.dtx_suppressed_frames;
+        meter.agc_gain_db = if state.agc_enabled {
+            self.dsp.agc_gain_db()
+        } else {
+            0.0
+        };
         meter.dropped_outgoing = self.dropped_outgoing;
     }
 }
@@ -470,6 +495,8 @@ mod tests {
     fn smooths_capture_bursts_and_keeps_clock_aligned_through_mute() {
         let config = AudioPipelineConfig {
             noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            dtx_enabled: false,
             ..Default::default()
         };
         let mut host = LoopbackAudioHarness::new(config).unwrap();
@@ -514,6 +541,184 @@ mod tests {
             .decode(&host.channels.try_encoded().unwrap().payload)
             .unwrap();
         assert!((fresh.samples[0] - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn dtx_suppresses_after_hangover_and_runtime_toggle_preserves_clocks() {
+        let mut host = LoopbackAudioHarness::new(AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let start = Instant::now();
+        for n in 0..5 {
+            host.channels.push_capture(AudioFrame::default());
+            host.tick(start + Duration::from_millis(n * 20));
+            assert!(host.channels.try_encoded().is_none());
+        }
+        assert_eq!(host.controls.telemetry().dtx_suppressed_frames, 5);
+        host.channels.push_capture(AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        });
+        host.tick(start + Duration::from_millis(100));
+        let onset = host.channels.try_encoded().unwrap();
+        assert_eq!(
+            (onset.sequence, onset.timestamp),
+            (5, 5 * FRAME_SAMPLES as u32)
+        );
+        for n in 6..16 {
+            host.channels.push_capture(AudioFrame::default());
+            host.tick(start + Duration::from_millis(n * 20));
+            assert_eq!(host.channels.try_encoded().unwrap().sequence, n as u16);
+            assert!(host.controls.telemetry().microphone.speaking);
+        }
+        for n in 16..26 {
+            host.channels.push_capture(AudioFrame::default());
+            host.tick(start + Duration::from_millis(n * 20));
+            assert!(host.channels.try_encoded().is_none());
+            assert!(!host.controls.telemetry().microphone.speaking);
+        }
+        assert_eq!(host.controls.telemetry().encoded_frames, 11);
+        assert_eq!(host.controls.telemetry().dtx_suppressed_frames, 15);
+        host.controls.set_dsp_options(false, false);
+        host.channels.push_capture(AudioFrame::default());
+        host.tick(start + Duration::from_millis(520));
+        let silence = host.channels.try_encoded().unwrap();
+        assert_eq!(
+            (silence.sequence, silence.timestamp),
+            (26, 26 * FRAME_SAMPLES as u32)
+        );
+        host.controls.set_dsp_options(false, true);
+        host.channels.push_capture(AudioFrame::default());
+        host.tick(start + Duration::from_millis(540));
+        assert!(host.channels.try_encoded().is_none());
+        host.channels.push_capture(AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        });
+        host.tick(start + Duration::from_millis(560));
+        let resumed = host.channels.try_encoded().unwrap();
+        assert_eq!(
+            (resumed.sequence, resumed.timestamp),
+            (28, 28 * FRAME_SAMPLES as u32)
+        );
+        assert_eq!(host.controls.telemetry().encoded_frames, 13);
+        assert_eq!(host.controls.telemetry().dtx_suppressed_frames, 16);
+        assert_eq!(host.controls.telemetry().dropped_outgoing, 0);
+    }
+
+    #[test]
+    fn dtx_suppressed_frames_advance_wrapping_sequence_and_timestamp() {
+        let mut host = LoopbackAudioHarness::new(AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+        host.processor.sequence = u16::MAX;
+        host.processor.timestamp = u32::MAX - FRAME_SAMPLES as u32 + 1;
+        let start = Instant::now();
+        host.channels.push_capture(AudioFrame::default());
+        host.tick(start);
+        assert!(host.channels.try_encoded().is_none());
+        host.channels.push_capture(AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        });
+        host.tick(start + Duration::from_millis(20));
+        let resumed = host.channels.try_encoded().unwrap();
+        assert_eq!((resumed.sequence, resumed.timestamp), (0, 0));
+        assert_eq!(host.controls.telemetry().dtx_suppressed_frames, 1);
+    }
+
+    #[test]
+    fn dtx_receiver_recovers_from_short_and_long_gaps_without_decoder_errors() {
+        let config = AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            ..Default::default()
+        };
+        let mut sender = LoopbackAudioHarness::new(config.clone()).unwrap();
+        let mut receiver = LoopbackAudioHarness::new(config).unwrap();
+        sender.processor.sequence = u16::MAX - 5;
+        sender.processor.timestamp = u32::MAX - 5 * FRAME_SAMPLES as u32 + 1;
+        let start = Instant::now();
+        let mut last_rms = 0.0;
+        for n in 0..172 {
+            let silence = (20..32).contains(&n) || (52..152).contains(&n);
+            let amplitude = if silence { 0.0 } else { 0.2 };
+            let now = start + Duration::from_millis(n * 20);
+            sender.channels.push_capture(AudioFrame {
+                samples: [amplitude; FRAME_SAMPLES],
+            });
+            sender.tick(now);
+            if let Some(packet) = sender.channels.try_encoded() {
+                assert!(receiver.channels.push_remote("speaker", packet, now));
+            }
+            receiver.tick(now);
+            last_rms = crate::dsp::rms(&receiver.channels.try_playback().unwrap().samples);
+            if matches!(n, 19 | 51) {
+                assert!((last_rms - 0.2).abs() < 0.002);
+            }
+            if n == 151 {
+                assert_eq!(last_rms, 0.0, "long DTX becomes idle, not endless PLC");
+            }
+        }
+        assert!(
+            (last_rms - 0.2).abs() < 0.002,
+            "new talkspurt decodes immediately after prebuffer"
+        );
+        let telemetry = receiver.controls.telemetry();
+        let peer = &telemetry.peers["speaker"];
+        assert_eq!(peer.decode_errors, 0);
+        assert_eq!(peer.jitter.late, 0);
+        assert!((2..=12).contains(&peer.jitter.concealed));
+        assert_eq!(
+            peer.jitter.received,
+            sender.controls.telemetry().encoded_frames
+        );
+        assert_eq!(sender.controls.telemetry().dtx_suppressed_frames, 92);
+    }
+
+    #[test]
+    fn default_agc_and_runtime_disable_are_reflected_in_telemetry() {
+        let mut host = LoopbackAudioHarness::new(AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+        let start = Instant::now();
+        for n in 0..240 {
+            host.channels.push_capture(AudioFrame {
+                samples: [0.02; FRAME_SAMPLES],
+            });
+            host.tick(start + Duration::from_millis(n * 20));
+            assert!(host.channels.try_encoded().is_some());
+        }
+        let meter = host.controls.telemetry();
+        assert!(meter.agc_gain_db > 15.0);
+        assert!((meter.microphone.dbfs + 18.0).abs() < 0.01);
+        host.controls.set_dsp_options(false, false);
+        host.channels.push_capture(AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        });
+        host.tick(start + Duration::from_millis(4800));
+        let packet = host.channels.try_encoded().unwrap();
+        let output = CodecKind::ImaAdpcm
+            .create()
+            .decode(&packet.payload)
+            .unwrap();
+        assert!((output.samples[0] - 0.2).abs() < 0.001);
+        assert_eq!(host.controls.telemetry().agc_gain_db, 0.0);
+    }
+
+    #[test]
+    fn legacy_telemetry_defaults_new_fields_to_zero() {
+        let mut json = serde_json::to_value(AudioTelemetry::default()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("agc_gain_db");
+        fields.remove("dtx_suppressed_frames");
+        let legacy: AudioTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.agc_gain_db, 0.0);
+        assert_eq!(legacy.dtx_suppressed_frames, 0);
     }
 
     #[test]

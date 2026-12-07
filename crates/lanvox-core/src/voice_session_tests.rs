@@ -63,6 +63,8 @@ fn config() -> VoiceSessionConfig {
     VoiceSessionConfig {
         audio: AudioPipelineConfig {
             noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            dtx_enabled: false,
             ..Default::default()
         },
         local_port: 0,
@@ -264,6 +266,9 @@ async fn engine_extension_syncs_existing_audio_api_and_leaves_cleanly() {
     bob.join_room(&ticket).await.unwrap();
     alice.update_audio_state(false, false, NoiseSuppressionMode::Off);
     bob.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    // This test measures exact manual gain/volume, independently of AGC/DTX.
+    alice.set_audio_dsp_options(false, false);
+    bob.set_audio_dsp_options(false, false);
     alice.set_input_gain(200);
     bob.set_peer_volume("alice", 50);
     alice

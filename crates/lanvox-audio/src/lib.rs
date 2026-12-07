@@ -1,6 +1,6 @@
 //! 48 kHz, mono, 20 ms voice engine. Hardware callbacks are isolated from DSP,
-//! codec and network work by bounded queues. Existing configuration is retained;
-//! AEC, AGC, Opus FEC/DTX and process-loopback capture are not implemented here.
+//! codec and network work by bounded queues. Capture AGC and VAD-driven DTX are
+//! runtime-switchable. AEC, Opus FEC/DTX and process-loopback capture are not implemented.
 
 pub mod codec;
 pub mod device;
@@ -65,10 +65,20 @@ pub struct AudioPipelineConfig {
     pub game_audio_bitrate_kbps: u32,
     pub enable_aec: bool,
     pub enable_agc: bool,
+    /// Runtime capture AGC (independent of legacy encoder-specific options).
+    #[serde(default = "enabled_by_default")]
+    pub agc_enabled: bool,
+    /// Suppress voice packets while the VAD is not speaking.
+    #[serde(default = "enabled_by_default")]
+    pub dtx_enabled: bool,
     pub enable_opus_fec: bool,
     pub enable_opus_dtx: bool,
     pub noise_suppression: NoiseSuppressionMode,
     pub system_capture: SystemAudioCaptureMode,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 impl Default for AudioPipelineConfig {
@@ -80,10 +90,35 @@ impl Default for AudioPipelineConfig {
             game_audio_bitrate_kbps: 128,
             enable_aec: true,
             enable_agc: true,
+            agc_enabled: true,
+            dtx_enabled: true,
             enable_opus_fec: true,
             enable_opus_dtx: true,
             noise_suppression: NoiseSuppressionMode::RnNoise,
             system_capture: SystemAudioCaptureMode::ExcludeSelfProcessTree,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_defaults_new_dsp_options_on_and_preserves_explicit_false() {
+        let mut json = serde_json::to_value(AudioPipelineConfig::default()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("agc_enabled");
+        fields.remove("dtx_enabled");
+        let legacy: AudioPipelineConfig = serde_json::from_value(json).unwrap();
+        assert!(legacy.agc_enabled && legacy.dtx_enabled);
+        let disabled = AudioPipelineConfig {
+            agc_enabled: false,
+            dtx_enabled: false,
+            ..Default::default()
+        };
+        let decoded: AudioPipelineConfig =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!decoded.agc_enabled && !decoded.dtx_enabled);
     }
 }
