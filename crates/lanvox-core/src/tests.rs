@@ -80,8 +80,13 @@ impl NetworkAdapter for TestAdapter {
     async fn local_endpoint(&self) -> Option<LocalEndpoint> {
         self.endpoint.read().unwrap().clone()
     }
-    async fn bind_datagram_socket(&self, _: u16) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
-        Err(NetError::NotConnected)
+    async fn bind_datagram_socket(
+        &self,
+        port: u16,
+    ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
+        Ok(Arc::new(
+            lanvox_net::adapters::StdUdpDatagramSocket::bind(([127, 0, 0, 1], port).into()).await?,
+        ))
     }
 }
 
@@ -466,6 +471,82 @@ async fn audio_device_preferences_preserve_virtual_hosts_and_survive_room_change
     assert_eq!(engine.selected_audio_devices(), (None, None));
 }
 
+#[tokio::test]
+async fn selecting_devices_preserves_live_virtual_voice_and_saves_hardware_preferences() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
+    let engine = LanVoxEngine::new(adapter, EngineConfig::default());
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "virtual voice");
+    engine.join_room(&ticket).await.unwrap();
+    engine.set_audio_dsp_options(false, false);
+    let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+    let remote_identity = lanvox_transport::QuicIdentity::generate().unwrap();
+    let address = engine
+        .start_voice_session(
+            &identity,
+            vec![TrustedVoicePeer {
+                peer_id: "remote".into(),
+                fingerprint: remote_identity.fingerprint(),
+            }],
+            VoiceSessionConfig {
+                local_port: 0,
+                devices: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let channels = engine.voice_audio_channels().await.unwrap();
+    // These IDs are rejected before native host access if a regression ever
+    // tries to open hardware, so the test cannot depend on a physical soundcard.
+    let selection = AudioDeviceSelection {
+        input_device_id: Some("saved-input".into()),
+        output_device_id: Some("saved-output".into()),
+    };
+    engine.select_audio_devices(
+        selection.input_device_id.clone(),
+        selection.output_device_id.clone(),
+    );
+    {
+        let room = engine.session.lock().await;
+        let voice = room.as_ref().unwrap().voice.as_ref().unwrap();
+        assert_eq!(voice.local_addr().unwrap(), address);
+        assert_eq!(voice.active_device_selection(), None);
+        voice.rebind_audio_devices(selection.clone()).unwrap();
+        assert_eq!(voice.active_device_selection(), None);
+        assert!(voice.telemetry().last_device_error.is_none());
+    }
+    assert_eq!(engine.snapshot().ticket, Some(ticket));
+    let audio = engine.snapshot().audio;
+    assert_eq!(audio.input_device_id, selection.input_device_id);
+    assert_eq!(audio.output_device_id, selection.output_device_id);
+    let mut future_hardware = VoiceSessionConfig {
+        devices: Some(AudioDeviceSelection::default()),
+        ..Default::default()
+    };
+    engine
+        .state
+        .read()
+        .unwrap()
+        .apply_audio_preferences(&mut future_hardware);
+    assert_eq!(future_hardware.devices, Some(selection.clone()));
+    // The original queues still feed the original, running processor.
+    channels.push_capture(lanvox_audio::AudioFrame::default());
+    timeout(Duration::from_secs(3), async {
+        while engine.audio_telemetry().encoded_frames == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("virtual audio continues processing after selecting devices");
+    assert!(engine.voice_audio_channels().await.is_some());
+    engine.leave_room().await.unwrap();
+    assert!(!channels.controls().telemetry().running);
+    assert_eq!(
+        engine.selected_audio_devices(),
+        (selection.input_device_id, selection.output_device_id)
+    );
+}
+
 #[test]
 fn legacy_audio_snapshot_defaults_new_preferences_and_roundtrips_explicit_values() {
     let mut json = serde_json::to_value(LocalAudioUiState::default()).unwrap();
@@ -641,8 +722,33 @@ async fn real_easy_tier_rooms_push_live_snapshots_and_switch_to_docker() {
         )
         .await
         .unwrap();
-    assert_eq!(switched.local_endpoint.unwrap().mode, NetworkMode::Docker);
-    assert!(switched.peers.is_empty());
-    assert_eq!(switched.room_state.members.len(), 1);
+    let endpoint = switched.local_endpoint.as_ref().unwrap();
+    assert_eq!(endpoint.mode, NetworkMode::Docker);
+    assert_eq!(switched.peers.len(), 1);
+    let sfu = &switched.peers[0];
+    assert_eq!(sfu.peer_id, "docker-sfu");
+    assert!(!sfu.is_direct_p2p);
+    assert_eq!(sfu.virtual_addr, "127.0.0.1:19443".parse().unwrap());
+    assert_eq!(switched.room_state.members.len(), 2);
+    assert_eq!(
+        switched.room_state.members[&endpoint.peer_id].display_name,
+        "Alice"
+    );
+    assert!(
+        !switched.room_state.members["docker-sfu"]
+            .metrics
+            .is_direct_p2p
+    );
+    assert!(!switched.room_state.members.contains_key(&guest_id));
+    assert_eq!(
+        switched.topology.topology,
+        MediaTopology::DockerSfu {
+            sfu_addr: "127.0.0.1:19443".into()
+        }
+    );
+    assert_eq!(
+        switched.room_state.active_topology,
+        switched.topology.topology
+    );
     host.leave_room().await.unwrap();
 }

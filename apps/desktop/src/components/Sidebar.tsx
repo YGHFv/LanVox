@@ -63,6 +63,7 @@ function MemberRow({ peer, speaking }: { peer: PeerNodeInfo; speaking: boolean }
 function VoiceDock({ onOpenSettings }: { onOpenSettings?: () => void }) {
   const {
     snapshot,
+    audioTelemetry,
     displayName,
     setAudio,
     audioPending,
@@ -73,18 +74,22 @@ function VoiceDock({ onOpenSettings }: { onOpenSettings?: () => void }) {
     busy,
   } = useLanVoxStore();
 
+  const localSpeaking = !snapshot.muted && (pttPressed || (audioTelemetry.running && audioTelemetry.microphone.speaking));
+
   const statusText = snapshot.deafened
     ? "已闭麦闭音"
     : snapshot.muted
       ? pttEnabled
         ? "按住 Space 说话"
         : "已静音"
-      : "语音活动";
+      : localSpeaking
+        ? "正在发言"
+        : "语音活动";
 
   return (
     <footer className="voice-dock">
       <div className="dock-user">
-        <span className={`avatar avatar-self ${pttPressed && !snapshot.muted ? "is-speaking" : ""}`}>
+        <span className={`avatar avatar-self ${localSpeaking ? "is-speaking" : ""}`}>
           {(displayName || "P1").slice(0, 2).toUpperCase()}
         </span>
         <div className="dock-user-meta">
@@ -216,7 +221,7 @@ export function Sidebar({
             </strong>
             <small>
               {dockerServer.connected
-                ? `${dockerServer.simulated ? "演示模式" : "真实同步"} · ${dockerServer.lobbyRooms.length} 个常驻房`
+                ? `${dockerServer.simulated ? "演示模式" : "SSE 实时同步"} · ${dockerServer.lobbyRooms.length} 个常驻房`
                 : "零服务器模式 · 点击挂载"}
             </small>
           </span>

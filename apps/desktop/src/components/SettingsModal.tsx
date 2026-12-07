@@ -155,7 +155,7 @@ function MicLevelTester({ deviceId, inputGain }: { deviceId: string; inputGain: 
 }
 
 function AudioTab() {
-  const { snapshot, preferences, setPreferences, setAudio, audioPending } = useLanVoxStore();
+  const { snapshot, preferences, setPreferences, setAudio, audioPending, notify } = useLanVoxStore();
   const [browserDevices, setBrowserDevices] = useState<MediaDeviceInfo[]>([]);
   const [nativeDevices, setNativeDevices] = useState<NativeAudioDevice[]>([]);
   const [deviceBusy, setDeviceBusy] = useState(false);
@@ -271,7 +271,11 @@ function AudioTab() {
               ariaLabel="输入设备"
               value={preferences.inputDevice}
               options={inputOptions}
-              onChange={(inputDevice) => setPreferences({ inputDevice })}
+              onChange={(inputDevice) => {
+                setPreferences({ inputDevice });
+                const label = inputOptions.find((o) => o.value === inputDevice)?.label ?? inputDevice;
+                notify(`输入设备已切换为：${label}`);
+              }}
             />
           </div>
           <div className="field">
@@ -280,7 +284,11 @@ function AudioTab() {
               ariaLabel="输出设备"
               value={preferences.outputDevice}
               options={outputOptions}
-              onChange={(outputDevice) => setPreferences({ outputDevice })}
+              onChange={(outputDevice) => {
+                setPreferences({ outputDevice });
+                const label = outputOptions.find((o) => o.value === outputDevice)?.label ?? outputDevice;
+                notify(`输出设备已切换为：${label}`);
+              }}
             />
           </div>
         </div>

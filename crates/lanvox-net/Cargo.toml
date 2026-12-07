@@ -18,6 +18,7 @@ pnet_packet = { version = "0.35", optional = true }
 easytier = { version = "=2.0.3", optional = true, default-features = false, features = ["smoltcp", "websocket", "wireguard", "quic", "tun"] }
 lanvox-proto.workspace = true
 serde.workspace = true
+serde_json = "1"
 # EasyTier's Windows ICMP proxy references Type::RAW, gated by socket2/all.
 socket2 = { version = "0.5", optional = true, features = ["all"] }
 thiserror.workspace = true

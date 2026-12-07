@@ -1,10 +1,11 @@
 //! Self-hosted account, persistent-room, and networking-assistance control plane.
-//! Relay and SFU endpoints refer to separately operated data-plane services.
+//! Optional bounded UDP media forwarding is separate from HTTP authentication.
 
 pub mod api;
 mod auth;
 mod error;
 pub mod models;
+pub mod sfu;
 pub mod state;
 
 pub use api::router;

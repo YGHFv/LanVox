@@ -1677,6 +1677,99 @@ textarea,
 .source-meta strong { display: block; font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .source-meta small { display: block; font-size: 11px; color: #9499a6; margin-top: 2px; }
 .source-ready-box { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
+
+/* Sprint 3: Participant speaking glow + inline volume popover */
+.participant-card.is-speaking {
+  border-color: var(--green);
+  box-shadow: 0 0 0 1px #22c55e44;
+}
+.participant-card-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.participant-vol-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.participant-vol-btn:hover,
+.participant-vol-btn.is-active {
+  background: var(--bg-surface-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+.participant-vol-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-surface-2);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.participant-vol-inline input {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+/* Sprint 3: Live screen-share preview & telemetry bar */
+.stage-live-wrap {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  gap: 10px;
+}
+.stage-live-canvas {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 6px;
+  border: 1px solid #ffffff1c;
+  background: #0d0e11;
+  object-fit: contain;
+}
+.stage-live-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #0f1014d9;
+  border: 1px solid #ffffff18;
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+  color: #d7dbe6;
+}
+.stage-live-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.stage-live-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .source-ready-box strong { font-size: 14px; font-weight: 500; color: #e6e8ec; }
 .source-ready-box small { font-size: 11px; color: #9499a6; }
 .source-ready-actions { display: flex; align-items: center; gap: 8px; margin-top: 4px; }

@@ -43,6 +43,19 @@ export interface DockerServerConnectOptions {
   displayName?: string;
 }
 
+export interface DockerRoomPeerAnnouncement {
+  username: string;
+  displayName: string;
+  peerId: string;
+  payload: unknown;
+  updatedAt: number;
+}
+
+export interface DockerRoomAnnouncements {
+  roomId: string;
+  announcements: DockerRoomPeerAnnouncement[];
+}
+
 export interface DockerServerSession {
   token?: string;
   tokenType?: string;
@@ -154,6 +167,51 @@ export interface VideoCapabilities {
   max_fps: number;
   supports_wgc: boolean;
   supports_process_loopback: boolean;
+}
+
+export interface VideoTelemetry {
+  active: boolean;
+  source_id: string | null;
+  source_title: string | null;
+  width: number;
+  height: number;
+  target_fps: number;
+  actual_fps: number;
+  bitrate_kbps: number;
+  encoded_frames: number;
+  dropped_frames: number;
+  keyframes_sent: number;
+  packets_sent: number;
+  packets_received: number;
+  frames_decoded: number;
+  last_error: string | null;
+}
+
+export interface VideoPreviewFrame {
+  width: number;
+  height: number;
+  timestamp_us: number;
+  rgba_base64: string;
+}
+
+export function emptyVideoTelemetry(): VideoTelemetry {
+  return {
+    active: false,
+    source_id: null,
+    source_title: null,
+    width: 0,
+    height: 0,
+    target_fps: 0,
+    actual_fps: 0,
+    bitrate_kbps: 0,
+    encoded_frames: 0,
+    dropped_frames: 0,
+    keyframes_sent: 0,
+    packets_sent: 0,
+    packets_received: 0,
+    frames_decoded: 0,
+    last_error: null,
+  };
 }
 
 /** The IPC snapshot is backend-owned; presentation-only state stays in Zustand. */
@@ -646,10 +704,46 @@ export const lanvoxApi = {
     };
   },
 
+  async fetchDockerRoomAnnouncements(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+  ): Promise<DockerRoomAnnouncements> {
+    return dockerFetch<DockerRoomAnnouncements>(
+      serverUrl,
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/announcements`,
+      {
+        method: "GET",
+        token,
+        timeoutMs: 4500,
+      },
+    );
+  },
+
+  async publishDockerRoomAnnouncement(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+    peerId: string,
+    payload: unknown,
+  ): Promise<DockerRoomAnnouncements> {
+    return dockerFetch<DockerRoomAnnouncements>(
+      serverUrl,
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/announcements`,
+      {
+        method: "POST",
+        token,
+        body: { peerId, payload },
+        timeoutMs: 4500,
+      },
+    );
+  },
+
   subscribeDockerEvents(
     serverUrl: string,
     token: string,
     onRoomsUpdated: () => void,
+    onAnnouncementsUpdated?: (roomId: string) => void,
   ): () => void {
     const cleanUrl = normalizeServerBaseUrl(serverUrl);
     if (!cleanUrl || !token || typeof EventSource === "undefined") {
@@ -657,10 +751,23 @@ export const lanvoxApi = {
     }
     const url = `${cleanUrl}/api/v1/events?token=${encodeURIComponent(token)}`;
     const es = new EventSource(url);
-    const handler = () => onRoomsUpdated();
-    es.addEventListener("rooms_updated", handler);
+    const roomsHandler = () => onRoomsUpdated();
+    const announcementsHandler = (event: MessageEvent<string>) => {
+      if (!onAnnouncementsUpdated) return;
+      try {
+        const parsed = JSON.parse(event.data) as { roomId?: unknown };
+        if (typeof parsed.roomId === "string" && parsed.roomId) {
+          onAnnouncementsUpdated(parsed.roomId);
+        }
+      } catch {
+        /* ignore malformed event payload */
+      }
+    };
+    es.addEventListener("rooms_updated", roomsHandler);
+    es.addEventListener("announcements_updated", announcementsHandler as EventListener);
     return () => {
-      es.removeEventListener("rooms_updated", handler);
+      es.removeEventListener("rooms_updated", roomsHandler);
+      es.removeEventListener("announcements_updated", announcementsHandler as EventListener);
       es.close();
     };
   },
@@ -760,6 +867,48 @@ export const lanvoxApi = {
       supports_wgc: false,
       supports_process_loopback: false,
     };
+  },
+
+  async startScreenShare(
+    sourceId: string,
+    maxWidth: number,
+    maxHeight: number,
+    targetFps: number,
+  ): Promise<VideoTelemetry> {
+    if (isTauri) {
+      return invoke<VideoTelemetry>("start_screen_share", {
+        sourceId,
+        maxWidth,
+        maxHeight,
+        targetFps,
+      });
+    }
+    return {
+      ...emptyVideoTelemetry(),
+      active: true,
+      source_id: sourceId,
+      source_title: "浏览器演示共享源",
+      width: maxWidth,
+      height: maxHeight,
+      target_fps: targetFps,
+      actual_fps: Math.min(targetFps, 30),
+      bitrate_kbps: 2400,
+    };
+  },
+
+  async stopScreenShare(): Promise<VideoTelemetry> {
+    if (isTauri) return invoke<VideoTelemetry>("stop_screen_share", {});
+    return emptyVideoTelemetry();
+  },
+
+  async getVideoTelemetry(): Promise<VideoTelemetry> {
+    if (isTauri) return invoke<VideoTelemetry>("get_video_telemetry", {});
+    return emptyVideoTelemetry();
+  },
+
+  async getVideoPreviewFrame(): Promise<VideoPreviewFrame | null> {
+    if (isTauri) return invoke<VideoPreviewFrame | null>("get_video_preview_frame", {});
+    return null;
   },
 
   async updateAudioState(state: AudioState): Promise<RoomSnapshot> {

@@ -14,11 +14,15 @@ use tokio::sync::{broadcast, Mutex, OwnedMutexGuard, Semaphore};
 use crate::{
     auth::{self, Authenticated},
     error::ApiError,
-    models::{Account, LobbyRoom, Role, RoomMember, ServerEvent, ServerHealth, ServerSession},
+    models::{
+        Account, LobbyRoom, Role, RoomAnnouncements, RoomMember, RoomPeerAnnouncement, ServerEvent,
+        ServerHealth, ServerSession,
+    },
 };
 
 const STATE_FILE: &str = "state.json";
 const SCHEMA_VERSION: u32 = 1;
+pub const MAX_ANNOUNCEMENT_PAYLOAD_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -91,10 +95,11 @@ struct Inner {
     password_workers: Arc<Semaphore>,
 }
 
-/// A single-room invalidation, or a global one when a profile changes.
+/// Invalidations share the durable revision and transaction lock.
 enum RoomUpdate {
     Room(String),
     All,
+    Announcements(String),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +133,10 @@ struct Database {
     revision: u64,
     accounts: Vec<StoredAccount>,
     rooms: Vec<LobbyRoom>,
+    /// Ephemeral bindings: one per remembered username, never written to disk.
+    /// Keeping them under the transaction lock makes removal/publication atomic.
+    #[serde(skip)]
+    announcements: HashMap<String, HashMap<String, RoomPeerAnnouncement>>,
 }
 
 impl Default for Database {
@@ -137,6 +146,7 @@ impl Default for Database {
             revision: 0,
             accounts: Vec::new(),
             rooms: Vec::new(),
+            announcements: HashMap::new(),
         }
     }
 }
@@ -201,21 +211,36 @@ impl ServerState {
         mut next: Database,
         update: Option<RoomUpdate>,
     ) -> Result<(), ApiError> {
-        let event = if let Some(update) = update {
+        let mut updates = Vec::new();
+        if let Some(update) = update {
             next.revision = current
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| ApiError::internal("Room revision overflow."))?;
-            Some(ServerEvent::RoomsUpdated {
-                revision: next.revision,
-                room_id: match update {
-                    RoomUpdate::Room(room_id) => Some(room_id),
-                    RoomUpdate::All => None,
-                },
-            })
-        } else {
-            None
-        };
+            let revision = next.revision;
+            match update {
+                RoomUpdate::Announcements(room_id) => {
+                    updates.push(ServerEvent::AnnouncementsUpdated { revision, room_id });
+                }
+                RoomUpdate::Room(room_id) => {
+                    updates.push(ServerEvent::RoomsUpdated {
+                        revision,
+                        room_id: Some(room_id.clone()),
+                    });
+                    let count = |database: &Database| {
+                        database.announcements.get(&room_id).map_or(0, HashMap::len)
+                    };
+                    if count(&current) != count(&next) {
+                        // Removal invalidates both views, at the same atomic revision.
+                        updates.push(ServerEvent::AnnouncementsUpdated { revision, room_id });
+                    }
+                }
+                RoomUpdate::All => updates.push(ServerEvent::RoomsUpdated {
+                    revision,
+                    room_id: None,
+                }),
+            }
+        }
         let path = self.inner.data_file.clone();
         let events = self.inner.events.clone();
         tokio::task::spawn_blocking(move || {
@@ -223,7 +248,7 @@ impl ServerState {
             *current = next;
             // Publish while holding the transaction lock: revisions stay ordered,
             // even if the caller disconnects before this worker finishes.
-            if let Some(event) = event {
+            for event in updates {
                 let _ = events.send(event);
             }
             Ok::<_, io::Error>(())
@@ -483,6 +508,68 @@ impl ServerState {
         self.inner.database.lock().await.rooms.clone()
     }
 
+    pub(crate) async fn announcements(
+        &self,
+        auth: Authenticated,
+        room_id: &str,
+    ) -> Result<RoomAnnouncements, ApiError> {
+        let current = self.inner.database.lock().await;
+        let room = remembered_room(&current, &auth, room_id)?;
+        Ok(room_announcements(room, current.announcements.get(room_id)))
+    }
+
+    pub(crate) async fn publish_announcement(
+        &self,
+        auth: Authenticated,
+        room_id: &str,
+        peer_id: String,
+        payload: serde_json::Value,
+    ) -> Result<RoomAnnouncements, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        let room = remembered_room(&current, &auth, room_id)?;
+        if peer_id.is_empty() || peer_id.len() > 256 {
+            return Err(ApiError::bad_request("peerId must contain 1-256 bytes."));
+        }
+        if serde_json::to_vec(&payload)
+            .map_err(ApiError::internal)?
+            .len()
+            > MAX_ANNOUNCEMENT_PAYLOAD_BYTES
+        {
+            return Err(ApiError::new(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "Announcement payload must not exceed 4096 serialized JSON bytes.",
+            ));
+        }
+        let announcement = RoomPeerAnnouncement {
+            username: auth.account.username.clone(),
+            display_name: room
+                .members
+                .iter()
+                .find(|member| member.username == auth.account.username)
+                .expect("membership checked under transaction lock")
+                .display_name
+                .clone(),
+            peer_id,
+            payload,
+            updated_at: now_ms(),
+        };
+        let mut next = current.clone();
+        next.announcements
+            .entry(room_id.to_owned())
+            .or_default()
+            .insert(auth.account.username, announcement);
+        let response = room_announcements(room, next.announcements.get(room_id));
+        // Only the revision is persisted; the binding itself remains memory-only.
+        self.commit(
+            current,
+            next,
+            Some(RoomUpdate::Announcements(room_id.to_owned())),
+        )
+        .await?;
+        Ok(response)
+    }
+
     pub(crate) async fn create_room(
         &self,
         auth: Authenticated,
@@ -564,6 +651,7 @@ impl ServerState {
         }
         let mut next = current.clone();
         next.rooms.retain(|room| room.room_id != room_id);
+        next.announcements.remove(room_id);
         self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
             .await
     }
@@ -603,6 +691,12 @@ impl ServerState {
         }
         room.members.remove(index);
         let result = room.clone();
+        if let Some(announcements) = next.announcements.get_mut(room_id) {
+            announcements.remove(&username);
+            if announcements.is_empty() {
+                next.announcements.remove(room_id);
+            }
+        }
         self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
             .await?;
         Ok(result)
@@ -725,6 +819,48 @@ impl ServerState {
             assist_tailscale_control_url: config.assist_tailscale_control_url.clone(),
             sfu_endpoint: config.sfu_endpoint.clone(),
         }
+    }
+}
+
+fn remembered_room<'a>(
+    database: &'a Database,
+    auth: &Authenticated,
+    room_id: &str,
+) -> Result<&'a LobbyRoom, ApiError> {
+    let room = database
+        .rooms
+        .iter()
+        .find(|room| room.room_id == room_id)
+        .ok_or_else(|| ApiError::not_found("Room not found."))?;
+    if !room
+        .members
+        .iter()
+        .any(|member| member.username == auth.account.username)
+    {
+        return Err(ApiError::forbidden(
+            "Only remembered room members can exchange announcements.",
+        ));
+    }
+    Ok(room)
+}
+
+fn room_announcements(
+    room: &LobbyRoom,
+    stored: Option<&HashMap<String, RoomPeerAnnouncement>>,
+) -> RoomAnnouncements {
+    // Membership order is stable, and display names always reflect the live profile.
+    let announcements = room
+        .members
+        .iter()
+        .filter_map(|member| {
+            let mut announcement = stored?.get(&member.username)?.clone();
+            announcement.display_name = member.display_name.clone();
+            Some(announcement)
+        })
+        .collect();
+    RoomAnnouncements {
+        room_id: room.room_id.clone(),
+        announcements,
     }
 }
 

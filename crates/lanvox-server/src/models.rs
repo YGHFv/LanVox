@@ -62,7 +62,27 @@ pub struct ServerSession {
     pub simulated: bool,
 }
 
-/// Lightweight invalidations: clients refetch their session or room list.
+/// An opaque, client-verified voice binding published by an authenticated member.
+/// The server authenticates the publisher, not the payload's certificate or MAC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomPeerAnnouncement {
+    pub username: String,
+    pub display_name: String,
+    pub peer_id: String,
+    pub payload: serde_json::Value,
+    /// Server publication time in Unix milliseconds.
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomAnnouncements {
+    pub room_id: String,
+    pub announcements: Vec<RoomPeerAnnouncement>,
+}
+
+/// Lightweight invalidations: clients refetch their session, rooms or announcements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -75,6 +95,21 @@ pub enum ServerEvent {
         #[serde(rename = "roomId", skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
     },
+    AnnouncementsUpdated {
+        revision: u64,
+        #[serde(rename = "roomId")]
+        room_id: String,
+    },
+}
+
+impl ServerEvent {
+    pub(crate) fn event_name(&self) -> &'static str {
+        match self {
+            Self::Connected { .. } => "connected",
+            Self::RoomsUpdated { .. } => "rooms_updated",
+            Self::AnnouncementsUpdated { .. } => "announcements_updated",
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

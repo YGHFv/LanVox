@@ -165,6 +165,16 @@ impl FramePacer {
         })
     }
 
+    /// Slots skipped by the next due capture, excluding the slot that will be
+    /// admitted. Polling before the deadline never counts as a dropped frame.
+    /// Call before `should_capture`, which advances the schedule.
+    pub fn missed_frame_slots(&self, now: Instant) -> u64 {
+        self.next_frame_at.map_or(0, |deadline| {
+            (now.saturating_duration_since(deadline).as_nanos() / self.frame_interval.as_nanos())
+                .min(u128::from(u64::MAX)) as u64
+        })
+    }
+
     pub fn should_capture(&mut self, now: Instant) -> bool {
         let wait = match self.next_frame_at {
             Some(deadline) if now < deadline => return false,

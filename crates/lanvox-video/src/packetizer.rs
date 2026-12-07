@@ -181,6 +181,7 @@ pub struct VideoDepacketizer {
     // wraparound, timestamp wraparound, and duplicate delivery.
     in_flight: Vec<PartialFrame>,
     completed: VecDeque<(FrameMetadata, Instant)>,
+    dropped_frames: u64,
 }
 
 impl VideoDepacketizer {
@@ -191,6 +192,7 @@ impl VideoDepacketizer {
             config: VideoDepacketizerConfig::default(),
             in_flight: Vec::new(),
             completed: VecDeque::new(),
+            dropped_frames: 0,
         }
     }
 
@@ -216,6 +218,12 @@ impl VideoDepacketizer {
 
     pub fn in_flight_frame_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// Incomplete frames lost to capacity or timeout, not rejected datagrams or
+    /// duplicates. Enables session telemetry without guessing from packet counts.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
     }
 
     pub fn push(
@@ -266,6 +274,7 @@ impl VideoDepacketizer {
             None => {
                 if self.in_flight.len() == self.config.max_in_flight_frames {
                     self.in_flight.remove(0);
+                    self.dropped_frames = self.dropped_frames.saturating_add(1);
                 }
                 self.in_flight.push(PartialFrame {
                     metadata,
@@ -323,7 +332,9 @@ impl VideoDepacketizer {
             .retain(|frame| now.saturating_duration_since(frame.first_received) < timeout);
         self.completed
             .retain(|(_, completed_at)| now.saturating_duration_since(*completed_at) < timeout);
-        previous_len - self.in_flight.len()
+        let dropped = previous_len - self.in_flight.len();
+        self.dropped_frames = self.dropped_frames.saturating_add(dropped as u64);
+        dropped
     }
 
     fn validate_packet(&self, header: MediaPacketHeader, payload: &[u8]) -> Result<(), VideoError> {

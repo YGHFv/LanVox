@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AppWindow,
   AudioLines,
@@ -8,14 +8,25 @@ import {
   Mic,
   MicOff,
   Monitor,
+  Play,
   Radio,
   RefreshCw,
   ScreenShare,
+  Square,
   UserPlus,
   Users,
+  Volume2,
   X,
 } from "lucide-react";
-import { isBrowserDemo, isTauri, lanvoxApi, type CaptureSourceDescriptor } from "../lib/lanvoxApi";
+import {
+  emptyVideoTelemetry,
+  isBrowserDemo,
+  isTauri,
+  lanvoxApi,
+  type CaptureSourceDescriptor,
+  type VideoPreviewFrame,
+  type VideoTelemetry,
+} from "../lib/lanvoxApi";
 import { useLanVoxStore, type Preferences } from "../store/useLanVoxStore";
 import { NetworkPanel } from "./NetworkPanel";
 import { CopyInvite, IconButton, Select, Tag, peerName } from "./ui";
@@ -45,6 +56,20 @@ function mapNativeSource(src: CaptureSourceDescriptor): PreviewCaptureSource {
   };
 }
 
+function drawRgbaPreview(canvas: HTMLCanvasElement, frame: VideoPreviewFrame) {
+  if (!frame.width || !frame.height || !frame.rgba_base64) return;
+  const binary = atob(frame.rgba_base64);
+  const expected = frame.width * frame.height * 4;
+  if (binary.length !== expected) return;
+  const bytes = new Uint8ClampedArray(expected);
+  for (let i = 0; i < expected; i += 1) bytes[i] = binary.charCodeAt(i);
+  if (canvas.width !== frame.width) canvas.width = frame.width;
+  if (canvas.height !== frame.height) canvas.height = frame.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.putImageData(new ImageData(bytes, frame.width, frame.height), 0, 0);
+}
+
 function ScreenStage() {
   const { preferences, videoCapabilities, setPreferences, notify } = useLanVoxStore();
   const [immersive, setImmersive] = useState(false);
@@ -54,6 +79,86 @@ function ScreenStage() {
   const [sourcesLoading, setSourcesLoading] = useState(false);
   const [usingNativeSources, setUsingNativeSources] = useState(false);
   const [selectedSource, setSelectedSource] = useState<PreviewCaptureSource | null>(null);
+  const [sharing, setSharing] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [videoTelemetry, setVideoTelemetry] = useState<VideoTelemetry>(emptyVideoTelemetry);
+  const [hasPreviewFrame, setHasPreviewFrame] = useState(false);
+  const [liveFrames, setLiveFrames] = useState(0);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (isTauri) void lanvoxApi.stopScreenShare().catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sharing) return;
+    let disposed = false;
+    if (!isTauri) {
+      const targetMs = preferences.fps === "120" ? 16 : 33;
+      const timer = setInterval(() => setLiveFrames((n) => n + 1), targetMs * 8);
+      return () => clearInterval(timer);
+    }
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight || disposed) return;
+      inFlight = true;
+      try {
+        const [telemetry, frame] = await Promise.all([
+          lanvoxApi.getVideoTelemetry(),
+          lanvoxApi.getVideoPreviewFrame(),
+        ]);
+        if (disposed) return;
+        setVideoTelemetry(telemetry);
+        if (frame && canvasRef.current) {
+          drawRgbaPreview(canvasRef.current, frame);
+          setHasPreviewFrame(true);
+        }
+      } catch {
+        /* keep current frame on transient poll error */
+      } finally {
+        inFlight = false;
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 120);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [sharing, preferences.fps]);
+
+  async function beginShare(source: PreviewCaptureSource) {
+    if (shareBusy) return;
+    setShareBusy(true);
+    try {
+      const [maxWidth, maxHeight] = preferences.resolution === "1440p" ? [1280, 720] : [960, 540];
+      const targetFps = preferences.fps === "120" ? 60 : 30;
+      const telemetry = await lanvoxApi.startScreenShare(source.id, maxWidth, maxHeight, targetFps);
+      setVideoTelemetry(telemetry);
+      setHasPreviewFrame(false);
+      setLiveFrames(0);
+      setSharing(true);
+      notify(`已开始共享「${source.title}」`);
+    } catch (error) {
+      notify(`启动屏幕共享失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  async function endShare() {
+    setSharing(false);
+    setHasPreviewFrame(false);
+    setLiveFrames(0);
+    try {
+      setVideoTelemetry(await lanvoxApi.stopScreenShare());
+    } catch {
+      setVideoTelemetry(emptyVideoTelemetry());
+    }
+    notify("已停止屏幕共享");
+  }
 
   useEffect(() => {
     if (!immersive) return;
@@ -99,8 +204,8 @@ function ScreenStage() {
       <div className="stage-head">
         <span className="stage-title">
           <Monitor size={14} /> 屏幕共享
-          <Tag tone={selectedSource ? "green" : "neutral"}>
-            {selectedSource ? "源已就绪" : videoCapabilities?.supports_wgc ? "WGC 就绪" : "Phase 2"}
+          <Tag tone={sharing || selectedSource ? "green" : "neutral"}>
+            {sharing ? "预览推流中" : selectedSource ? "源已就绪" : videoCapabilities?.supports_wgc ? "WGC 就绪" : "Phase 2"}
           </Tag>
         </span>
         <div className="stage-head-right">
@@ -163,9 +268,13 @@ function ScreenStage() {
                       onClick={() => {
                         setSelectedSource(src);
                         setPickerOpen(false);
-                        notify(
-                          `已选择共享源「${src.title}」，编码参数 ${preferences.resolution} ${preferences.fps}FPS ${preferences.codec}`,
-                        );
+                        if (sharing) {
+                          void beginShare(src);
+                        } else {
+                          notify(
+                            `已选择共享源「${src.title}」，编码参数 ${preferences.resolution} ${preferences.fps}FPS ${preferences.codec}`,
+                          );
+                        }
                       }}
                     >
                       <div className="source-thumb" aria-hidden="true">
@@ -184,6 +293,62 @@ function ScreenStage() {
               )}
             </div>
           </div>
+        ) : selectedSource && sharing ? (
+          <div className="stage-live-wrap">
+            {isTauri && (
+              <canvas
+                ref={canvasRef}
+                className="stage-live-canvas"
+                style={{ display: hasPreviewFrame ? "block" : "none" }}
+              />
+            )}
+            {(!isTauri || !hasPreviewFrame) && (
+              <div className="source-ready-box">
+                <Monitor size={28} className="text-green" />
+                <strong>正在共享：{selectedSource.title}</strong>
+                <small className="mono">
+                  {videoTelemetry.last_error
+                    ? `采集提示：${videoTelemetry.last_error}`
+                    : `${selectedSource.resolution} → ${preferences.resolution} · ${preferences.fps} FPS · ${preferences.codec}`}
+                </small>
+              </div>
+            )}
+            <div className="stage-live-bar">
+              <div className="stage-live-metrics mono">
+                <span className="dot green" />
+                <span>LIVE</span>
+                <span>
+                  {videoTelemetry.width > 0
+                    ? `${videoTelemetry.width}×${videoTelemetry.height}`
+                    : preferences.resolution}
+                </span>
+                <span>
+                  {isTauri
+                    ? `${videoTelemetry.actual_fps.toFixed(1)} FPS`
+                    : `${preferences.fps} FPS`}
+                </span>
+                {isTauri && <span>{videoTelemetry.bitrate_kbps} kbps</span>}
+                <span>
+                  帧 #{isTauri ? videoTelemetry.encoded_frames : liveFrames}
+                </span>
+                {isTauri && videoTelemetry.dropped_frames > 0 && (
+                  <span className="text-amber">丢帧 {videoTelemetry.dropped_frames}</span>
+                )}
+              </div>
+              <div className="stage-live-actions">
+                <button type="button" className="btn btn-subtle btn-sm" onClick={() => setPickerOpen(true)}>
+                  切换源
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger-ghost btn-sm"
+                  onClick={() => void endShare()}
+                >
+                  <Square size={11} /> 停止共享
+                </button>
+              </div>
+            </div>
+          </div>
         ) : selectedSource ? (
           <div className="source-ready-box">
             <CheckCircle2 size={24} className="text-green" />
@@ -193,6 +358,14 @@ function ScreenStage() {
               {preferences.loopback === "process" ? "仅游戏进程音频" : "排除 LanVox 回声"}
             </small>
             <div className="source-ready-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={shareBusy}
+                onClick={() => void beginShare(selectedSource)}
+              >
+                <Play size={12} /> {shareBusy ? "启动中…" : "开始共享"}
+              </button>
               <button type="button" className="btn btn-subtle btn-sm" onClick={() => setPickerOpen(true)}>
                 切换共享源
               </button>
@@ -200,11 +373,11 @@ function ScreenStage() {
                 type="button"
                 className="btn btn-danger-ghost btn-sm"
                 onClick={() => {
+                  void endShare();
                   setSelectedSource(null);
-                  notify("已取消当前共享源预设");
                 }}
               >
-                停止预备
+                取消选源
               </button>
             </div>
           </div>
@@ -296,11 +469,14 @@ export function RoomStage() {
     pttEnabled,
     pttPressed,
     pressPtt,
+    volumes,
+    setVolume,
   } = useLanVoxStore();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
   const [inviteError, setInviteError] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [volPeerId, setVolPeerId] = useState<string | null>(null);
 
   const activeDockerRoom = dockerServer.connected
     ? dockerServer.lobbyRooms.find((r) => r.roomId === dockerServer.activeRoomId) ?? null
@@ -383,28 +559,59 @@ export function RoomStage() {
           <div className="participant-grid">
             {participants.map((p) => {
               const peerAudio = !p.self ? audioTelemetry.peers[p.id] : undefined;
+              const isSpeaking = p.self
+                ? !snapshot.muted && (pttPressed || (audioTelemetry.running && audioTelemetry.microphone.speaking))
+                : Boolean(peerAudio && peerAudio.jitter.buffered_frames > 0);
+              const peerVol = volumes[p.id] ?? 100;
+              const volExpanded = !p.self && volPeerId === p.id;
               return (
-                <div className={`participant-card ${p.self ? "is-self" : ""}`} key={p.id}>
-                  <span className={`avatar ${p.self ? "avatar-self" : ""}`}>{p.name.slice(0, 2).toUpperCase()}</span>
-                  <div className="participant-meta">
-                    <strong>
-                      {p.name}
-                      {p.self && <span className="self-tag">你</span>}
-                    </strong>
-                    <small className="mono">
-                      {p.self
-                        ? audioTelemetry.running
-                          ? `本机 · ${Math.max(-60, Math.round(audioTelemetry.microphone.dbfs))} dB`
-                          : "本机"
-                        : `${p.direct ? "P2P" : "中继"} · ${p.rtt}ms${
-                            peerAudio ? ` · JB ${peerAudio.jitter.current_depth_ms}ms` : ""
-                          }`}
-                    </small>
+                <div className="participant-card-wrap" key={p.id}>
+                  <div className={`participant-card ${p.self ? "is-self" : ""} ${isSpeaking ? "is-speaking" : ""}`}>
+                    <span className={`avatar ${p.self ? "avatar-self" : ""} ${isSpeaking ? "is-speaking" : ""}`}>
+                      {p.name.slice(0, 2).toUpperCase()}
+                    </span>
+                    <div className="participant-meta">
+                      <strong>
+                        {p.name}
+                        {p.self && <span className="self-tag">你</span>}
+                      </strong>
+                      <small className="mono">
+                        {p.self
+                          ? audioTelemetry.running
+                            ? `本机 · ${Math.max(-60, Math.round(audioTelemetry.microphone.dbfs))} dB`
+                            : "本机"
+                          : `${p.direct ? "P2P" : "中继"} · ${p.rtt}ms${
+                              peerAudio ? ` · JB ${peerAudio.jitter.current_depth_ms}ms` : ""
+                            }`}
+                      </small>
+                    </div>
+                    {p.self ? (
+                      snapshot.muted ? <MicOff size={14} className="text-danger" /> : <Mic size={14} className="text-green" />
+                    ) : (
+                      <button
+                        type="button"
+                        className={`participant-vol-btn ${volExpanded || peerVol !== 100 ? "is-active" : ""}`}
+                        onClick={() => setVolPeerId((cur) => (cur === p.id ? null : p.id))}
+                        title={`调节 ${p.name} 音量（当前 ${peerVol}%）`}
+                        aria-expanded={volExpanded}
+                      >
+                        {peerVol !== 100 ? <span className="mono">{peerVol}%</span> : <AudioLines size={14} />}
+                      </button>
+                    )}
                   </div>
-                  {p.self ? (
-                    snapshot.muted ? <MicOff size={14} className="text-danger" /> : <Mic size={14} className="text-green" />
-                  ) : (
-                    <AudioLines size={14} className="muted-icon" />
+                  {volExpanded && (
+                    <label className="participant-vol-inline">
+                      <Volume2 size={12} />
+                      <input
+                        type="range"
+                        min="0"
+                        max="200"
+                        step="5"
+                        value={peerVol}
+                        onChange={(e) => setVolume(p.id, Number(e.target.value))}
+                      />
+                      <span className="mono">{peerVol}%</span>
+                    </label>
                   )}
                 </div>
               );

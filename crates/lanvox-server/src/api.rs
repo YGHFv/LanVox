@@ -20,7 +20,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::{
     auth::{Authenticated, EventAuthenticated},
     error::ApiError,
-    models::{LobbyRoom, ServerEvent, ServerHealth, ServerSession},
+    models::{LobbyRoom, RoomAnnouncements, ServerEvent, ServerHealth, ServerSession},
     state::ServerState,
 };
 
@@ -51,6 +51,10 @@ pub fn router(state: ServerState) -> Router {
         .route(
             "/api/v1/rooms/{room_id}/members/{username}",
             delete(remove_member),
+        )
+        .route(
+            "/api/v1/rooms/{room_id}/announcements",
+            get(announcements).post(publish_announcement),
         )
         .route("/api/v1/rooms/{room_id}/presence", post(presence))
         .route("/api/v1/rooms/{room_id}/invite", post(invite))
@@ -128,6 +132,13 @@ fn default_mode() -> NetworkMode {
 
 fn default_max_members() -> u16 {
     12
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnnouncementRequest {
+    peer_id: String,
+    payload: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -240,7 +251,10 @@ fn event_stream(
                     Ok(Err(broadcast::error::RecvError::Closed)) => return None,
                     Err(_) => continue,
                 };
-                let event = match Event::default().event("rooms_updated").json_data(update) {
+                let event = match Event::default()
+                    .event(update.event_name())
+                    .json_data(update)
+                {
                     Ok(event) => event,
                     Err(error) => {
                         tracing::error!(%error, "Could not serialize SSE event");
@@ -255,6 +269,28 @@ fn event_stream(
 
 async fn rooms(State(state): State<ServerState>, _auth: Authenticated) -> Json<Vec<LobbyRoom>> {
     Json(state.rooms().await)
+}
+
+async fn announcements(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+    Path(room_id): Path<String>,
+) -> Result<Json<RoomAnnouncements>, ApiError> {
+    Ok(Json(state.announcements(auth, &room_id).await?))
+}
+
+async fn publish_announcement(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+    Path(room_id): Path<String>,
+    json: Result<Json<AnnouncementRequest>, JsonRejection>,
+) -> Result<Json<RoomAnnouncements>, ApiError> {
+    let request = payload(json)?;
+    Ok(Json(
+        state
+            .publish_announcement(auth, &room_id, request.peer_id, request.payload)
+            .await?,
+    ))
 }
 
 async fn create_room(

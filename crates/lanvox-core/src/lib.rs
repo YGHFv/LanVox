@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lanvox_audio::{AudioChannels, AudioControls, AudioPipelineConfig};
+use lanvox_audio::{AudioChannels, AudioControls, AudioDeviceSelection, AudioPipelineConfig};
 use lanvox_net::{LocalEndpoint, NetError, NetworkAdapter, PeerNodeInfo, PeerTopologyEvent};
 use lanvox_proto::{NetworkMode, PeerLinkMetrics, PeerMemberState, ProtoError, RoomTicket};
 use lanvox_transport::TransportConfig;
@@ -351,7 +351,7 @@ pub struct LanVoxEngine {
     config: EngineConfig,
     state: Arc<RwLock<EngineState>>,
     audio_controls: AudioControls,
-    session: Mutex<Option<RoomSession>>,
+    session: Arc<Mutex<Option<RoomSession>>>,
     snapshots_tx: broadcast::Sender<RoomSnapshot>,
 }
 
@@ -390,7 +390,7 @@ impl LanVoxEngine {
             audio_controls: AudioControls::new(&config.audio),
             config,
             state: Arc::new(RwLock::new(state)),
-            session: Mutex::new(None),
+            session: Arc::new(Mutex::new(None)),
             snapshots_tx,
         }
     }
@@ -586,25 +586,81 @@ impl LanVoxEngine {
         state.publish(&self.snapshots_tx);
     }
 
-    /// Save device IDs for the next hardware-enabled voice launch. None selects
-    /// that direction's default device; this never enables hardware implicitly
-    /// or interrupts a running stream. IDs must come from the current host list.
+    /// Save device IDs and hot-swap an active hardware-enabled voice session.
+    /// None selects that direction's default device; virtual hosts stay virtual.
+    /// Native setup runs off the caller thread. A failure keeps the current I/O
+    /// and room alive, logs the error, and retains the preference for next launch.
     pub fn select_audio_devices(
         &self,
         input_device_id: Option<String>,
         output_device_id: Option<String>,
     ) {
-        let mut state = self.state.write().unwrap();
-        if state.audio_devices_selected
-            && state.audio.input_device_id == input_device_id
-            && state.audio.output_device_id == output_device_id
         {
-            return;
+            let mut state = self.state.write().unwrap();
+            if state.audio_devices_selected
+                && state.audio.input_device_id == input_device_id
+                && state.audio.output_device_id == output_device_id
+            {
+                return;
+            }
+            state.audio.input_device_id = input_device_id;
+            state.audio.output_device_id = output_device_id;
+            state.audio_devices_selected = true;
+            state.publish(&self.snapshots_tx);
         }
-        state.audio.input_device_id = input_device_id;
-        state.audio.output_device_id = output_device_id;
-        state.audio_devices_selected = true;
-        state.publish(&self.snapshots_tx);
+        // Never wait for the async session lock on a synchronous/UI caller.
+        // If startup/connect holds it, queue the rebind rather than losing it.
+        if let Ok(room) = self.session.try_lock() {
+            if room
+                .as_ref()
+                .and_then(|room| room.voice.as_ref())
+                .and_then(VoiceSession::active_device_selection)
+                .is_none()
+            {
+                return;
+            }
+        }
+        let session = self.session.clone();
+        let state = self.state.clone();
+        let snapshots = self.snapshots_tx.clone();
+        let worker = std::thread::Builder::new()
+            .name("lanvox-audio-rebind".into())
+            .spawn(move || {
+                let result = {
+                    let room = session.blocking_lock();
+                    let Some(voice) = room.as_ref().and_then(|room| room.voice.as_ref()) else {
+                        return;
+                    };
+                    if voice.active_device_selection().is_none() {
+                        return;
+                    }
+                    // Read after acquiring the session lock so queued requests
+                    // always apply the latest preference, never an older one.
+                    let selection = {
+                        let state = state.read().unwrap();
+                        AudioDeviceSelection {
+                            input_device_id: state.audio.input_device_id.clone(),
+                            output_device_id: state.audio.output_device_id.clone(),
+                        }
+                    };
+                    voice.rebind_audio_devices(selection)
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error, "could not switch audio devices; keeping current I/O");
+                    let mut state = state.write().unwrap();
+                    state.log("warn", format!("Could not switch audio devices: {error}"));
+                    state.publish(&snapshots);
+                }
+            });
+        if let Err(error) = worker {
+            tracing::warn!(%error, "could not start audio device rebind worker");
+            let mut state = self.state.write().unwrap();
+            state.log(
+                "warn",
+                format!("Could not start audio device switch: {error}"),
+            );
+            state.publish(&self.snapshots_tx);
+        }
     }
 
     pub fn selected_audio_devices(&self) -> (Option<String>, Option<String>) {

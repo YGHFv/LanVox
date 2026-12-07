@@ -1,15 +1,20 @@
-//! Bounded media recovery foundations. QUIC datagrams themselves are unreliable;
-//! the caller can serialize due NACKs as feedback and retransmit a cached packet.
+//! Selective, bounded recovery for video over unreliable media datagrams.
+//! Callers carry `(stream_id, packet_seq)` NACK lists over their control channel;
+//! retransmissions must go through the same QoS scheduler as original packets.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use lanvox_proto::MediaPacketHeader;
+use lanvox_proto::{MediaPacketHeader, MediaPacketType};
 
 use crate::TransportConfig;
 
 pub const RETRANSMIT_HISTORY: Duration = Duration::from_millis(150);
+/// Reserved by lanvox-core's voice protocol. Also filter by packet type, since
+/// older clients can use a different stream ID for voice. This crate cannot
+/// depend on lanvox-core (which itself depends on the transport).
+pub const VOICE_STREAM_ID: u8 = 1;
 const MAX_HISTORY_PACKETS: usize = 4096;
 const MAX_GAP: u16 = 512;
 const REORDER_GRACE: Duration = Duration::from_millis(5);
@@ -27,10 +32,12 @@ pub struct PacketRetransmitCache {
     packets: VecDeque<CachedMediaPacket>,
 }
 
+/// Sender-side 150ms / 4096-packet history (legacy name retained).
+pub type PacketHistory = PacketRetransmitCache;
+
 impl PacketRetransmitCache {
     pub fn insert(&mut self, header: MediaPacketHeader, payload: Bytes, now: Instant) {
         self.expire(now);
-        // A retransmission replaces the old sequence entry rather than growing it.
         self.packets.retain(|p| {
             p.header.stream_id != header.stream_id || p.header.packet_seq != header.packet_seq
         });
@@ -86,6 +93,7 @@ pub struct NackTracker {
     streams: BTreeMap<u8, ReceiveStream>,
     max_retries: u8,
     max_rtt_ms: u32,
+    abandoned: u64,
 }
 
 impl Default for NackTracker {
@@ -100,13 +108,31 @@ impl NackTracker {
             streams: BTreeMap::new(),
             max_retries: config.max_nack_retries,
             max_rtt_ms: config.nack_max_rtt_ms,
+            abandoned: 0,
         }
     }
 
-    /// Track per-stream 16-bit sequences, including wrap, duplicates and reorder.
-    /// Discontinuities larger than 512 reset the window instead of allocating an
-    /// unbounded loss range (a new sender should use a new stream id).
+    /// Track one video's 16-bit sequence window, including wrap/reorder. Stream 1
+    /// is always excluded. Use MediaRecoveryChannel to also filter packet types.
     pub fn observe(&mut self, stream_id: u8, seq: u16, now: Instant) {
+        self.observe_inner(stream_id, seq, now);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        for stream in self.streams.values_mut() {
+            let before = stream.missing.len();
+            stream.missing.retain(|_, missing| {
+                now.saturating_duration_since(missing.since) < RETRANSMIT_HISTORY
+            });
+            self.abandoned += (before - stream.missing.len()) as u64;
+        }
+    }
+
+    fn observe_inner(&mut self, stream_id: u8, seq: u16, now: Instant) -> bool {
+        if stream_id == VOICE_STREAM_ID {
+            return false;
+        }
+        self.expire(now);
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             self.streams.insert(
                 stream_id,
@@ -115,14 +141,20 @@ impl NackTracker {
                     missing: BTreeMap::new(),
                 },
             );
-            return;
+            return false;
         };
-        stream.missing.remove(&seq);
+        // Only a previously NACKed, still-live gap counts as recovery. Duplicates
+        // and ordinary reordering before the first NACK never inflate telemetry.
+        let recovered = stream
+            .missing
+            .remove(&seq)
+            .is_some_and(|missing| missing.retries > 0);
         let advance = seq.wrapping_sub(stream.newest);
         if advance == 0 || advance >= 32768 {
-            return;
+            return recovered;
         }
         if advance > MAX_GAP {
+            self.abandoned += stream.missing.len() as u64;
             stream.missing.clear();
         } else {
             for offset in 1..advance {
@@ -137,26 +169,29 @@ impl NackTracker {
             }
         }
         stream.newest = seq;
-        stream.missing.retain(|seq, missing| {
-            stream.newest.wrapping_sub(*seq) <= MAX_GAP
-                && now.saturating_duration_since(missing.since) < RETRANSMIT_HISTORY
-        });
+        let before = stream.missing.len();
+        stream
+            .missing
+            .retain(|seq, _| stream.newest.wrapping_sub(*seq) <= MAX_GAP);
+        self.abandoned += (before - stream.missing.len()) as u64;
+        recovered
     }
 
-    /// A small reorder grace, 20ms retry spacing, configured RTT ceiling and retry
-    /// budget avoid useless feedback after the sender's 150ms history expires.
+    /// Deduplicated per-stream lists, with reorder grace, retry spacing, configured
+    /// RTT ceiling and retry budget. Don't request a repair that cannot arrive
+    /// within the receiver's remaining recovery window.
     pub fn nacks_due(&mut self, now: Instant, rtt: Duration) -> Vec<(u8, u16)> {
+        self.expire(now);
         let mut due = Vec::new();
+        if rtt > Duration::from_millis(u64::from(self.max_rtt_ms)) {
+            return due;
+        }
         for (&id, stream) in &mut self.streams {
-            stream.missing.retain(|_, missing| {
-                now.saturating_duration_since(missing.since) < RETRANSMIT_HISTORY
-            });
-            if rtt > Duration::from_millis(u64::from(self.max_rtt_ms)) {
-                continue;
-            }
             for (&seq, missing) in &mut stream.missing {
+                let age = now.saturating_duration_since(missing.since);
                 if missing.retries >= self.max_retries
-                    || now.saturating_duration_since(missing.since) < REORDER_GRACE
+                    || age < REORDER_GRACE
+                    || age.saturating_add(rtt) >= RETRANSMIT_HISTORY
                     || missing
                         .last_nack
                         .is_some_and(|last| now.saturating_duration_since(last) < RETRY_INTERVAL)
@@ -172,86 +207,325 @@ impl NackTracker {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryTelemetry {
+    /// Number of sequence requests emitted, including bounded retries (not lists).
+    pub nacks_sent: u64,
+    /// Retransmissions actually accepted by the caller's send path, not lookups.
+    pub retransmits_sent: u64,
+    /// Previously NACKed gaps repaired before expiry, counted once per sequence.
+    /// A late original is indistinguishable from a retransmission on this wire.
+    pub retransmits_recovered: u64,
+    /// Missing sequences abandoned by the receiver, plus unavailable NACK requests
+    /// or retransmissions discarded by the sender. Normal cache eviction isn't loss.
+    pub expired_drops: u64,
+}
+
+/// Composable per-peer recovery. Only video is cached/tracked; voice uses its own
+/// playout/RED path, never NACK. Time is injected so deadlines are deterministic.
+pub struct MediaRecoveryChannel {
+    history: PacketHistory,
+    nacks: NackTracker,
+    telemetry: RecoveryTelemetry,
+}
+
+impl Default for MediaRecoveryChannel {
+    fn default() -> Self {
+        Self::new(&TransportConfig::default())
+    }
+}
+
+impl MediaRecoveryChannel {
+    pub fn new(config: &TransportConfig) -> Self {
+        Self {
+            history: PacketHistory::default(),
+            nacks: NackTracker::new(config),
+            telemetry: RecoveryTelemetry::default(),
+        }
+    }
+
+    fn is_video(header: &MediaPacketHeader) -> bool {
+        header.packet_type == MediaPacketType::Video && header.stream_id != VOICE_STREAM_ID
+    }
+
+    /// Call only after the original packet is transmitted. Repeated sends of the
+    /// same sequence do NOT extend the original 150ms retransmission deadline.
+    pub fn record_sent(&mut self, header: MediaPacketHeader, payload: Bytes, now: Instant) {
+        if Self::is_video(&header)
+            && self
+                .history
+                .get(header.stream_id, header.packet_seq, now)
+                .is_none()
+        {
+            self.history.insert(header, payload, now);
+        }
+    }
+
+    /// True only when this arrival repairs an outstanding NACKed video gap.
+    pub fn observe(&mut self, header: &MediaPacketHeader, now: Instant) -> bool {
+        if !Self::is_video(header) {
+            return false;
+        }
+        let recovered = self
+            .nacks
+            .observe_inner(header.stream_id, header.packet_seq, now);
+        self.telemetry.retransmits_recovered += u64::from(recovered);
+        recovered
+    }
+
+    pub fn nacks_due(&mut self, now: Instant, rtt: Duration) -> Vec<(u8, u16)> {
+        let due = self.nacks.nacks_due(now, rtt);
+        self.telemetry.nacks_sent += due.len() as u64;
+        due
+    }
+
+    /// Selectively retrieve unique video requests; unknown/expired entries are
+    /// ignored safely. Selection doesn't count as sending or refresh history.
+    pub fn select_retransmissions(
+        &mut self,
+        nacks: &[(u8, u16)],
+        now: Instant,
+    ) -> Vec<CachedMediaPacket> {
+        let mut seen = BTreeSet::new();
+        let mut packets = Vec::new();
+        for &(stream, seq) in nacks {
+            if stream == VOICE_STREAM_ID || !seen.insert((stream, seq)) {
+                continue;
+            }
+            if let Some(packet) = self.history.get(stream, seq, now) {
+                packets.push(packet);
+            } else {
+                self.record_expired_drop();
+            }
+        }
+        packets
+    }
+
+    /// Call after the selected retransmission is accepted by the transport. The
+    /// caller must still enforce packet.sent_at + RETRANSMIT_HISTORY when queued.
+    pub fn record_retransmit_sent(&mut self) {
+        self.telemetry.retransmits_sent += 1;
+    }
+
+    pub fn record_expired_drop(&mut self) {
+        self.telemetry.expired_drops += 1;
+    }
+
+    pub fn telemetry(&self) -> RecoveryTelemetry {
+        RecoveryTelemetry {
+            expired_drops: self.telemetry.expired_drops + self.nacks.abandoned,
+            ..self.telemetry
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lanvox_proto::{media::MEDIA_PROTO_VERSION, MediaFlags, MediaPacketType};
+    use lanvox_proto::{media::MEDIA_PROTO_VERSION, MediaFlags};
+
+    fn video(stream_id: u8, packet_seq: u16) -> MediaPacketHeader {
+        MediaPacketHeader {
+            version: MEDIA_PROTO_VERSION,
+            packet_type: MediaPacketType::Video,
+            flags: MediaFlags::new(MediaFlags::END_OF_FRAME),
+            stream_id,
+            packet_seq,
+            frame_id: 9,
+            timestamp: 90_000,
+            frag_index: 0,
+            frag_count: 1,
+            payload_len: 4,
+        }
+    }
 
     #[test]
     fn history_is_stream_specific_bounded_and_expires_at_150ms() {
         let now = Instant::now();
-        let mut cache = PacketRetransmitCache::default();
-        let mut header = MediaPacketHeader {
-            version: MEDIA_PROTO_VERSION,
-            packet_type: MediaPacketType::Voice,
-            flags: MediaFlags::default(),
-            stream_id: 1,
-            packet_seq: 65535,
-            frame_id: 0,
-            timestamp: 0,
-            frag_index: 0,
-            frag_count: 1,
-            payload_len: 1,
-        };
-        cache.insert(header, Bytes::from_static(b"x"), now);
-        assert!(cache.get(2, 65535, now).is_none());
+        let mut cache = PacketHistory::default();
+        let mut header = video(2, 65535);
+        cache.insert(header, Bytes::from_static(b"data"), now);
+        assert!(cache.get(3, 65535, now).is_none());
         assert!(cache
-            .get(1, 65535, now + Duration::from_millis(149))
+            .get(2, 65535, now + Duration::from_millis(149))
             .is_some());
-        assert!(cache.get(1, 65535, now + RETRANSMIT_HISTORY).is_none());
+        assert!(cache.get(2, 65535, now + RETRANSMIT_HISTORY).is_none());
         for seq in 0..5000 {
             header.packet_seq = seq;
             cache.insert(header, Bytes::new(), now);
         }
         assert_eq!(cache.len(), MAX_HISTORY_PACKETS);
-        assert!(cache.get(1, 0, now).is_none());
-        assert!(cache.get(1, 4999, now).is_some());
+        assert!(cache.get(2, 0, now).is_none());
+        assert!(cache.get(2, 4999, now).is_some());
     }
 
     #[test]
     fn gaps_wrap_reorder_duplicates_rtt_and_retry_budget() {
         let now = Instant::now();
         let mut tracker = NackTracker::default();
-        tracker.observe(1, 65534, now);
-        tracker.observe(1, 1, now);
-        tracker.observe(2, 10, now);
-        tracker.observe(2, 12, now);
-        tracker.observe(1, 65535, now); // Reordered arrival repairs one gap.
-        tracker.observe(1, 1, now); // Duplicate must not add gaps.
+        tracker.observe(2, 65534, now);
+        tracker.observe(2, 1, now);
+        tracker.observe(3, 10, now);
+        tracker.observe(3, 12, now);
+        tracker.observe(2, 65535, now);
+        tracker.observe(2, 1, now);
         assert!(tracker.nacks_due(now, Duration::ZERO).is_empty());
-        let t = now + Duration::from_millis(5);
+        let t = now + REORDER_GRACE;
         assert!(tracker.nacks_due(t, Duration::from_millis(61)).is_empty());
         assert_eq!(
             tracker.nacks_due(t, Duration::from_millis(20)),
-            vec![(1, 0), (2, 11)]
+            vec![(2, 0), (3, 11)]
         );
         assert!(tracker.nacks_due(t, Duration::ZERO).is_empty());
         assert_eq!(
             tracker.nacks_due(t + RETRY_INTERVAL, Duration::ZERO),
-            vec![(1, 0), (2, 11)]
+            vec![(2, 0), (3, 11)]
         );
         assert!(tracker
             .nacks_due(t + RETRY_INTERVAL * 2, Duration::ZERO)
             .is_empty());
-        tracker.observe(1, 0, t); // Late repair does not move newest backwards.
-        tracker.observe(1, 3, t);
+        tracker.observe(2, 0, t);
+        tracker.observe(2, 3, t);
         assert_eq!(
             tracker.nacks_due(t + REORDER_GRACE, Duration::ZERO),
-            vec![(1, 2)]
+            vec![(2, 2)]
         );
         assert!(tracker
             .nacks_due(now + RETRANSMIT_HISTORY, Duration::ZERO)
             .iter()
-            .all(|(id, _)| *id == 1));
+            .all(|(id, _)| *id == 2));
     }
 
     #[test]
     fn large_discontinuities_do_not_generate_nack_storms() {
         let now = Instant::now();
         let mut tracker = NackTracker::default();
-        tracker.observe(1, 0, now);
-        tracker.observe(1, 10000, now);
+        tracker.observe(2, 0, now);
+        tracker.observe(2, 10000, now);
         assert!(tracker
+            .nacks_due(now + REORDER_GRACE, Duration::ZERO)
+            .is_empty());
+        for seq in 0..10000 {
+            tracker.observe(3, seq * 2, now);
+        }
+        assert!(
+            tracker.nacks_due(now + REORDER_GRACE, Duration::ZERO).len() <= usize::from(MAX_GAP)
+        );
+    }
+
+    #[test]
+    fn channel_recovers_video_selectively_without_extending_original_deadline() {
+        let now = Instant::now();
+        let mut sender = MediaRecoveryChannel::default();
+        let mut receiver = MediaRecoveryChannel::default();
+        for seq in 0..4 {
+            sender.record_sent(video(2, seq), Bytes::from_static(b"data"), now);
+        }
+        receiver.observe(&video(2, 0), now);
+        receiver.observe(&video(2, 3), now);
+        assert!(!receiver.observe(&video(2, 1), now)); // Ordinary reorder, no NACK yet.
+        let t = now + REORDER_GRACE;
+        let nacks = receiver.nacks_due(t, Duration::from_millis(10));
+        assert_eq!(nacks, vec![(2, 2)]);
+        assert!(receiver.nacks_due(t, Duration::ZERO).is_empty());
+        let selected = sender.select_retransmissions(&[(2, 2), (2, 2), (3, 2), (2, 99)], t);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].header, video(2, 2));
+        assert_eq!(selected[0].payload.as_ref(), b"data");
+        assert_eq!(selected[0].sent_at, now);
+        assert_eq!(sender.telemetry().retransmits_sent, 0);
+        sender.record_retransmit_sent();
+        sender.record_sent(selected[0].header, selected[0].payload.clone(), t);
+        assert!(receiver.observe(&selected[0].header, t));
+        assert!(!receiver.observe(&selected[0].header, t));
+        assert!(receiver
+            .nacks_due(t + RETRY_INTERVAL, Duration::ZERO)
+            .is_empty());
+        assert!(sender
+            .select_retransmissions(&[(2, 2)], now + RETRANSMIT_HISTORY)
+            .is_empty());
+        assert_eq!(
+            sender.telemetry(),
+            RecoveryTelemetry {
+                retransmits_sent: 1,
+                expired_drops: 3,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            receiver.telemetry(),
+            RecoveryTelemetry {
+                nacks_sent: 1,
+                retransmits_recovered: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn voice_reserved_stream_and_non_video_never_generate_nacks_or_retransmissions() {
+        let now = Instant::now();
+        let mut channel = MediaRecoveryChannel::default();
+        for kind in [
+            MediaPacketType::Voice,
+            MediaPacketType::GameAudio,
+            MediaPacketType::Feedback,
+            MediaPacketType::Fec,
+        ] {
+            for seq in [0, 3] {
+                let mut header = video(3, seq);
+                header.packet_type = kind;
+                channel.record_sent(header, Bytes::from_static(b"data"), now);
+                channel.observe(&header, now);
+            }
+        }
+        for seq in [0, 3] {
+            let header = video(VOICE_STREAM_ID, seq);
+            channel.observe(&header, now);
+            channel.record_sent(header, Bytes::from_static(b"data"), now);
+        }
+        assert!(channel
+            .nacks_due(now + REORDER_GRACE, Duration::ZERO)
+            .is_empty());
+        assert!(channel
+            .select_retransmissions(&[(VOICE_STREAM_ID, 0), (3, 0)], now)
+            .is_empty());
+        assert!(channel.history.is_empty());
+        assert_eq!(channel.telemetry().nacks_sent, 0);
+        let mut tracker = NackTracker::default();
+        tracker.observe(VOICE_STREAM_ID, 0, now);
+        tracker.observe(VOICE_STREAM_ID, 3, now);
+        assert!(tracker
+            .nacks_due(now + REORDER_GRACE, Duration::ZERO)
+            .is_empty());
+    }
+
+    #[test]
+    fn expired_gaps_are_counted_once_and_late_packets_cannot_inflate_recovery() {
+        let now = Instant::now();
+        let mut channel = MediaRecoveryChannel::default();
+        channel.observe(&video(2, 65534), now);
+        channel.observe(&video(2, 0), now);
+        assert_eq!(
+            channel.nacks_due(now + REORDER_GRACE, Duration::ZERO),
+            vec![(2, 65535)]
+        );
+        assert!(channel
+            .nacks_due(now + RETRANSMIT_HISTORY, Duration::ZERO)
+            .is_empty());
+        assert!(!channel.observe(&video(2, 65535), now + RETRANSMIT_HISTORY));
+        assert_eq!(channel.telemetry().expired_drops, 1);
+        assert_eq!(channel.telemetry().retransmits_recovered, 0);
+        channel.nacks_due(now + RETRANSMIT_HISTORY * 2, Duration::ZERO);
+        assert_eq!(channel.telemetry().expired_drops, 1);
+        let config = TransportConfig {
+            max_nack_retries: 0,
+            ..Default::default()
+        };
+        let mut disabled = MediaRecoveryChannel::new(&config);
+        disabled.observe(&video(2, 0), now);
+        disabled.observe(&video(2, 2), now);
+        assert!(disabled
             .nacks_due(now + REORDER_GRACE, Duration::ZERO)
             .is_empty());
     }

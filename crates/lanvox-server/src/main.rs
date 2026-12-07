@@ -7,7 +7,7 @@ use std::{
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use lanvox_proto::{NetworkMode, RoomTicket};
-use lanvox_server::{router, ServerConfig, ServerState};
+use lanvox_server::{router, sfu::SfuRelayServer, ServerConfig, ServerState};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -44,7 +44,7 @@ impl From<CliMode> for NetworkMode {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the account/room API; relay and SFU services are operated separately.
+    /// Start the account/room API, optionally with a bounded UDP media relay.
     Serve {
         #[arg(long, env = "LANVOX_BIND_ADDR", default_value = "0.0.0.0:19443")]
         bind_addr: SocketAddr,
@@ -59,6 +59,10 @@ enum Commands {
         assist_tailscale_control_url: String,
         #[arg(long, env = "LANVOX_SFU_ENDPOINT", default_value = "")]
         sfu_endpoint: String,
+        /// Optional UDP relay listener. Unset means no UDP socket is opened.
+        /// Registration is unauthenticated; restrict access using an overlay/firewall.
+        #[arg(long, env = "LANVOX_SFU_BIND")]
+        sfu_bind: Option<SocketAddr>,
         #[arg(long, env = "LANVOX_TOKEN_TTL_SECONDS", default_value_t = 3600)]
         token_ttl_seconds: u64,
         /// Additional allowed browser origins, separated by commas.
@@ -67,7 +71,7 @@ enum Commands {
         /// Advertise the configured external relay; does not launch EasyTier.
         #[arg(long, env = "LANVOX_ENABLE_EASYTIER_RELAY", default_value_t = true, action = ArgAction::Set)]
         enable_easytier_relay: bool,
-        /// Advertise the configured external SFU; does not launch a media forwarder.
+        /// Advertise the SFU endpoint and permit an explicitly configured UDP relay.
         #[arg(long, env = "LANVOX_ENABLE_MEDIA_SFU", default_value_t = true, action = ArgAction::Set)]
         enable_media_sfu: bool,
         /// Reserved data-plane tuning, retained for existing Compose configurations.
@@ -117,6 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             assist_easytier_relay,
             assist_tailscale_control_url,
             sfu_endpoint,
+            sfu_bind,
             token_ttl_seconds,
             cors_allowed_origins,
             enable_easytier_relay,
@@ -144,10 +149,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 allowed_origins: cors_allowed_origins,
             };
             let state = ServerState::open(&data_dir, config).await?;
-            info!(address = %listener.local_addr()?, data_dir = %data_dir.display(), max_stream_bitrate_kbps, "LanVox collaboration HTTP API listening; data-plane endpoints are configuration only");
-            axum::serve(listener, router(state))
+            let mut relay = if enable_media_sfu {
+                match sfu_bind {
+                    Some(address) => {
+                        let relay = SfuRelayServer::bind(address).await?;
+                        info!(address = %relay.local_addr(), "Optional UDP media relay listening; restrict access to trusted networks");
+                        Some(relay)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            info!(address = %listener.local_addr()?, data_dir = %data_dir.display(), max_stream_bitrate_kbps, "LanVox collaboration HTTP API listening");
+            let result = axum::serve(listener, router(state))
                 .with_graceful_shutdown(shutdown_signal())
-                .await?;
+                .await;
+            if let Some(relay) = &mut relay {
+                relay.shutdown().await?;
+            }
+            result?;
             info!("LanVox server shut down cleanly");
         }
         Commands::Invite {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use lanvox_audio::{
     AudioChannels, AudioControls, AudioDeviceSelection, AudioError, AudioPipelineConfig,
-    AudioRuntime, AudioTelemetry, CodecKind, DeviceAudioStream, EncodedAudioFrame,
+    AudioRuntime, AudioTelemetry, CodecKind, EncodedAudioFrame,
 };
 use lanvox_net::{AsyncDatagramSocket, NetworkAdapter};
 use lanvox_proto::{
@@ -89,8 +89,7 @@ pub struct VoiceSession {
     connections: Connections,
     controls: AudioControls,
     channels: AudioChannels,
-    runtime: Option<AudioRuntime>,
-    devices: Option<DeviceAudioStream>,
+    runtime: Option<Mutex<AudioRuntime>>,
     tasks: Vec<JoinHandle<()>>,
     stopped: Arc<AtomicBool>,
 }
@@ -186,12 +185,11 @@ impl VoiceSession {
             trusted.values().copied().collect(),
         )?);
         let local_addr = endpoint.local_addr()?;
-        let runtime = AudioRuntime::start(&config.audio, controls.clone())?;
+        let mut runtime = AudioRuntime::start(&config.audio, controls.clone())?;
+        if let Some(selection) = config.devices {
+            runtime.rebind_devices(Some(selection))?;
+        }
         let channels = runtime.channels();
-        let devices = config
-            .devices
-            .map(|selection| DeviceAudioStream::start(channels.clone(), selection))
-            .transpose()?;
         let trusted = Arc::new(trusted);
         let connections: Connections = Arc::new(Mutex::new(BTreeMap::new()));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -281,8 +279,7 @@ impl VoiceSession {
             connections,
             controls,
             channels,
-            runtime: Some(runtime),
-            devices,
+            runtime: Some(Mutex::new(runtime)),
             tasks: vec![acceptor, sender],
             stopped,
         })
@@ -301,6 +298,33 @@ impl VoiceSession {
     pub fn telemetry(&self) -> AudioTelemetry {
         self.controls.telemetry()
     }
+
+    /// None is virtual-host mode, not a request to open default hardware.
+    pub fn active_device_selection(&self) -> Option<AudioDeviceSelection> {
+        self.runtime
+            .as_ref()
+            .and_then(|runtime| runtime.lock().unwrap().active_device_selection())
+    }
+
+    /// Replace native I/O without restarting voice or its processing queues.
+    /// Virtual hosts deliberately ignore selections and remain hardware-free.
+    /// Native stream setup can block; call off a UI/device callback thread.
+    pub fn rebind_audio_devices(
+        &self,
+        selection: AudioDeviceSelection,
+    ) -> Result<(), VoiceSessionError> {
+        let mut runtime = self
+            .runtime
+            .as_ref()
+            .ok_or(VoiceSessionError::Stopped)?
+            .lock()
+            .unwrap();
+        if runtime.active_device_selection().is_some() {
+            runtime.rebind_devices(Some(selection))?;
+        }
+        Ok(())
+    }
+
     pub fn connected_peers(&self) -> Vec<String> {
         self.connections
             .lock()
@@ -360,8 +384,7 @@ impl VoiceSession {
         if let Some(endpoint) = &self.endpoint {
             endpoint.close();
         }
-        // Stop callbacks before destroying the processing queues/thread.
-        self.devices.take();
+        // The runtime stops device callbacks before its processing thread.
         self.runtime.take();
     }
 

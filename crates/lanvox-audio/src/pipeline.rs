@@ -13,14 +13,15 @@ use crate::dsp::{CaptureDsp, MicrophoneLevel};
 use crate::jitter::{JitterBuffer, JitterOutput, JitterStats};
 use crate::mixer::AudioMixer;
 use crate::{
-    AudioError, AudioFrame, AudioPipelineConfig, CodecKind, EncodedAudioFrame,
-    NoiseSuppressionMode, VoiceCodec, FRAME_DURATION_MS, FRAME_SAMPLES, SAMPLE_RATE_HZ,
+    AudioDeviceSelection, AudioError, AudioFrame, AudioPipelineConfig, CodecKind,
+    DeviceAudioStream, EncodedAudioFrame, NoiseSuppressionMode, VoiceCodec, FRAME_DURATION_MS,
+    FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
 
 const QUEUE_FRAMES: usize = 6;
 const MAX_PEERS: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ControlState {
     muted: bool,
     deafened: bool,
@@ -364,6 +365,8 @@ pub struct AudioRuntime {
     channels: AudioChannels,
     stopped: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    devices: Option<DeviceAudioStream>,
+    active_selection: Option<AudioDeviceSelection>,
 }
 
 impl AudioRuntime {
@@ -400,13 +403,81 @@ impl AudioRuntime {
             channels,
             stopped,
             worker: Some(worker),
+            devices: None,
+            active_selection: None,
         })
     }
 
     pub fn channels(&self) -> AudioChannels {
         self.channels.clone()
     }
+
+    /// The selection currently owned by this runtime; None is virtual host mode.
+    /// A None ID inside Some(selection) means that direction uses the default
+    /// device. Rediscover IDs after hotplug; CPAL does not provide stable IDs.
+    pub fn active_device_selection(&self) -> Option<AudioDeviceSelection> {
+        self.active_selection.clone()
+    }
+
+    /// Switch only native I/O, preserving the worker, clocks, queues, DSP, jitter
+    /// buffers and controls. None detaches hardware and leaves virtual I/O usable.
+    /// New streams are staged with gated callbacks before the old pair is stopped;
+    /// an open/play failure leaves the old pair active and records the error.
+    /// Call off a device callback/UI thread: native stream setup/teardown can block.
+    pub fn rebind_devices(
+        &mut self,
+        selection: Option<AudioDeviceSelection>,
+    ) -> Result<(), AudioError> {
+        self.rebind_devices_with(selection, DeviceAudioStream::prepare)
+    }
+
+    fn rebind_devices_with(
+        &mut self,
+        selection: Option<AudioDeviceSelection>,
+        prepare: impl FnOnce(
+            AudioChannels,
+            AudioDeviceSelection,
+        ) -> Result<DeviceAudioStream, AudioError>,
+    ) -> Result<(), AudioError> {
+        if self.stopped.load(Ordering::Acquire) {
+            let error = AudioError::Device("cannot rebind a stopped audio runtime".into());
+            self.channels
+                .controls
+                .record_device_error(error.to_string());
+            return Err(error);
+        }
+        let replacement = match selection.as_ref() {
+            Some(selection) => match prepare(self.channels.clone(), selection.clone()) {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    self.channels
+                        .controls
+                        .record_device_error(error.to_string());
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        // Joining the old owner also waits out callbacks before the new pair can
+        // consume the same queues. No overlapping playback/capture consumers.
+        drop(self.devices.take());
+        self.channels
+            .controls
+            .telemetry
+            .write()
+            .unwrap()
+            .last_device_error = None;
+        if let Some(stream) = &replacement {
+            stream.activate();
+        }
+        self.devices = replacement;
+        self.active_selection = selection;
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
+        drop(self.devices.take());
+        self.active_selection = None;
         self.stopped.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
@@ -708,6 +779,269 @@ mod tests {
             .unwrap();
         assert!((output.samples[0] - 0.2).abs() < 0.001);
         assert_eq!(host.controls.telemetry().agc_gain_db, 0.0);
+    }
+
+    fn virtual_runtime(host: &LoopbackAudioHarness) -> AudioRuntime {
+        // Drive the real processor manually, rather than depending on wall-clock
+        // worker scheduling or native audio hardware during handoff assertions.
+        AudioRuntime {
+            channels: host.channels.clone(),
+            stopped: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            devices: None,
+            active_selection: None,
+        }
+    }
+
+    #[test]
+    fn rebind_preserves_controls_queues_wrapping_clocks_and_jitter_buffers() {
+        let mut host = LoopbackAudioHarness::new(AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            dtx_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut runtime = virtual_runtime(&host);
+        let start = Instant::now();
+        host.processor.sequence = u16::MAX;
+        host.processor.timestamp = u32::MAX - FRAME_SAMPLES as u32 + 1;
+        host.controls.set_peer_volume("remote", 163);
+        host.channels.push_capture(AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        });
+        let remote = EncodedAudioFrame {
+            sequence: 50,
+            timestamp: 50 * FRAME_SAMPLES as u32,
+            codec: CodecKind::ImaAdpcm,
+            payload: CodecKind::ImaAdpcm
+                .create()
+                .encode(&AudioFrame {
+                    samples: [0.1; FRAME_SAMPLES],
+                })
+                .unwrap(),
+        };
+        assert!(host.channels.push_remote("remote", remote.clone(), start));
+        host.tick(start);
+        let jitter = host.processor.peers["remote"].jitter.stats();
+        assert_eq!(jitter.buffered_frames, 1);
+        let before = host.channels.try_encoded().unwrap();
+        assert_eq!(
+            (before.sequence, before.timestamp),
+            (u16::MAX, u32::MAX - FRAME_SAMPLES as u32 + 1)
+        );
+        assert_eq!((host.processor.sequence, host.processor.timestamp), (0, 0));
+        // Pending capture, incoming, playback and encoded frames must not be
+        // flushed or consumed by an inactive replacement, even on open failure.
+        host.channels.push_capture(AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        });
+        assert!(host.channels.push_remote(
+            "remote",
+            EncodedAudioFrame {
+                sequence: 51,
+                timestamp: 51 * FRAME_SAMPLES as u32,
+                ..remote
+            },
+            start + Duration::from_millis(20)
+        ));
+        let queues = (
+            host.channels.capture.len(),
+            host.channels.playback.len(),
+            host.channels.incoming.len(),
+            host.channels.encoded.len(),
+        );
+        host.controls
+            .set_audio_state(true, true, NoiseSuppressionMode::RnNoise);
+        host.controls.set_input_gain(175);
+        host.controls.set_dsp_options(true, false);
+        let controls = host.controls.state.read().unwrap().clone();
+        let first = AudioDeviceSelection {
+            input_device_id: Some("input:1:first".into()),
+            output_device_id: Some("output:1:first".into()),
+        };
+        let second = AudioDeviceSelection {
+            input_device_id: Some("input:2:second".into()),
+            output_device_id: Some("output:2:second".into()),
+        };
+        let first_active = Arc::new(AtomicBool::new(false));
+        runtime
+            .rebind_devices_with(Some(first.clone()), |channels, selection| {
+                assert_eq!(selection, first);
+                assert!(Arc::ptr_eq(&channels.capture, &host.channels.capture));
+                assert!(Arc::ptr_eq(&channels.controls.state, &host.controls.state));
+                Ok(DeviceAudioStream::virtual_stream(first_active.clone()))
+            })
+            .unwrap();
+        assert!(first_active.load(Ordering::Acquire));
+        assert_eq!(runtime.active_device_selection(), Some(first.clone()));
+        let result = runtime.rebind_devices_with(Some(second.clone()), |_, _| {
+            assert!(
+                first_active.load(Ordering::Acquire),
+                "old I/O remains live while staging"
+            );
+            Err(AudioError::Device("output device disappeared".into()))
+        });
+        assert!(matches!(result, Err(AudioError::Device(_))));
+        assert!(first_active.load(Ordering::Acquire));
+        assert_eq!(runtime.active_device_selection(), Some(first));
+        assert!(host
+            .controls
+            .telemetry()
+            .last_device_error
+            .unwrap()
+            .contains("disappeared"));
+        let second_active = Arc::new(AtomicBool::new(false));
+        runtime
+            .rebind_devices_with(Some(second.clone()), |_, _| {
+                assert!(first_active.load(Ordering::Acquire));
+                assert!(!second_active.load(Ordering::Acquire));
+                Ok(DeviceAudioStream::virtual_stream(second_active.clone()))
+            })
+            .unwrap();
+        assert!(!first_active.load(Ordering::Acquire));
+        assert!(second_active.load(Ordering::Acquire));
+        assert_eq!(runtime.active_device_selection(), Some(second));
+        // The getter returns an owned snapshot, not a mutable alias.
+        runtime.active_device_selection().unwrap().input_device_id = None;
+        assert!(runtime
+            .active_device_selection()
+            .unwrap()
+            .input_device_id
+            .is_some());
+        assert!(host.controls.telemetry().last_device_error.is_none());
+        runtime.rebind_devices(None).unwrap();
+        assert!(!second_active.load(Ordering::Acquire));
+        assert_eq!(runtime.active_device_selection(), None);
+        assert!(runtime.devices.is_none());
+        assert_eq!(*host.controls.state.read().unwrap(), controls);
+        assert!(host.controls.is_muted() && host.controls.is_deafened());
+        assert_eq!((host.processor.sequence, host.processor.timestamp), (0, 0));
+        assert_eq!(host.processor.peers["remote"].jitter.stats(), jitter);
+        assert_eq!(host.processor.encoded_frames, 1);
+        assert_eq!(
+            queues,
+            (
+                host.channels.capture.len(),
+                host.channels.playback.len(),
+                host.channels.incoming.len(),
+                host.channels.encoded.len(),
+            )
+        );
+        host.controls
+            .set_audio_state(false, false, NoiseSuppressionMode::Off);
+        host.controls.set_dsp_options(false, false);
+        host.tick(start + Duration::from_millis(20));
+        let resumed = host.channels.try_encoded().unwrap();
+        assert_eq!((resumed.sequence, resumed.timestamp), (0, 0));
+        assert_eq!(host.controls.telemetry().encoded_frames, 2);
+        assert_eq!(host.controls.telemetry().peers["remote"].jitter.received, 2);
+        assert_eq!(
+            host.controls.telemetry().peers["remote"].volume_percent,
+            163
+        );
+        assert_eq!(host.controls.state.read().unwrap().gain_percent, 175);
+        host.tick(start + Duration::from_millis(40));
+        assert_eq!(
+            (host.processor.sequence, host.processor.timestamp),
+            (2, 2 * FRAME_SAMPLES as u32)
+        );
+    }
+
+    #[test]
+    fn rebind_rejects_nonexistent_ids_without_hardware_and_keeps_the_worker_alive() {
+        fn next_packet(channels: &AudioChannels) -> EncodedAudioFrame {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(packet) = channels.try_encoded() {
+                    return packet;
+                }
+                assert!(Instant::now() < deadline, "audio worker stopped encoding");
+                thread::yield_now();
+            }
+        }
+        let config = AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            dtx_enabled: false,
+            ..Default::default()
+        };
+        let controls = AudioControls::new(&config);
+        controls.set_input_gain(137);
+        controls.set_peer_volume("remote", 84);
+        let expected_controls = controls.state.read().unwrap().clone();
+        let mut runtime = AudioRuntime::start(&config, controls.clone()).unwrap();
+        let channels = runtime.channels();
+        channels.push_capture(AudioFrame::default());
+        let before = next_packet(&channels);
+        for selection in [
+            AudioDeviceSelection {
+                input_device_id: Some("nonexistent-input-device".into()),
+                ..Default::default()
+            },
+            AudioDeviceSelection {
+                output_device_id: Some("nonexistent-output-device".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                runtime.rebind_devices(Some(selection)),
+                Err(AudioError::Device(_))
+            ));
+            assert_eq!(runtime.active_device_selection(), None);
+            assert!(controls.telemetry().running);
+            assert!(controls
+                .telemetry()
+                .last_device_error
+                .unwrap()
+                .contains("no longer exists"));
+            assert_eq!(*controls.state.read().unwrap(), expected_controls);
+        }
+        runtime.rebind_devices(None).unwrap();
+        assert!(controls.telemetry().last_device_error.is_none());
+        assert!(Arc::ptr_eq(&runtime.channels().encoded, &channels.encoded));
+        channels.push_capture(AudioFrame::default());
+        let after = next_packet(&channels);
+        let ticks = after.sequence.wrapping_sub(before.sequence);
+        assert!(ticks > 0);
+        assert_eq!(
+            after.timestamp.wrapping_sub(before.timestamp),
+            u32::from(ticks) * FRAME_SAMPLES as u32
+        );
+        runtime.stop();
+        assert!(!controls.telemetry().running);
+        assert_eq!(runtime.active_device_selection(), None);
+        assert!(runtime
+            .rebind_devices(Some(AudioDeviceSelection::default()))
+            .is_err());
+    }
+
+    #[test]
+    fn rebind_never_changes_the_exact_frontend_telemetry_schema() {
+        let host = LoopbackAudioHarness::new(AudioPipelineConfig::default()).unwrap();
+        let mut runtime = virtual_runtime(&host);
+        let expected = serde_json::json!({
+            "microphone": { "rms": 0.0, "dbfs": -120.0, "speaking": false },
+            "peers": {}, "encoded_frames": 0, "dtx_suppressed_frames": 0,
+            "agc_gain_db": 0.0, "dropped_outgoing": 0, "running": false,
+            "last_device_error": null,
+        });
+        runtime
+            .rebind_devices_with(Some(AudioDeviceSelection::default()), |_, _| {
+                Ok(DeviceAudioStream::virtual_stream(Arc::new(
+                    AtomicBool::new(false),
+                )))
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(host.controls.telemetry()).unwrap(),
+            expected
+        );
+        runtime.rebind_devices(None).unwrap();
+        assert_eq!(
+            serde_json::to_value(host.controls.telemetry()).unwrap(),
+            expected
+        );
     }
 
     #[test]

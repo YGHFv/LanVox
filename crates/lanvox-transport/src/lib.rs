@@ -4,7 +4,10 @@ mod socket;
 mod tls;
 
 pub use quic::{QuicMediaEndpoint, QuicPeerSession, TransportError};
-pub use recovery::{CachedMediaPacket, NackTracker, PacketRetransmitCache, RETRANSMIT_HISTORY};
+pub use recovery::{
+    CachedMediaPacket, MediaRecoveryChannel, NackTracker, PacketHistory, PacketRetransmitCache,
+    RecoveryTelemetry, RETRANSMIT_HISTORY, VOICE_STREAM_ID,
+};
 pub use tls::{CertificateFingerprint, QuicIdentity};
 
 use std::collections::VecDeque;
@@ -57,43 +60,61 @@ impl Default for TransportConfig {
     }
 }
 
+pub(crate) struct QueuedMediaPacket {
+    pub header: MediaPacketHeader,
+    pub payload: Bytes,
+    // Preserve the original deadline even after congestion/reselection.
+    pub retransmit_of: Option<std::time::Instant>,
+}
+
 /// Strict QoS selection among queued packets. Packets already submitted to QUIC
 /// or the network cannot be preempted; this is not a zero-latency guarantee.
 #[derive(Default)]
 pub struct PrioritySendQueue {
-    voice: VecDeque<(MediaPacketHeader, Bytes)>,
-    control: VecDeque<(MediaPacketHeader, Bytes)>,
-    game_audio: VecDeque<(MediaPacketHeader, Bytes)>,
-    video: VecDeque<(MediaPacketHeader, Bytes)>,
+    voice: VecDeque<QueuedMediaPacket>,
+    control: VecDeque<QueuedMediaPacket>,
+    game_audio: VecDeque<QueuedMediaPacket>,
+    video: VecDeque<QueuedMediaPacket>,
 }
 
 impl PrioritySendQueue {
     pub fn push(&mut self, header: MediaPacketHeader, payload: Bytes) {
-        match QosPriority::from(header.packet_type) {
-            QosPriority::Voice => self.voice.push_back((header, payload)),
-            QosPriority::ControlFeedback => self.control.push_back((header, payload)),
-            QosPriority::GameAudio => self.game_audio.push_back((header, payload)),
-            QosPriority::Video => self.video.push_back((header, payload)),
+        self.push_packet(QueuedMediaPacket {
+            header,
+            payload,
+            retransmit_of: None,
+        });
+    }
+
+    fn class(&mut self, kind: MediaPacketType) -> &mut VecDeque<QueuedMediaPacket> {
+        match QosPriority::from(kind) {
+            QosPriority::Voice => &mut self.voice,
+            QosPriority::ControlFeedback => &mut self.control,
+            QosPriority::GameAudio => &mut self.game_audio,
+            QosPriority::Video => &mut self.video,
         }
     }
 
-    // Restore an unsent packet when congestion and a new enqueue require QoS
-    // reselection. Preserve FIFO order within the packet's own priority class.
-    pub(crate) fn push_front(&mut self, header: MediaPacketHeader, payload: Bytes) {
-        match QosPriority::from(header.packet_type) {
-            QosPriority::Voice => self.voice.push_front((header, payload)),
-            QosPriority::ControlFeedback => self.control.push_front((header, payload)),
-            QosPriority::GameAudio => self.game_audio.push_front((header, payload)),
-            QosPriority::Video => self.video.push_front((header, payload)),
-        }
+    pub(crate) fn push_packet(&mut self, packet: QueuedMediaPacket) {
+        self.class(packet.header.packet_type).push_back(packet);
     }
 
-    pub fn pop_next(&mut self) -> Option<(MediaPacketHeader, Bytes)> {
+    // Restore an unsent packet when congestion/new enqueue requires reselection.
+    pub(crate) fn push_packet_front(&mut self, packet: QueuedMediaPacket) {
+        self.class(packet.header.packet_type).push_front(packet);
+    }
+
+    pub(crate) fn pop_packet(&mut self) -> Option<QueuedMediaPacket> {
         self.voice
             .pop_front()
             .or_else(|| self.control.pop_front())
             .or_else(|| self.game_audio.pop_front())
             .or_else(|| self.video.pop_front())
+    }
+
+    pub fn pop_next(&mut self) -> Option<(MediaPacketHeader, Bytes)> {
+        self.pop_packet()
+            .map(|packet| (packet.header, packet.payload))
     }
 }
 
@@ -152,7 +173,11 @@ mod tests {
         );
         let (blocked, payload) = q.pop_next().unwrap();
         assert_eq!(blocked.packet_type, MediaPacketType::Video);
-        q.push_front(blocked, payload);
+        q.push_packet_front(QueuedMediaPacket {
+            header: blocked,
+            payload,
+            retransmit_of: None,
+        });
         q.push(
             dummy_hdr(MediaPacketType::Voice, 6),
             Bytes::from_static(b"vox2"),

@@ -127,6 +127,37 @@ impl HttpServer {
         .await
     }
 
+    async fn announcements(&self, token: &str, room_id: &str) -> Value {
+        body(
+            self.request(
+                Method::GET,
+                &format!("/api/v1/rooms/{room_id}/announcements"),
+                Some(token),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn announce(&self, token: &str, room_id: &str, peer_id: &str, payload: Value) -> Value {
+        body(
+            self.request(
+                Method::POST,
+                &format!("/api/v1/rooms/{room_id}/announcements"),
+                Some(token),
+            )
+            .json(&json!({"peerId": peer_id, "payload": payload}))
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
     async fn stop(mut self) {
         self.shutdown.take().unwrap().send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), self.task.take().unwrap())
@@ -191,6 +222,13 @@ impl EventStream {
         })
         .await
         .expect("timed out waiting for SSE event")
+    }
+
+    async fn expect_announcements(&mut self, revision: u64, room_id: &str) {
+        assert_eq!(
+            self.next().await,
+            json!({"type": "announcements_updated", "revision": revision, "roomId": room_id})
+        );
     }
 
     async fn expect_update(&mut self, revision: u64, room_id: Option<&str>) {
@@ -720,6 +758,466 @@ async fn events_reject_missing_invalid_duplicate_and_revoked_credentials() {
     )
     .await;
     server.stop().await;
+}
+
+#[tokio::test]
+async fn announcements_require_bearer_auth_and_remembered_membership_without_an_admin_bypass() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let admin = server.register("admin").await;
+    let alice = server.register("alice").await;
+    let outsider = server.register("outsider").await;
+    let room = server
+        .create_room(token(&alice), "Private bindings", "easytier")
+        .await;
+    let path = format!("/api/v1/rooms/{}/announcements", room_id(&room));
+    assert_eq!(admin["account"]["role"], "owner");
+
+    for method in [Method::GET, Method::POST] {
+        for request in [
+            server.request(method.clone(), &path, None),
+            server.request(method.clone(), &path, Some("invalid")),
+            server.request(method.clone(), &path, Some(&"f".repeat(64))),
+            server
+                .request(method.clone(), &path, None)
+                .query(&[("token", token(&alice))]),
+            server
+                .request(method.clone(), &path, Some(token(&alice)))
+                .header("authorization", "Bearer duplicate"),
+        ] {
+            let response = request
+                .json(&json!({"peerId": "peer", "payload": {}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["www-authenticate"], "Bearer");
+            body(response, StatusCode::UNAUTHORIZED).await;
+        }
+        for caller in [&admin, &outsider] {
+            body(
+                server
+                    .request(method.clone(), &path, Some(token(caller)))
+                    .json(&json!({"peerId": "peer", "payload": {}}))
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        }
+        for caller in [&alice, &admin, &outsider] {
+            body(
+                server
+                    .request(
+                        method.clone(),
+                        "/api/v1/rooms/missing/announcements",
+                        Some(token(caller)),
+                    )
+                    .json(&json!({"peerId": "peer", "payload": {}}))
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+        }
+    }
+
+    assert_eq!(
+        server
+            .request(Method::POST, "/api/v1/auth/logout", Some(token(&alice)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    for method in [Method::GET, Method::POST] {
+        body(
+            server
+                .request(method, &path, Some(token(&alice)))
+                .json(&json!({"peerId": "peer", "payload": {}}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn offline_members_exchange_opaque_announcements_with_authenticated_identity_and_ordered_events(
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let room = server
+        .create_room(token(&alice), "Voice bindings", "easytier")
+        .await;
+    let id = room_id(&room);
+    let invited = server.invite(token(&alice), id, "bob").await;
+    assert!(invited["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|member| member["online"] == false));
+    let empty = json!({"roomId": id, "announcements": []});
+    assert_eq!(server.announcements(token(&alice), id).await, empty);
+    assert_eq!(server.announcements(token(&bob), id).await, empty);
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&bob)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 2})
+    );
+
+    // Authentication binds the publisher, while clients validate these opaque claims.
+    let opaque = json!({"peer_id": "client-bound-id", "fingerprint": [3, 1, 4],
+        "issued_at_ms": 1, "mac": [9, 2, 6], "nested": {"extensions": [true, null, "语音"]}});
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let published = body(
+        server
+            .request(
+                Method::POST,
+                &format!("/api/v1/rooms/{id}/announcements"),
+                Some(token(&alice)),
+            )
+            .json(&json!({"peerId": "shared-id", "payload": opaque,
+            "username": "bob", "displayName": "Forged", "updatedAt": 0}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let updated_at = published["announcements"][0]["updatedAt"].as_u64().unwrap();
+    assert!(updated_at >= started);
+    assert!(
+        updated_at
+            <= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+    );
+    assert_eq!(
+        published,
+        json!({"roomId": id, "announcements": [{
+            "username": "alice", "displayName": "Display alice", "peerId": "shared-id",
+            "payload": opaque, "updatedAt": updated_at
+        }]})
+    );
+    events.expect_announcements(3, id).await;
+
+    // A peer ID is not a storage key: two members may claim the same opaque ID.
+    let both = server
+        .announce(token(&bob), id, "shared-id", json!(["bob", 42]))
+        .await;
+    assert_eq!(both["announcements"].as_array().unwrap().len(), 2);
+    assert_eq!(both["announcements"][0], published["announcements"][0]);
+    assert_eq!(both["announcements"][1]["username"], "bob");
+    assert_eq!(both["announcements"][1]["displayName"], "Display bob");
+    events.expect_announcements(4, id).await;
+    let second_session = server.login("bob").await;
+    let replaced = server
+        .announce(
+            token(&second_session),
+            id,
+            "bob-new-peer",
+            json!({"replacement": true}),
+        )
+        .await;
+    assert_eq!(replaced["announcements"].as_array().unwrap().len(), 2);
+    assert_eq!(replaced["announcements"][0], published["announcements"][0]);
+    assert_eq!(replaced["announcements"][1]["peerId"], "bob-new-peer");
+    assert_eq!(
+        replaced["announcements"][1]["payload"],
+        json!({"replacement": true})
+    );
+    assert!(
+        replaced["announcements"][1]["updatedAt"].as_u64().unwrap()
+            >= both["announcements"][1]["updatedAt"].as_u64().unwrap()
+    );
+    events.expect_announcements(5, id).await;
+    assert_eq!(server.announcements(token(&alice), id).await, replaced);
+
+    body(
+        server
+            .request(Method::PATCH, "/api/v1/auth/profile", Some(token(&bob)))
+            .json(&json!({"displayName": "Renamed Bob"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    events.expect_update(6, None).await;
+    let refreshed = server.announcements(token(&alice), id).await;
+    assert_eq!(refreshed["announcements"][1]["displayName"], "Renamed Bob");
+    assert_eq!(
+        refreshed["announcements"][1]["updatedAt"],
+        replaced["announcements"][1]["updatedAt"]
+    );
+
+    let other = server
+        .create_room(token(&alice), "Other bindings", "docker")
+        .await;
+    events.expect_update(7, Some(room_id(&other))).await;
+    assert_eq!(
+        server.announcements(token(&alice), room_id(&other)).await,
+        json!({"roomId": room_id(&other), "announcements": []})
+    );
+    assert_eq!(server.announcements(token(&alice), id).await, refreshed);
+    drop(events);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn announcement_payload_and_peer_id_limits_are_byte_exact_and_fail_without_updates() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let room = server
+        .create_room(token(&alice), "Bounded", "easytier")
+        .await;
+    let id = room_id(&room);
+    let path = format!("/api/v1/rooms/{id}/announcements");
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 1})
+    );
+    for invalid in [
+        json!({"peerId": "", "payload": {}}),
+        json!({"peerId": "p".repeat(257), "payload": {}}),
+        json!({"peerId": "é".repeat(129), "payload": {}}),
+        json!({"payload": {}}),
+        json!({"peerId": 12, "payload": {}}),
+    ] {
+        let response = server
+            .request(Method::POST, &path, Some(token(&alice)))
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ));
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "invalid_request"
+        );
+    }
+    body(
+        server
+            .request(Method::POST, &path, Some(token(&alice)))
+            .header("content-type", "application/json")
+            .body("{bad-json")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let boundary = json!("x".repeat(4094)); // Includes the JSON string's two quotes.
+    assert_eq!(serde_json::to_vec(&boundary).unwrap().len(), 4096);
+    let accepted = server
+        .announce(token(&alice), id, &"é".repeat(128), boundary.clone())
+        .await;
+    assert_eq!(accepted["announcements"][0]["payload"], boundary);
+    assert_eq!(
+        accepted["announcements"][0]["peerId"]
+            .as_str()
+            .unwrap()
+            .len(),
+        256
+    );
+    events.expect_announcements(2, id).await;
+    for oversized in [json!("x".repeat(4095)), json!("声".repeat(1365))] {
+        assert_eq!(serde_json::to_vec(&oversized).unwrap().len(), 4097);
+        let error = body(
+            server
+                .request(Method::POST, &path, Some(token(&alice)))
+                .json(&json!({"peerId": "replacement", "payload": oversized}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await;
+        assert_eq!(error["error"], "payload_too_large");
+    }
+    body(
+        server
+            .request(Method::POST, &path, Some(token(&alice)))
+            .json(&json!({"peerId": "replacement", "payload": "x".repeat(17 * 1024)}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+    )
+    .await;
+    assert_eq!(server.announcements(token(&alice), id).await, accepted);
+    let final_value = server.announce(token(&alice), id, "p", Value::Null).await;
+    assert_eq!(final_value["announcements"][0]["payload"], Value::Null);
+    events.expect_announcements(3, id).await; // Rejections did not publish or consume revisions.
+    drop(events);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn announcements_are_removed_on_leave_kick_deletion_and_restart_and_never_persist_payloads() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let room = server
+        .create_room(token(&alice), "Ephemeral bindings", "easytier")
+        .await;
+    let id = room_id(&room);
+    let path = format!("/api/v1/rooms/{id}/announcements");
+    server.invite(token(&alice), id, "bob").await;
+    let alice_only = server
+        .announce(
+            token(&alice),
+            id,
+            "ephemeral-alice-peer",
+            json!({"private": "never-persist-this-binding"}),
+        )
+        .await;
+    server
+        .announce(
+            token(&bob),
+            id,
+            "ephemeral-bob-peer",
+            json!({"private": true}),
+        )
+        .await;
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 4})
+    );
+    for (remover, removal_revision) in [(&bob, 5), (&alice, 9)] {
+        body(
+            server
+                .request(
+                    Method::DELETE,
+                    &format!("/api/v1/rooms/{id}/members/bob"),
+                    Some(token(remover)),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        events.expect_update(removal_revision, Some(id)).await;
+        events.expect_announcements(removal_revision, id).await;
+        assert_eq!(server.announcements(token(&alice), id).await, alice_only);
+        for method in [Method::GET, Method::POST] {
+            body(
+                server
+                    .request(method, &path, Some(token(&bob)))
+                    .json(&json!({"peerId": "forbidden", "payload": {}}))
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        }
+        server.invite(token(&alice), id, "bob").await;
+        events.expect_update(removal_revision + 1, Some(id)).await;
+        assert_eq!(server.announcements(token(&bob), id).await, alice_only);
+        server
+            .announce(token(&bob), id, "fresh-bob-peer", json!({"fresh": true}))
+            .await;
+        events.expect_announcements(removal_revision + 2, id).await;
+        // Offline presence changes do not remove a remembered member's announcement.
+        server.presence(token(&bob), id, false).await;
+        events.expect_update(removal_revision + 3, Some(id)).await;
+        assert_eq!(
+            server.announcements(token(&alice), id).await["announcements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    let persisted = fs::read_to_string(directory.path().join("state.json")).unwrap();
+    let persisted_json: Value = serde_json::from_str(&persisted).unwrap();
+    assert!(persisted_json.get("announcements").is_none());
+    assert!(!persisted.contains("never-persist-this-binding"));
+    assert!(!persisted.contains("ephemeral-alice-peer"));
+    assert!(!persisted.contains("fresh-bob-peer"));
+    drop(events);
+    server.stop().await;
+
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = restarted.login("alice").await;
+    let bob = restarted.login("bob").await;
+    let empty = json!({"roomId": id, "announcements": []});
+    assert_eq!(restarted.announcements(token(&alice), id).await, empty);
+    assert_eq!(restarted.announcements(token(&bob), id).await, empty);
+    let mut events =
+        EventStream::open(restarted.request(Method::GET, "/api/v1/events", Some(token(&alice))))
+            .await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 12})
+    );
+    restarted
+        .announce(token(&alice), id, "post-restart-peer", json!({}))
+        .await;
+    events.expect_announcements(13, id).await;
+    assert_eq!(
+        restarted
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{id}"),
+                Some(token(&alice))
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    events.expect_update(14, Some(id)).await;
+    events.expect_announcements(14, id).await;
+    for method in [Method::GET, Method::POST] {
+        body(
+            restarted
+                .request(method, &path, Some(token(&alice)))
+                .json(&json!({"peerId": "deleted", "payload": {}}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let new_room = restarted
+        .create_room(token(&alice), "Fresh room", "docker")
+        .await;
+    events.expect_update(15, Some(room_id(&new_room))).await;
+    assert_eq!(
+        restarted
+            .announcements(token(&alice), room_id(&new_room))
+            .await,
+        json!({"roomId": room_id(&new_room), "announcements": []})
+    );
+    drop(events);
+    restarted.stop().await;
 }
 
 #[tokio::test]
@@ -1436,11 +1934,20 @@ async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
         .create_room(token(&alice), "Committed", "easytier")
         .await;
     let original = server.invite(token(&alice), room_id(&room), "bob").await;
+    let bob = server.login("bob").await;
+    let announcements = server
+        .announce(
+            token(&bob),
+            room_id(&room),
+            "committed-peer",
+            json!({"committed": true}),
+        )
+        .await;
     let mut events =
         EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
     assert_eq!(
         events.next().await,
-        json!({"type": "connected", "revision": 2})
+        json!({"type": "connected", "revision": 3})
     );
     let state_path = directory.path().join("state.json");
     let backup = directory.path().join("state.backup");
@@ -1466,6 +1973,20 @@ async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
         server
             .request(Method::POST, "/api/v1/auth/register", None)
             .json(&json!({"username": "charlie", "password": PASSWORD})),
+        server
+            .request(
+                Method::POST,
+                &format!("/api/v1/rooms/{}/announcements", room_id(&original)),
+                Some(token(&alice)),
+            )
+            .json(&json!({"peerId": "must-not-appear", "payload": {}})),
+        server
+            .request(
+                Method::POST,
+                &format!("/api/v1/rooms/{}/announcements", room_id(&original)),
+                Some(token(&bob)),
+            )
+            .json(&json!({"peerId": "must-not-replace", "payload": {}})),
     ] {
         let error = body(
             request.send().await.unwrap(),
@@ -1477,6 +1998,12 @@ async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
             .contains(directory.path().to_str().unwrap()));
     }
     assert_eq!(server.rooms(token(&alice)).await, vec![original.clone()]);
+    assert_eq!(
+        server
+            .announcements(token(&alice), room_id(&original))
+            .await,
+        announcements
+    );
     let health = body(
         server
             .request(Method::GET, "/healthz", None)
@@ -1502,7 +2029,7 @@ async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
     let retried = server
         .create_room(token(&alice), "Retried", "easytier")
         .await;
-    events.expect_update(3, Some(room_id(&retried))).await;
+    events.expect_update(4, Some(room_id(&retried))).await;
     drop(events); // Failed commits must neither consume revisions nor publish invalidations.
     assert_eq!(
         fs::read_dir(directory.path()).unwrap().count(),
@@ -1562,32 +2089,82 @@ impl Drop for ServerProcess {
 }
 
 async fn start_process(directory: &Path) -> (ServerProcess, Client, String) {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap().to_string();
-    drop(reservation);
-    let url = format!("http://{address}");
-    let mut process = ServerProcess(
-        Command::new(env!("CARGO_BIN_EXE_lanvox-server"))
-            .arg("serve")
-            .env("LANVOX_BIND_ADDR", address)
-            .env("LANVOX_DATA_DIR", directory)
-            .env("LANVOX_SERVER_URL", &url)
-            .env("LANVOX_ASSIST_EASYTIER_RELAY", "tcp://relay.example:11010")
-            .env(
-                "LANVOX_ASSIST_TAILSCALE_CONTROL_URL",
-                "https://headscale.example",
-            )
-            .env("LANVOX_SFU_ENDPOINT", "media.example:5000")
-            .env("LANVOX_ENABLE_EASYTIER_RELAY", "true")
-            .env("LANVOX_ENABLE_MEDIA_SFU", "true")
-            .env("LANVOX_TOKEN_TTL_SECONDS", "600")
-            .env("LANVOX_CORS_ALLOWED_ORIGINS", "https://ui.example")
-            .env("RUST_LOG", "off")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
+    let (process, client, url, relay_address) = start_process_with_sfu(directory, None, &[]).await;
+    assert!(
+        relay_address.is_none(),
+        "No UDP listener without an explicit bind"
     );
+    (process, client, url)
+}
+
+async fn start_process_with_sfu(
+    directory: &Path,
+    environment_bind: Option<&str>,
+    arguments: &[&str],
+) -> (ServerProcess, Client, String, Option<std::net::SocketAddr>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lanvox-server"));
+    command
+        .arg("serve")
+        .args(arguments)
+        .env("LANVOX_BIND_ADDR", "127.0.0.1:0")
+        .env("LANVOX_DATA_DIR", directory)
+        .env_remove("LANVOX_SERVER_URL")
+        // Do not inherit a developer's non-loopback UDP configuration.
+        .env_remove("LANVOX_SFU_BIND")
+        .env("LANVOX_ASSIST_EASYTIER_RELAY", "tcp://relay.example:11010")
+        .env(
+            "LANVOX_ASSIST_TAILSCALE_CONTROL_URL",
+            "https://headscale.example",
+        )
+        .env("LANVOX_SFU_ENDPOINT", "media.example:5000")
+        .env("LANVOX_ENABLE_EASYTIER_RELAY", "true")
+        .env("LANVOX_ENABLE_MEDIA_SFU", "true")
+        .env("LANVOX_TOKEN_TTL_SECONDS", "600")
+        .env("LANVOX_CORS_ALLOWED_ORIGINS", "https://ui.example")
+        .env("RUST_LOG", "lanvox_server=info")
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    if let Some(address) = environment_bind {
+        assert_eq!(address, "127.0.0.1:0");
+        command.env("LANVOX_SFU_BIND", address);
+    }
+    let mut process = ServerProcess(command.spawn().unwrap());
+    let stdout = process.0.stdout.take().unwrap();
+    // Discover the actual listeners instead of reserving/rebinding a nonzero port.
+    let startup = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        let mut relay_address = None;
+        for line in BufReader::new(stdout).lines() {
+            let line = line.expect("read server startup log");
+            let http = line.contains("LanVox collaboration HTTP API listening");
+            let udp = line.contains("Optional UDP media relay listening");
+            if !http && !udp {
+                continue;
+            }
+            let start = line.find("127.0.0.1:").expect("loopback startup address");
+            let address: String = line[start..]
+                .chars()
+                .take_while(|character| {
+                    character.is_ascii_digit() || matches!(character, '.' | ':')
+                })
+                .collect();
+            let address: std::net::SocketAddr = address.parse().unwrap();
+            assert!(address.ip().is_loopback());
+            assert_ne!(address.port(), 0);
+            if udp {
+                relay_address = Some(address);
+            }
+            if http {
+                return (format!("http://{address}"), relay_address);
+            }
+        }
+        panic!("Server exited without announcing its HTTP listener");
+    });
+    let (url, relay_address) = tokio::time::timeout(Duration::from_secs(10), startup)
+        .await
+        .expect("server startup log timeout")
+        .unwrap();
     let client = Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -1609,7 +2186,77 @@ async fn start_process(directory: &Path) -> (ServerProcess, Client, String) {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    (process, client, url)
+    (process, client, url, relay_address)
+}
+
+#[tokio::test]
+async fn serve_binary_enables_udp_relay_only_with_an_explicit_environment_or_cli_bind() {
+    use lanvox_server::sfu::{SfuPacket, SfuPacketKind};
+    use tokio::net::UdpSocket;
+
+    for (environment, arguments, enabled) in [
+        (Some("127.0.0.1:0"), vec![], true),
+        (None, vec!["--sfu-bind", "127.0.0.1:0"], true),
+        (
+            Some("127.0.0.1:0"),
+            vec!["--enable-media-sfu", "false"],
+            false,
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (process, _client, _url, relay_address) =
+            start_process_with_sfu(directory.path(), environment, &arguments).await;
+        assert_eq!(relay_address.is_some(), enabled);
+        if let Some(address) = relay_address {
+            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let recipient = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sender.connect(address).await.unwrap();
+            recipient.connect(address).await.unwrap();
+            let registration = SfuPacket {
+                kind: SfuPacketKind::Register,
+                room_id: [7; 16],
+                sender_tag: 1,
+                payload: &[],
+            };
+            sender.send(&registration.encode().unwrap()).await.unwrap();
+            recipient
+                .send(
+                    &SfuPacket {
+                        kind: SfuPacketKind::Keepalive,
+                        sender_tag: 2,
+                        ..registration
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let media = SfuPacket {
+                kind: SfuPacketKind::RelayMedia,
+                payload: b"process media",
+                ..registration
+            }
+            .encode()
+            .unwrap();
+            let mut buffer = [0; 2048];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    sender.send(&media).await.unwrap();
+                    if let Ok(received) =
+                        tokio::time::timeout(Duration::from_millis(50), recipient.recv(&mut buffer))
+                            .await
+                    {
+                        let length = received.unwrap();
+                        assert_eq!(&buffer[..length], media.as_slice());
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("configured process relay forwards UDP");
+        }
+        drop(process);
+    }
 }
 
 #[tokio::test]

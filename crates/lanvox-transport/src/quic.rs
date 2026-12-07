@@ -14,7 +14,10 @@ use tokio::task::JoinHandle;
 
 use crate::socket::{DatagramIo, UDP_MTU};
 use crate::tls::{self, CertificateFingerprint, QuicIdentity};
-use crate::{NackTracker, PacketRetransmitCache, PrioritySendQueue};
+use crate::{
+    MediaRecoveryChannel, PrioritySendQueue, QueuedMediaPacket, RecoveryTelemetry,
+    RETRANSMIT_HISTORY,
+};
 
 const CONTROL_LIMIT: usize = 64 * 1024;
 const QUEUE_LIMIT: usize = 1024;
@@ -191,8 +194,7 @@ pub struct QuicPeerSession {
     control_receive: Mutex<mpsc::Receiver<Result<SignalingMessage, TransportError>>>,
     media: Arc<StdMutex<MediaQueue>>,
     media_ready: Arc<Notify>,
-    history: Arc<StdMutex<PacketRetransmitCache>>,
-    nacks: StdMutex<NackTracker>,
+    recovery: Arc<StdMutex<MediaRecoveryChannel>>,
     pings: Pings,
     ping_seq: AtomicU64,
     measured_rtt: Arc<StdMutex<Option<Duration>>>,
@@ -273,12 +275,12 @@ impl QuicPeerSession {
         };
         let media = Arc::new(StdMutex::new(MediaQueue::default()));
         let media_ready = Arc::new(Notify::new());
-        let history = Arc::new(StdMutex::new(PacketRetransmitCache::default()));
+        let recovery = Arc::new(StdMutex::new(MediaRecoveryChannel::default()));
         let sender = {
             let connection = connection.clone();
             let media = media.clone();
             let ready = media_ready.clone();
-            let history = history.clone();
+            let recovery = recovery.clone();
             tokio::spawn(async move {
                 loop {
                     ready.notified().await;
@@ -287,23 +289,42 @@ impl QuicPeerSession {
                             let mut queue = media.lock().unwrap();
                             // Keep the selected packet counted until accepted,
                             // reserving its slot if congestion causes reselection.
-                            queue.queue.pop_next()
+                            queue.queue.pop_packet()
                         };
-                        let Some((header, payload)) = packet else {
+                        let Some(packet) = packet else {
                             break;
                         };
+                        let QueuedMediaPacket {
+                            header,
+                            payload,
+                            retransmit_of,
+                        } = &packet;
+                        let deadline = retransmit_of.map(|sent_at| sent_at + RETRANSMIT_HISTORY);
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            media.lock().unwrap().len -= 1;
+                            recovery.lock().unwrap().record_expired_drop();
+                            continue;
+                        }
                         let mut wire = BytesMut::with_capacity(MEDIA_HEADER_LEN + payload.len());
                         wire.extend_from_slice(&header.encode());
-                        wire.extend_from_slice(&payload);
-                        // Only this worker can send media, and every packet comes
-                        // from pop_next: Voice > Feedback > GameAudio > Video.
+                        wire.extend_from_slice(payload);
+                        // Only this worker can send media. Reselect when a voice
+                        // enqueue interrupts an unsent/congested video packet.
+                        let expired = async {
+                            match deadline {
+                                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        };
                         let result = tokio::select! {
                             biased;
                             _ = ready.notified() => {
-                                // SendDatagram is cancellation-safe while pending:
-                                // no packet was submitted. A newly queued voice
-                                // packet must preempt an unsent, blocked video.
-                                media.lock().unwrap().queue.push_front(header, payload);
+                                media.lock().unwrap().queue.push_packet_front(packet);
+                                continue;
+                            }
+                            _ = expired => {
+                                media.lock().unwrap().len -= 1;
+                                recovery.lock().unwrap().record_expired_drop();
                                 continue;
                             }
                             result = connection.send_datagram_wait(wire.freeze()) => result,
@@ -314,10 +335,12 @@ impl QuicPeerSession {
                             return;
                         }
                         media.lock().unwrap().len -= 1;
-                        history
-                            .lock()
-                            .unwrap()
-                            .insert(header, payload, Instant::now());
+                        let mut recovery = recovery.lock().unwrap();
+                        if packet.retransmit_of.is_some() {
+                            recovery.record_retransmit_sent();
+                        } else {
+                            recovery.record_sent(packet.header, packet.payload, Instant::now());
+                        }
                     }
                 }
             })
@@ -328,8 +351,7 @@ impl QuicPeerSession {
             control_receive: Mutex::new(control_receive),
             media,
             media_ready,
-            history,
-            nacks: StdMutex::new(NackTracker::default()),
+            recovery,
             pings,
             ping_seq: AtomicU64::new(0),
             measured_rtt,
@@ -467,34 +489,60 @@ impl QuicPeerSession {
             .map_err(|e| TransportError::Protocol(e.to_string()))?;
         let payload = packet.slice(MEDIA_HEADER_LEN..);
         validate_media(&header, &payload)?;
-        self.nacks
+        self.recovery
             .lock()
             .unwrap()
-            .observe(header.stream_id, header.packet_seq, Instant::now());
+            .observe(&header, Instant::now());
         Ok((header, payload))
     }
 
     pub fn nacks_due(&self) -> Vec<(u8, u16)> {
-        self.nacks
+        self.recovery
             .lock()
             .unwrap()
             .nacks_due(Instant::now(), self.connection.rtt())
     }
 
-    /// Enqueue a retransmission through the SAME priority queue. False means the
-    /// requested packet is no longer in the 150ms send history.
+    pub fn recovery_telemetry(&self) -> RecoveryTelemetry {
+        self.recovery.lock().unwrap().telemetry()
+    }
+
+    /// Enqueue a video retransmission through the SAME priority queue. False means
+    /// the sequence is unknown/expired or belongs to voice (which never NACKs).
     pub fn retransmit(&self, stream_id: u8, seq: u16) -> Result<bool, TransportError> {
-        let packet = self
-            .history
+        Ok(self.retransmit_nacks(&[(stream_id, seq)])? != 0)
+    }
+
+    /// Deduplicate one feedback list and atomically queue its available video
+    /// packets. Overflow is explicit; originals and repairs are never evicted.
+    pub fn retransmit_nacks(&self, nacks: &[(u8, u16)]) -> Result<usize, TransportError> {
+        if self.connection.close_reason().is_some() {
+            return Err(TransportError::Closed);
+        }
+        let packets = self
+            .recovery
             .lock()
             .unwrap()
-            .get(stream_id, seq, Instant::now());
-        if let Some(packet) = packet {
-            self.enqueue_media(packet.header, packet.payload)?;
-            Ok(true)
-        } else {
-            Ok(false)
+            .select_retransmissions(nacks, Instant::now());
+        let count = packets.len();
+        if count == 0 {
+            return Ok(0);
         }
+        let mut queue = self.media.lock().unwrap();
+        if count > QUEUE_LIMIT.saturating_sub(queue.len) {
+            return Err(TransportError::QueueFull);
+        }
+        for packet in packets {
+            queue.queue.push_packet(QueuedMediaPacket {
+                header: packet.header,
+                payload: packet.payload,
+                retransmit_of: Some(packet.sent_at),
+            });
+            queue.len += 1;
+        }
+        drop(queue);
+        self.media_ready.notify_one();
+        Ok(count)
     }
 
     pub fn close(&self) {
@@ -688,10 +736,13 @@ mod tests {
             assert_eq!(bytes.as_ref(), payload);
         }
         // Recovery requests use the same QoS queue, not a bypass send path.
-        assert!(outgoing
+        assert!(!outgoing
             .retransmit(MediaPacketType::Voice as u8, 1)
             .unwrap());
-        assert_eq!(incoming.recv_media().await.unwrap().1.as_ref(), b"vox1");
+        assert!(outgoing
+            .retransmit(MediaPacketType::Video as u8, 1)
+            .unwrap());
+        assert_eq!(incoming.recv_media().await.unwrap().1.as_ref(), b"vid1");
         assert!(!outgoing.retransmit(255, 999).unwrap());
         incoming
             .enqueue_media(
@@ -752,6 +803,195 @@ mod tests {
         })
         .await
         .expect("real UDP integration deadline");
+    }
+
+    #[tokio::test]
+    async fn real_loopback_quic_prioritizes_voice_under_video_bursts_and_recovers_nacked_video() {
+        const VIDEO_BURST: u16 = 192;
+        const VOICE_BURST: u16 = 12;
+        const ROUNDS: u16 = 4;
+        const REPAIR_VOICE: u16 = 1000;
+
+        fn load_packet(kind: MediaPacketType, seq: u16) -> (MediaPacketHeader, Bytes) {
+            let payload =
+                Bytes::from(seq.to_be_bytes().repeat(if kind == MediaPacketType::Video {
+                    512
+                } else {
+                    12
+                }));
+            let mut header = header(kind, seq);
+            header.stream_id = if kind == MediaPacketType::Voice {
+                crate::VOICE_STREAM_ID
+            } else {
+                2
+            };
+            header.frame_id = u32::from(seq) + 100;
+            header.timestamp = u32::from(seq) * 3000;
+            header.flags = MediaFlags::new(MediaFlags::END_OF_FRAME);
+            header.payload_len = payload.len() as u16;
+            (header, payload)
+        }
+
+        timeout(Duration::from_secs(20), async {
+            let alice = QuicIdentity::generate().unwrap();
+            let bob = QuicIdentity::generate().unwrap();
+            let a = QuicMediaEndpoint::bind_udp(
+                "127.0.0.1:0".parse().unwrap(),
+                &alice,
+                vec![bob.fingerprint()],
+            )
+            .await
+            .unwrap();
+            let b = QuicMediaEndpoint::bind_udp(
+                "127.0.0.1:0".parse().unwrap(),
+                &bob,
+                vec![alice.fingerprint()],
+            )
+            .await
+            .unwrap();
+            let (outgoing, incoming) = tokio::join!(a.connect(b.local_addr().unwrap()), b.accept());
+            let outgoing = outgoing.unwrap();
+            let incoming = incoming.unwrap();
+
+            // 768 x 1024-byte video payloads, sharing the real QUIC send path with
+            // 49 voice packets. Each burst starts with video and appends voice LAST.
+            // Atomic enqueue makes the queued-priority assertion deterministic;
+            // already-submitted QUIC/UDP datagrams are deliberately not preempted.
+            for round in 0..ROUNDS {
+                let mut burst: Vec<_> = (0..VIDEO_BURST)
+                    .map(|seq| load_packet(MediaPacketType::Video, round * VIDEO_BURST + seq))
+                    .collect();
+                burst.extend((0..VOICE_BURST).map(|seq| {
+                    load_packet(MediaPacketType::Voice, (round * VOICE_BURST + seq) * 2)
+                }));
+                outgoing.enqueue_media_batch(burst).unwrap();
+                for seq in 0..VOICE_BURST {
+                    assert_eq!(
+                        incoming.recv_media().await.unwrap(),
+                        load_packet(MediaPacketType::Voice, (round * VOICE_BURST + seq) * 2),
+                        "queued voice must precede every video burst"
+                    );
+                }
+                if round != 0 {
+                    for seq in 0..VIDEO_BURST {
+                        assert_eq!(
+                            incoming.recv_media().await.unwrap(),
+                            load_packet(MediaPacketType::Video, round * VIDEO_BURST + seq)
+                        );
+                    }
+                    continue;
+                }
+                assert_eq!(
+                    incoming.recv_media().await.unwrap(),
+                    load_packet(MediaPacketType::Video, 0)
+                );
+                // Deterministic loss injection at decrypted media ingress, BEFORE
+                // the recovery tracker. All media still traverses real loopback
+                // UDP + mutually pinned QUIC; no fabricated packet/history entry.
+                let lost = incoming.connection.read_datagram().await.unwrap();
+                assert_eq!(
+                    MediaPacketHeader::decode(&lost).unwrap(),
+                    load_packet(MediaPacketType::Video, 1).0
+                );
+                assert_eq!(
+                    &lost[MEDIA_HEADER_LEN..],
+                    load_packet(MediaPacketType::Video, 1).1.as_ref()
+                );
+                drop(lost);
+                assert_eq!(
+                    incoming.recv_media().await.unwrap(),
+                    load_packet(MediaPacketType::Video, 2)
+                );
+
+                let feedback = async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let nacks = incoming.nacks_due();
+                    assert_eq!(nacks, vec![(2, 1)]);
+                    assert!(
+                        incoming.nacks_due().is_empty(),
+                        "no duplicate NACK before the retry interval"
+                    );
+                    let mut payload = Vec::new();
+                    ciborium::into_writer(&nacks, &mut payload).unwrap();
+                    let mut feedback = header(MediaPacketType::Feedback, 0);
+                    feedback.payload_len = payload.len() as u16;
+                    incoming
+                        .enqueue_media(feedback, Bytes::from(payload))
+                        .unwrap();
+                    let (received, payload) = outgoing.recv_media().await.unwrap();
+                    assert_eq!(received.packet_type, MediaPacketType::Feedback);
+                    let decoded: Vec<(u8, u16)> = ciborium::from_reader(payload.as_ref()).unwrap();
+                    // Even duplicated wire requests select only one repair.
+                    let duplicated = [decoded.as_slice(), decoded.as_slice()].concat();
+                    assert_eq!(outgoing.retransmit_nacks(&duplicated).unwrap(), 1);
+                    let (voice, payload) = load_packet(MediaPacketType::Voice, REPAIR_VOICE);
+                    outgoing.enqueue_media(voice, payload).unwrap();
+                };
+                let receive = async {
+                    let mut next_original = 3;
+                    let mut voice_seen = false;
+                    let mut repaired = false;
+                    for _ in 0..(VIDEO_BURST - 3 + 2) {
+                        let (received, payload) = incoming.recv_media().await.unwrap();
+                        if received.packet_type == MediaPacketType::Voice {
+                            assert!(!voice_seen);
+                            assert_eq!(
+                                (received, payload),
+                                load_packet(MediaPacketType::Voice, REPAIR_VOICE)
+                            );
+                            voice_seen = true;
+                        } else if received.packet_seq == 1 {
+                            assert!(voice_seen, "voice must also preempt a queued video repair");
+                            assert!(!repaired);
+                            assert_eq!(
+                                (received, payload),
+                                load_packet(MediaPacketType::Video, 1),
+                                "NACK repair preserves the entire header and payload"
+                            );
+                            repaired = true;
+                        } else {
+                            assert_eq!(
+                                (received, payload),
+                                load_packet(MediaPacketType::Video, next_original)
+                            );
+                            next_original += 1;
+                        }
+                    }
+                    assert_eq!(next_original, VIDEO_BURST);
+                    assert!(voice_seen && repaired);
+                };
+                tokio::join!(feedback, receive);
+            }
+            assert!(
+                incoming.nacks_due().is_empty(),
+                "no voice NACKs despite deliberate voice sequence gaps"
+            );
+            assert_eq!(
+                incoming.recovery_telemetry(),
+                RecoveryTelemetry {
+                    nacks_sent: 1,
+                    retransmits_recovered: 1,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                outgoing.recovery_telemetry(),
+                RecoveryTelemetry {
+                    retransmits_sent: 1,
+                    ..Default::default()
+                }
+            );
+            assert!(!outgoing.retransmit(crate::VOICE_STREAM_ID, 0).unwrap());
+            assert!(!outgoing.retransmit(2, u16::MAX).unwrap());
+            assert_eq!(outgoing.recovery_telemetry().expired_drops, 1);
+            outgoing.close();
+            incoming.close();
+            a.close();
+            b.close();
+            tokio::join!(a.wait_idle(), b.wait_idle());
+        })
+        .await
+        .expect("heavy real-loopback QoS and NACK recovery deadline");
     }
 
     #[tokio::test]

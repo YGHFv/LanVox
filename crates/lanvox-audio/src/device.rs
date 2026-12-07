@@ -2,7 +2,10 @@
 //! Stream ownership stays on one dedicated OS thread (CPAL Stream is !Send on
 //! some platforms). Callbacks only convert/resample samples and touch queues.
 
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 use std::thread::{self, JoinHandle};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -21,10 +24,37 @@ pub struct AudioDeviceInfo {
     pub is_input: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioDeviceSelection {
     pub input_device_id: Option<String>,
     pub output_device_id: Option<String>,
+}
+
+impl AudioDeviceSelection {
+    // Reject impossible IDs before touching a native host or opening default
+    // devices. IDs must come from list_audio_devices, not arbitrary device names.
+    fn validate(&self) -> Result<(), AudioError> {
+        for (id, direction) in [
+            (self.input_device_id.as_deref(), "input"),
+            (self.output_device_id.as_deref(), "output"),
+        ] {
+            if let Some(id) = id {
+                let valid = id
+                    .strip_prefix(direction)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .and_then(|rest| rest.split_once(':'))
+                    .is_some_and(|(index, name)| {
+                        index.parse::<usize>().is_ok() && !name.is_empty()
+                    });
+                if !valid {
+                    return Err(AudioError::Device(format!(
+                        "selected device no longer exists: {id}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn device_id(index: usize, name: &str, input: bool) -> String {
@@ -251,6 +281,7 @@ fn input_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     channels: AudioChannels,
+    active: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample,
@@ -263,6 +294,9 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _| {
+                if !active.load(Ordering::Acquire) {
+                    return;
+                }
                 for frame in data.chunks_exact(count) {
                     let sample =
                         frame.iter().map(|&x| f32::from_sample(x)).sum::<f32>() / count as f32;
@@ -279,6 +313,7 @@ fn output_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     channels: AudioChannels,
+    active: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
@@ -291,6 +326,10 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
+                if !active.load(Ordering::Acquire) {
+                    data.fill(T::from_sample(0.0));
+                    return;
+                }
                 if channels.controls().is_deafened() {
                     while channels.try_playback().is_some() {}
                     cursor = OutputCursor::default();
@@ -313,6 +352,7 @@ fn build_stream(
     config: cpal::SupportedStreamConfig,
     channels: AudioChannels,
     input: bool,
+    active: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, AudioError> {
     let format = config.sample_format();
     let config = config.config();
@@ -324,9 +364,9 @@ fn build_stream(
     macro_rules! build {
         ($ty:ty) => {
             if input {
-                input_stream::<$ty>(device, &config, channels)
+                input_stream::<$ty>(device, &config, channels, active)
             } else {
-                output_stream::<$ty>(device, &config, channels)
+                output_stream::<$ty>(device, &config, channels, active)
             }
         };
     }
@@ -350,6 +390,7 @@ fn build_stream(
 pub struct DeviceAudioStream {
     stop: Option<mpsc::Sender<()>>,
     owner: Option<JoinHandle<()>>,
+    active: Arc<AtomicBool>,
 }
 
 impl DeviceAudioStream {
@@ -357,6 +398,21 @@ impl DeviceAudioStream {
         channels: AudioChannels,
         selection: AudioDeviceSelection,
     ) -> Result<Self, AudioError> {
+        let stream = Self::prepare(channels, selection)?;
+        stream.activate();
+        Ok(stream)
+    }
+
+    /// Build and start native streams behind an inactive callback gate. Until
+    /// activate(), capture is ignored and playback is silent without consuming
+    /// pipeline queues. This allows failure-safe handoff from an existing pair.
+    pub(crate) fn prepare(
+        channels: AudioChannels,
+        selection: AudioDeviceSelection,
+    ) -> Result<Self, AudioError> {
+        selection.validate()?;
+        let active = Arc::new(AtomicBool::new(false));
+        let callback_active = active.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (stop, stopped) = mpsc::channel();
         let owner = thread::Builder::new()
@@ -369,8 +425,15 @@ impl DeviceAudioStream {
                         select_device(&host, selection.output_device_id.as_deref(), false)?;
                     let input_config = stream_config(&input, true)?;
                     let output_config = stream_config(&output, false)?;
-                    let capture = build_stream(&input, input_config, channels.clone(), true)?;
-                    let playback = build_stream(&output, output_config, channels, false)?;
+                    let capture = build_stream(
+                        &input,
+                        input_config,
+                        channels.clone(),
+                        true,
+                        callback_active.clone(),
+                    )?;
+                    let playback =
+                        build_stream(&output, output_config, channels, false, callback_active)?;
                     capture.play().map_err(device_error)?;
                     playback.play().map_err(device_error)?;
                     Ok((capture, playback))
@@ -390,6 +453,7 @@ impl DeviceAudioStream {
             Ok(Ok(())) => Ok(Self {
                 stop: Some(stop),
                 owner: Some(owner),
+                active,
             }),
             Ok(Err(error)) => {
                 let _ = owner.join();
@@ -402,7 +466,22 @@ impl DeviceAudioStream {
         }
     }
 
+    pub(crate) fn activate(&self) {
+        self.active.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn virtual_stream(active: Arc<AtomicBool>) -> Self {
+        // Exercises runtime ownership and handoff without opening native devices.
+        Self {
+            stop: None,
+            owner: None,
+            active,
+        }
+    }
+
     pub fn stop(&mut self) {
+        self.active.store(false, Ordering::Release);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }

@@ -120,6 +120,7 @@ impl DatagramIo {
                 loop {
                     // Notify retains a permit when enqueue races the empty check.
                     ready.notified().await;
+                    let mut burst = 0;
                     loop {
                         let packet = {
                             let mut queues = queues.lock().unwrap();
@@ -133,7 +134,17 @@ impl DatagramIo {
                             break;
                         };
                         match socket.send_to(&packet.data, packet.address).await {
-                            Ok(n) if n == packet.data.len() => {}
+                            Ok(n) if n == packet.data.len() => {
+                                burst += 1;
+                                if burst == 16 {
+                                    // UDP send_to can stay immediately ready on
+                                    // loopback. Don't monopolize a current-thread
+                                    // runtime and overflow the peer's OS receive
+                                    // buffer before its QUIC reader can run.
+                                    tokio::task::yield_now().await;
+                                    burst = 0;
+                                }
+                            }
                             Ok(_) => {
                                 queues.lock().unwrap().fail(io::Error::new(
                                     io::ErrorKind::WriteZero,

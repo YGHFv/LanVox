@@ -3,6 +3,7 @@ pub mod adapters;
 mod easytier;
 #[cfg(feature = "easytier-core")]
 mod easytier_datagram;
+pub mod tailscale;
 #[cfg(feature = "easytier-core")]
 pub use easytier_datagram::OVERLAY_DATAGRAM_MTU;
 

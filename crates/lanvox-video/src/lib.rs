@@ -1,20 +1,29 @@
-//! Screen-share discovery, packetization, and congestion-control foundations.
-//! Capture and encoding engines are deliberately separate from these utilities.
+//! Live, bounded screen capture, lossless screen coding, and media packetization.
+//! Hardware encoders can replace the software codec through the codec traits.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod capture;
+pub mod codec;
+pub mod frame_capture;
 pub mod pacing;
 pub mod packetizer;
 pub mod probe;
+pub mod session;
 
 pub use capture::{list_capture_sources, CaptureSourceDescriptor, CaptureSourceKind};
+pub use codec::{LanVoxScreenCodec, VideoDecoder, VideoEncoder, MAX_SCREEN_CODEC_PAYLOAD_BYTES};
+pub use frame_capture::{
+    resize_rgba_to_fit, CapturedFrame, FrameCapturer, SyntheticCapturer, WindowsFrameCapturer,
+    MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS,
+};
 pub use pacing::{BitrateController, BitrateDecision, FramePacer};
 pub use packetizer::{
     EncodedVideoFrame, VideoDepacketizer, VideoDepacketizerConfig, VideoPacket, VideoPacketizer,
     DEFAULT_VIDEO_MAX_PAYLOAD_BYTES, MAX_IN_FLIGHT_VIDEO_FRAMES,
 };
 pub use probe::{probe_video_capabilities, VideoCapabilities};
+pub use session::{ScreenSharePipeline, VideoTelemetry};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -29,6 +38,16 @@ pub enum VideoError {
     InvalidConfig(&'static str),
     #[error("invalid video packet: {0}")]
     InvalidPacket(&'static str),
+    #[error("invalid RGBA frame: {0}")]
+    InvalidFrame(&'static str),
+    #[error("invalid encoded video frame: {0}")]
+    InvalidEncodedFrame(&'static str),
+    #[error("a video keyframe is required to recover the decoder reference")]
+    KeyframeRequired,
+    #[error("screen capture failed: {0}")]
+    CaptureFailed(String),
+    #[error("Windows screen capture is unavailable on this platform")]
+    UnsupportedPlatform,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +55,8 @@ pub enum VideoCodec {
     Av1,
     Hevc,
     H264,
+    /// LanVox's versioned, lossless RGBA tile codec; never H.264/HEVC/AV1 bytes.
+    LanVoxScreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,9 +70,9 @@ pub enum HardwareEncoderBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureSource {
-    /// 优先：按游戏窗口 HWND 使用 WGC 采集
+    /// Native HWND; the baseline capturer uses GDI (future backends may use WGC).
     Window { hwnd: u64, title: String },
-    /// 兜底：整块显示器使用 DXGI Desktop Duplication 采集
+    /// DXGI adapter/output identity, resolved to desktop bounds for GDI capture.
     Monitor {
         adapter_index: u32,
         output_index: u32,
@@ -76,7 +97,12 @@ pub struct VideoEncoderConfig {
 impl Default for VideoEncoderConfig {
     fn default() -> Self {
         Self {
-            preferred_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            preferred_codecs: vec![
+                VideoCodec::Av1,
+                VideoCodec::Hevc,
+                VideoCodec::H264,
+                VideoCodec::LanVoxScreen,
+            ],
             width: 1920,
             height: 1080,
             target_fps: 60,

@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use lanvox_core::{
     AudioDeviceInfo, AudioTelemetry, LanVoxEngine, MediaTopology, NoiseSuppressionMode,
@@ -6,7 +9,11 @@ use lanvox_core::{
 };
 use lanvox_net::TunnelPrivilegeMode;
 use lanvox_proto::NetworkMode;
-use serde::Serialize;
+use lanvox_video::{
+    resize_rgba_to_fit, CaptureSourceDescriptor, CapturedFrame, FrameCapturer, ScreenSharePipeline,
+    VideoCodec, VideoEncoderConfig, VideoTelemetry, WindowsFrameCapturer,
+};
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,8 +138,199 @@ fn get_platform_info() -> PlatformInfoDto {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VideoPreviewFrameDto {
+    width: u32,
+    height: u32,
+    timestamp_us: u64,
+    rgba_base64: String,
+}
+
+/// Standard RFC 4648 alphabet and padding, without a dependency or line wrapping.
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or_default();
+        let third = chunk.get(2).copied().unwrap_or_default();
+        encoded.push(char::from(ALPHABET[usize::from(first >> 2)]));
+        encoded.push(char::from(
+            ALPHABET[usize::from(((first & 3) << 4) | (second >> 4))],
+        ));
+        encoded.push(if chunk.len() > 1 {
+            char::from(ALPHABET[usize::from(((second & 15) << 2) | (third >> 6))])
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            char::from(ALPHABET[usize::from(third & 63)])
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+fn screen_share_encoder_config(
+    max_width: u16,
+    max_height: u16,
+    target_fps: u8,
+) -> VideoEncoderConfig {
+    VideoEncoderConfig {
+        preferred_codecs: vec![VideoCodec::LanVoxScreen],
+        width: max_width.clamp(160, 1920),
+        height: max_height.clamp(90, 1080),
+        target_fps: target_fps.clamp(1, 60),
+        max_bitrate_kbps: 8_000,
+        max_b_frames: 0,
+        intra_refresh: true,
+        hdr_to_sdr_tonemap: false,
+    }
+}
+
+struct ScreenShareWorkerState {
+    pipeline: ScreenSharePipeline,
+    // Cache only the fitted frame. IPC clones the Arc and encodes outside locks.
+    preview: Option<Arc<CapturedFrame>>,
+}
+
+struct ScreenShareSession {
+    shared: Arc<Mutex<ScreenShareWorkerState>>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ScreenShareSession {
+    fn start(pipeline: ScreenSharePipeline) -> Result<(Self, VideoTelemetry), String> {
+        let initial_telemetry = pipeline.telemetry();
+        let mut session = Self {
+            shared: Arc::new(Mutex::new(ScreenShareWorkerState {
+                pipeline,
+                preview: None,
+            })),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        let shared = Arc::clone(&session.shared);
+        let stop_flag = Arc::clone(&session.stop_flag);
+        session.worker = Some(
+            thread::Builder::new()
+                .name("lanvox-screen-share".into())
+                .spawn(move || {
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let delay = {
+                            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            // Errors are retained by the pipeline's telemetry. Do not
+                            // retain outbound packet batches in this local preview worker.
+                            if matches!(shared.pipeline.poll_outbound(), Ok(Some(_))) {
+                                shared.preview = shared
+                                    .pipeline
+                                    .latest_preview_frame()
+                                    .and_then(|frame| resize_rgba_to_fit(frame, 640, 360).ok())
+                                    .map(Arc::new);
+                            }
+                            shared
+                                .pipeline
+                                .time_until_next_frame(Instant::now())
+                                .min(Duration::from_millis(50))
+                        };
+                        // Never hold a mutex while waiting. Unpark makes stop
+                        // immediate even at 1 FPS; the cap also bounds idle waits.
+                        thread::park_timeout(delay);
+                    }
+                })
+                .map_err(|e| e.to_string())?,
+        );
+        Ok((session, initial_telemetry))
+    }
+
+    fn telemetry(&self) -> VideoTelemetry {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pipeline
+            .telemetry()
+    }
+
+    fn preview(&self) -> Option<Arc<CapturedFrame>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preview
+            .clone()
+    }
+
+    fn stop(&mut self) -> VideoTelemetry {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        // Join without holding shared: an in-flight capture must finish first.
+        let panicked = self.worker.take().is_some_and(|worker| {
+            worker.thread().unpark();
+            worker.join().is_err()
+        });
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.pipeline.stop();
+        shared.preview = None;
+        let mut telemetry = shared.pipeline.telemetry();
+        if panicked {
+            telemetry.last_error = Some("screen-share worker panicked".into());
+        }
+        telemetry
+    }
+}
+
+impl Drop for ScreenShareSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Default)]
+struct ScreenShareManager {
+    session: Option<ScreenShareSession>,
+}
+
+impl ScreenShareManager {
+    /// Shared production/test injection point; always joins the previous worker.
+    fn start_with_capturer(
+        &mut self,
+        descriptor: &CaptureSourceDescriptor,
+        capturer: Box<dyn FrameCapturer>,
+        config: VideoEncoderConfig,
+    ) -> Result<VideoTelemetry, String> {
+        self.stop();
+        let mut pipeline =
+            ScreenSharePipeline::new(capturer, config, 2).map_err(|e| e.to_string())?;
+        pipeline.set_source(descriptor);
+        pipeline.start();
+        let (session, telemetry) = ScreenShareSession::start(pipeline)?;
+        self.session = Some(session);
+        Ok(telemetry)
+    }
+
+    fn stop(&mut self) -> VideoTelemetry {
+        self.session
+            .take()
+            .map(|mut session| session.stop())
+            .unwrap_or_default()
+    }
+
+    fn telemetry(&self) -> VideoTelemetry {
+        self.session
+            .as_ref()
+            .map(ScreenShareSession::telemetry)
+            .unwrap_or_default()
+    }
+
+    fn preview(&self) -> Option<Arc<CapturedFrame>> {
+        self.session.as_ref().and_then(ScreenShareSession::preview)
+    }
+}
+
+#[derive(Default)]
 struct AppState {
     engine: Arc<LanVoxEngine>,
+    screen_share: Mutex<ScreenShareManager>,
 }
 
 fn normalize_audio_device_id(device_id: Option<String>) -> Option<String> {
@@ -140,6 +338,59 @@ fn normalize_audio_device_id(device_id: Option<String>) -> Option<String> {
 }
 
 impl AppState {
+    fn start_screen_share(
+        &self,
+        source_id: &str,
+        max_width: u16,
+        max_height: u16,
+        target_fps: u8,
+    ) -> Result<VideoTelemetry, String> {
+        // Serialize the whole replacement, including lookup/capturer failures,
+        // so concurrent starts cannot leave an older worker running.
+        let mut manager = self.screen_share.lock().unwrap_or_else(|e| e.into_inner());
+        manager.stop();
+        let descriptor = lanvox_video::list_capture_sources()
+            .into_iter()
+            .find(|source| source.id == source_id)
+            .ok_or_else(|| format!("capture source not found: {source_id}"))?;
+        let config = screen_share_encoder_config(max_width, max_height, target_fps);
+        let capturer = WindowsFrameCapturer::new(
+            descriptor.source.clone(),
+            u32::from(config.width),
+            u32::from(config.height),
+        )
+        .map_err(|e| e.to_string())?;
+        manager.start_with_capturer(&descriptor, Box::new(capturer), config)
+    }
+
+    fn stop_screen_share(&self) -> VideoTelemetry {
+        self.screen_share
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop()
+    }
+
+    fn get_video_telemetry(&self) -> VideoTelemetry {
+        self.screen_share
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .telemetry()
+    }
+
+    fn get_video_preview_frame(&self) -> Option<VideoPreviewFrameDto> {
+        let frame = self
+            .screen_share
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preview()?;
+        Some(VideoPreviewFrameDto {
+            width: frame.width,
+            height: frame.height,
+            timestamp_us: frame.timestamp_us,
+            rgba_base64: encode_base64(&frame.rgba),
+        })
+    }
+
     fn set_audio_dsp_options(&self, agc_enabled: bool, dtx_enabled: bool) {
         self.engine
             .set_audio_dsp_options(agc_enabled, dtx_enabled);
@@ -270,6 +521,32 @@ fn get_audio_telemetry(state: State<'_, AppState>) -> AudioTelemetry {
     state.engine.audio_telemetry()
 }
 
+#[tauri::command]
+fn start_screen_share(
+    state: State<'_, AppState>,
+    source_id: String,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u8,
+) -> Result<VideoTelemetry, String> {
+    state.start_screen_share(&source_id, max_width, max_height, target_fps)
+}
+
+#[tauri::command]
+fn stop_screen_share(state: State<'_, AppState>) -> VideoTelemetry {
+    state.stop_screen_share()
+}
+
+#[tauri::command]
+fn get_video_telemetry(state: State<'_, AppState>) -> VideoTelemetry {
+    state.get_video_telemetry()
+}
+
+#[tauri::command]
+fn get_video_preview_frame(state: State<'_, AppState>) -> Option<VideoPreviewFrameDto> {
+    state.get_video_preview_frame()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(LanVoxEngine::default());
@@ -277,6 +554,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             engine: engine.clone(),
+            screen_share: Mutex::default(),
         })
         .setup(move |app| {
             let handle = app.app_handle().clone();
@@ -310,14 +588,354 @@ pub fn run() {
             set_input_gain,
             set_peer_volume,
             get_audio_telemetry,
+            start_screen_share,
+            stop_screen_share,
+            get_video_telemetry,
+            get_video_preview_frame,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running LanVox desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building LanVox desktop application")
+        .run(|app, event| {
+            // Tauri exits the process directly, bypassing managed-state Drop.
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<AppState>().stop_screen_share();
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lanvox_video::{CaptureSource, CaptureSourceKind, SyntheticCapturer, VideoError};
+    use std::sync::mpsc;
+
+    fn decode_test_base64(encoded: &str) -> Vec<u8> {
+        fn digit(byte: u8) -> u8 {
+            match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => 0,
+                _ => panic!("invalid base64 digit"),
+            }
+        }
+        assert_eq!(encoded.len() % 4, 0);
+        let mut decoded = Vec::new();
+        for chunk in encoded.as_bytes().chunks_exact(4) {
+            let (a, b, c, d) = (
+                digit(chunk[0]),
+                digit(chunk[1]),
+                digit(chunk[2]),
+                digit(chunk[3]),
+            );
+            decoded.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                decoded.push((b << 4) | (c >> 2));
+            }
+            if chunk[3] != b'=' {
+                decoded.push((c << 6) | d);
+            }
+        }
+        decoded
+    }
+
+    struct ObservedSyntheticCapturer {
+        inner: SyntheticCapturer,
+        captured: mpsc::SyncSender<String>,
+        dropped: mpsc::Sender<()>,
+    }
+
+    impl FrameCapturer for ObservedSyntheticCapturer {
+        fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+            let frame = self.inner.capture_frame()?;
+            // Nonblocking and bounded: teardown never depends on the receiver.
+            let _ = self
+                .captured
+                .try_send(thread::current().name().unwrap_or_default().to_owned());
+            Ok(frame)
+        }
+    }
+
+    impl Drop for ObservedSyntheticCapturer {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(());
+        }
+    }
+
+    struct CaptureSignals {
+        captured: mpsc::Receiver<String>,
+        dropped: mpsc::Receiver<()>,
+    }
+
+    impl CaptureSignals {
+        fn wait_for_frame(&self) {
+            // Capture notifies while the pipeline lock is held. The subsequent
+            // IPC getter acquires that same lock after preview publication.
+            assert_eq!(
+                self.captured
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("synthetic worker captured a frame"),
+                "lanvox-screen-share"
+            );
+        }
+
+        fn assert_dropped(&self) {
+            self.dropped
+                .try_recv()
+                .expect("capturer released synchronously after worker join");
+        }
+    }
+
+    fn start_synthetic_share(
+        state: &AppState,
+        id: &str,
+        width: u16,
+        height: u16,
+        fps: u8,
+    ) -> (VideoTelemetry, CaptureSignals) {
+        let (captured_tx, captured_rx) = mpsc::sync_channel(1);
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let descriptor = CaptureSourceDescriptor {
+            id: id.into(),
+            title: "Synthetic screen".into(),
+            kind: CaptureSourceKind::Window,
+            width: u32::from(width),
+            height: u32::from(height),
+            is_primary: false,
+            source: CaptureSource::Window {
+                hwnd: 1,
+                title: "Synthetic screen".into(),
+            },
+        };
+        let capturer = ObservedSyntheticCapturer {
+            inner: SyntheticCapturer::new(u32::from(width), u32::from(height)).unwrap(),
+            captured: captured_tx,
+            dropped: dropped_tx,
+        };
+        let telemetry = state
+            .screen_share
+            .lock()
+            .unwrap()
+            .start_with_capturer(
+                &descriptor,
+                Box::new(capturer),
+                screen_share_encoder_config(width, height, fps),
+            )
+            .expect("start synthetic share");
+        (
+            telemetry,
+            CaptureSignals {
+                captured: captured_rx,
+                dropped: dropped_rx,
+            },
+        )
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors_and_standard_binary_alphabet() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xff], "/w=="),
+            (&[0xff, 0xee], "/+4="),
+            (&[0xfb, 0xff, 0xff], "+///"),
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(encode_base64(input), expected);
+            assert_eq!(decode_test_base64(expected), input);
+        }
+    }
+
+    #[test]
+    fn base64_round_trips_all_bytes_and_tail_lengths() {
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        for length in 0..=bytes.len() {
+            let encoded = encode_base64(&bytes[..length]);
+            assert_eq!(encoded.len(), length.div_ceil(3) * 4);
+            assert_eq!(decode_test_base64(&encoded), bytes[..length]);
+        }
+    }
+
+    #[test]
+    fn screen_share_config_clamps_limits_and_uses_screen_codec() {
+        for (width, height, fps, expected) in [
+            (0, 0, 0, (160, 90, 1)),
+            (159, 89, u8::MAX, (160, 90, 60)),
+            (160, 90, 1, (160, 90, 1)),
+            (800, 450, 30, (800, 450, 30)),
+            (1920, 1080, 60, (1920, 1080, 60)),
+            (u16::MAX, u16::MAX, u8::MAX, (1920, 1080, 60)),
+        ] {
+            let config = screen_share_encoder_config(width, height, fps);
+            assert_eq!((config.width, config.height, config.target_fps), expected);
+            assert_eq!(config.preferred_codecs, [VideoCodec::LanVoxScreen]);
+            assert_eq!(config.max_bitrate_kbps, 8_000);
+            assert_eq!(config.max_b_frames, 0);
+            assert!(config.intra_refresh);
+            assert!(!config.hdr_to_sdr_tonemap);
+        }
+    }
+
+    #[test]
+    fn video_preview_dto_serializes_and_deserializes_frontend_contract() {
+        let frame = VideoPreviewFrameDto {
+            width: 1,
+            height: 1,
+            timestamp_us: 123,
+            rgba_base64: encode_base64(&[0, 1, 2, 255]),
+        };
+        let expected = serde_json::json!({
+            "width": 1,
+            "height": 1,
+            "timestamp_us": 123,
+            "rgba_base64": "AAEC/w==",
+        });
+        assert_eq!(serde_json::to_value(frame.clone()).unwrap(), expected);
+        let restored: VideoPreviewFrameDto = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), expected);
+    }
+
+    #[test]
+    fn idle_screen_share_commands_return_defaults_and_no_preview() {
+        let state = AppState::default();
+        assert_eq!(state.get_video_telemetry(), VideoTelemetry::default());
+        assert!(state.get_video_preview_frame().is_none());
+        assert_eq!(state.stop_screen_share(), VideoTelemetry::default());
+    }
+
+    #[test]
+    fn synthetic_screen_share_lifecycle_captures_downscales_and_stops_cleanly() {
+        let state = AppState::default();
+        let (initial, signals) = start_synthetic_share(&state, "synthetic:lifecycle", 800, 450, 1);
+        assert!(initial.active);
+        assert_eq!(initial.source_id.as_deref(), Some("synthetic:lifecycle"));
+        assert_eq!(initial.source_title.as_deref(), Some("Synthetic screen"));
+        assert_eq!(initial.target_fps, 1);
+        assert_eq!(initial.encoded_frames, 0);
+        signals.wait_for_frame();
+
+        let telemetry = state.get_video_telemetry();
+        assert!(telemetry.active);
+        assert_eq!((telemetry.width, telemetry.height), (800, 450));
+        assert!(telemetry.encoded_frames >= 1);
+        assert!(telemetry.packets_sent > 0);
+        assert!(telemetry.keyframes_sent > 0);
+        assert!(telemetry.last_error.is_none());
+        let preview = state.get_video_preview_frame().expect("captured preview");
+        assert_eq!((preview.width, preview.height), (640, 360));
+        let rgba = decode_test_base64(&preview.rgba_base64);
+        assert_eq!(rgba.len(), (preview.width * preview.height * 4) as usize);
+        assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+
+        let stopped = state.stop_screen_share();
+        assert!(!stopped.active);
+        assert_eq!(stopped.source_id, initial.source_id);
+        assert!(stopped.encoded_frames >= telemetry.encoded_frames);
+        assert_eq!(stopped.actual_fps, 0.0);
+        assert_eq!(stopped.bitrate_kbps, 0);
+        signals.assert_dropped();
+        assert!(state.get_video_preview_frame().is_none());
+        assert_eq!(state.get_video_telemetry(), VideoTelemetry::default());
+        assert_eq!(state.stop_screen_share(), VideoTelemetry::default());
+    }
+
+    #[test]
+    fn replacing_screen_share_joins_previous_worker_and_clears_old_preview() {
+        let state = AppState::default();
+        let (_, first) = start_synthetic_share(&state, "synthetic:first", 800, 450, 1);
+        first.wait_for_frame();
+        let (_, second) = start_synthetic_share(&state, "synthetic:second", 160, 90, 1);
+        first.assert_dropped();
+        second.wait_for_frame();
+        assert_eq!(
+            state.get_video_telemetry().source_id.as_deref(),
+            Some("synthetic:second")
+        );
+        let preview = state.get_video_preview_frame().unwrap();
+        assert_eq!((preview.width, preview.height), (160, 90));
+        assert_eq!(decode_test_base64(&preview.rgba_base64).len(), 160 * 90 * 4);
+        state.stop_screen_share();
+        second.assert_dropped();
+    }
+
+    #[test]
+    fn missing_capture_source_stops_existing_worker_before_returning_error() {
+        let state = AppState::default();
+        let (_, signals) = start_synthetic_share(&state, "synthetic:old", 160, 90, 1);
+        signals.wait_for_frame();
+        assert_eq!(
+            state
+                .start_screen_share("missing:synthetic-source", 800, 450, 30)
+                .unwrap_err(),
+            "capture source not found: missing:synthetic-source"
+        );
+        signals.assert_dropped();
+        assert_eq!(state.get_video_telemetry(), VideoTelemetry::default());
+        assert!(state.get_video_preview_frame().is_none());
+    }
+
+    #[test]
+    fn dropping_app_state_joins_active_screen_share_worker() {
+        let state = AppState::default();
+        let (_, signals) = start_synthetic_share(&state, "synthetic:drop", 160, 90, 1);
+        signals.wait_for_frame();
+        drop(state);
+        signals.assert_dropped();
+    }
+
+    struct FailedCapturer(mpsc::SyncSender<()>);
+
+    impl FrameCapturer for FailedCapturer {
+        fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+            let _ = self.0.try_send(());
+            Err(VideoError::CaptureFailed("injected capture failure".into()))
+        }
+    }
+
+    #[test]
+    fn worker_reports_capture_errors_without_publishing_preview() {
+        let state = AppState::default();
+        let (captured_tx, captured_rx) = mpsc::sync_channel(1);
+        let descriptor = CaptureSourceDescriptor {
+            id: "synthetic:failure".into(),
+            title: "Failed screen".into(),
+            kind: CaptureSourceKind::Window,
+            width: 160,
+            height: 90,
+            is_primary: false,
+            source: CaptureSource::Window {
+                hwnd: 1,
+                title: "Failed screen".into(),
+            },
+        };
+        state
+            .screen_share
+            .lock()
+            .unwrap()
+            .start_with_capturer(
+                &descriptor,
+                Box::new(FailedCapturer(captured_tx)),
+                screen_share_encoder_config(160, 90, 1),
+            )
+            .unwrap();
+        captured_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let telemetry = state.get_video_telemetry();
+        assert_eq!(telemetry.encoded_frames, 0);
+        assert!(telemetry.dropped_frames >= 1);
+        assert_eq!(
+            telemetry.last_error.as_deref(),
+            Some("screen capture failed: injected capture failure")
+        );
+        assert!(state.get_video_preview_frame().is_none());
+        assert!(!state.stop_screen_share().active);
+    }
 
     #[test]
     fn audio_devices_serialize_frontend_contract() {
@@ -413,9 +1031,7 @@ mod tests {
 
     #[test]
     fn audio_device_selection_normalizes_defaults_and_preserves_ids() {
-        let state = AppState {
-            engine: Arc::new(LanVoxEngine::default()),
-        };
+        let state = AppState::default();
 
         state.select_audio_devices(Some("default".into()), Some(String::new()));
         assert_eq!(state.engine.selected_audio_devices(), (None, None));
@@ -438,9 +1054,7 @@ mod tests {
 
     #[test]
     fn audio_dsp_options_delegate_without_starting_a_room() {
-        let state = AppState {
-            engine: Arc::new(LanVoxEngine::default()),
-        };
+        let state = AppState::default();
         state.set_audio_dsp_options(false, false);
 
         let snapshot = state.engine.snapshot();
@@ -503,9 +1117,7 @@ mod tests {
     #[test]
     fn input_gain_clamps_and_delegates_without_starting_a_room() {
         // Use the same setter as the IPC command, without a Tauri app or network session.
-        let state = AppState {
-            engine: Arc::new(LanVoxEngine::default()),
-        };
+        let state = AppState::default();
         let before = state.engine.snapshot();
         for (requested, expected) in [
             (0, 0),
@@ -526,9 +1138,7 @@ mod tests {
 
     #[test]
     fn peer_volume_clamps_and_delegates_without_starting_a_room() {
-        let state = AppState {
-            engine: Arc::new(LanVoxEngine::default()),
-        };
+        let state = AppState::default();
         let before = state.engine.snapshot();
         for peer_id in ["peer-a", "peer-b"] {
             for (requested, expected) in [

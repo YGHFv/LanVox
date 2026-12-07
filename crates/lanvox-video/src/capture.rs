@@ -39,6 +39,16 @@ pub fn list_capture_sources() -> Vec<CaptureSourceDescriptor> {
     }
 }
 
+/// Resolve DXGI identities using the same mapping as discovery, including
+/// negative desktop origins. Re-resolved for every capture after topology changes.
+#[cfg(windows)]
+pub(crate) fn monitor_capture_bounds(
+    adapter_index: u32,
+    output_index: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    windows::monitor_bounds(adapter_index, output_index)
+}
+
 #[cfg(windows)]
 mod windows {
     use std::ffi::c_void;
@@ -190,6 +200,19 @@ mod windows {
         monitor: Hmonitor,
         adapter_index: u32,
         output_index: u32,
+        bounds: (i32, i32, u32, u32),
+    }
+
+    pub(super) fn monitor_bounds(
+        adapter_index: u32,
+        output_index: u32,
+    ) -> Option<(i32, i32, u32, u32)> {
+        monitor_outputs()
+            .into_iter()
+            .find(|output| {
+                output.adapter_index == adapter_index && output.output_index == output_index
+            })
+            .map(|output| output.bounds)
     }
 
     fn monitor_outputs() -> Vec<MonitorOutput> {
@@ -253,11 +276,19 @@ mod windows {
                     (output.vtable::<OutputVtable>().get_desc)(output.0.as_ptr(), &mut desc)
                 };
                 if result >= 0 && desc.attached_to_desktop != 0 && !desc.monitor.is_null() {
-                    outputs.push(MonitorOutput {
-                        monitor: desc.monitor,
-                        adapter_index,
-                        output_index,
-                    });
+                    if let Some((width, height)) = desc.desktop_coordinates.dimensions() {
+                        outputs.push(MonitorOutput {
+                            monitor: desc.monitor,
+                            adapter_index,
+                            output_index,
+                            bounds: (
+                                desc.desktop_coordinates.left,
+                                desc.desktop_coordinates.top,
+                                width,
+                                height,
+                            ),
+                        });
+                    }
                 }
             }
         }
