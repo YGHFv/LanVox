@@ -1,10 +1,13 @@
 pub mod adapters;
+#[cfg(feature = "easytier-core")]
+mod easytier;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use lanvox_proto::{NetworkMode, RoomTicket};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
@@ -23,29 +26,39 @@ pub enum NetError {
     Backend(String),
 }
 
-/// 虚拟网络运行级别：默认无 TUN 用户态，按需开启游戏局域网联机 TUN
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 虚拟网络运行级别：默认无 TUN 用户态，不安装网卡或修改宿主机路由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TunnelPrivilegeMode {
-    /// 默认：纯用户态协议栈，零管理员权限、零路由污染、零宿主机端口暴露
+    /// 普通用户权限运行；只开放显式配置的加密 overlay 监听端口。
+    #[default]
     UserspaceNoTun,
-    /// 可选：开启游戏局域网联机 TUN，并强制启用 WFP 端口白名单隔离
+    /// 保留给未来带防火墙隔离的 TUN 实现；当前用户态构建会拒绝此模式。
     GameLanTunWithFirewall,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalEndpoint {
     pub peer_id: String,
     pub virtual_addr: SocketAddr,
     pub mode: NetworkMode,
     pub privilege_mode: TunnelPrivilegeMode,
+    /// Actual bound overlay URLs. Replace a wildcard host with the host's reachable IP
+    /// before sharing with another machine (or with 127.0.0.1 for a local peer).
+    #[serde(default)]
+    pub listen_urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerNodeInfo {
     pub peer_id: String,
     pub virtual_addr: SocketAddr,
     pub is_direct_p2p: bool,
+    /// Measured direct-link RTT, or next-hop RTT for a relayed route; zero if unknown.
     pub rtt_ms: f32,
+    #[serde(default)]
+    pub route_cost: i32,
+    #[serde(default)]
+    pub next_hop_peer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +83,15 @@ pub trait NetworkAdapter: Send + Sync {
     async fn connect(&self, ticket: &RoomTicket) -> Result<LocalEndpoint, NetError>;
     async fn disconnect(&self) -> Result<(), NetError>;
     fn subscribe_peers(&self) -> broadcast::Receiver<PeerTopologyEvent>;
+    /// Cached endpoint, including DHCP/listener changes after connect.
+    async fn local_endpoint(&self) -> Option<LocalEndpoint> {
+        None
+    }
+    /// Authoritative cached peers for initial synchronization and broadcast-lag recovery.
+    /// Backends without snapshot support can retain the default and only emit events.
+    async fn peer_snapshot(&self) -> Option<Vec<PeerNodeInfo>> {
+        None
+    }
     async fn bind_datagram_socket(
         &self,
         local_port: u16,

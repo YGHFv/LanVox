@@ -12,7 +12,7 @@ pub enum MediaTopology {
     DockerSfu { sfu_addr: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopologyDecision {
     pub topology: MediaTopology,
     pub reason: String,
@@ -100,9 +100,7 @@ impl TopologyPlanner {
                 },
                 reason: format!(
                     "elected supernode {} (uplink={}kbps, rtt={:.1}ms)",
-                    relay.peer_id,
-                    relay.metrics.estimated_uplink_kbps,
-                    relay.metrics.rtt_ms
+                    relay.peer_id, relay.metrics.estimated_uplink_kbps, relay.metrics.rtt_ms
                 ),
             },
             None => TopologyDecision {

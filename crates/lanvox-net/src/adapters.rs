@@ -4,7 +4,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lanvox_proto::{NetworkMode, RoomTicket};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::broadcast;
+
+#[cfg(feature = "easytier-core")]
+pub use crate::easytier::EasyTierAdapter;
 use tracing::info;
 
 use crate::{
@@ -39,69 +42,23 @@ impl AsyncDatagramSocket for StdUdpDatagramSocket {
     }
 }
 
-/// 模式 A：EasyTier 嵌入式用户态适配器（默认无 TUN）
-pub struct EasyTierAdapter {
-    privilege_mode: TunnelPrivilegeMode,
-    endpoint: RwLock<Option<LocalEndpoint>>,
-    events_tx: broadcast::Sender<PeerTopologyEvent>,
-}
-
-impl EasyTierAdapter {
-    pub fn new(privilege_mode: TunnelPrivilegeMode) -> Self {
-        let (events_tx, _) = broadcast::channel(64);
-        Self {
-            privilege_mode,
-            endpoint: RwLock::new(None),
-            events_tx,
+/// Create a backend for each room instead of fixing the engine to a single network mode.
+pub fn create_adapter(mode: NetworkMode) -> Result<Arc<dyn NetworkAdapter>, NetError> {
+    match mode {
+        NetworkMode::EasyTier => {
+            #[cfg(feature = "easytier-core")]
+            {
+                Ok(Arc::new(EasyTierAdapter::default()))
+            }
+            #[cfg(not(feature = "easytier-core"))]
+            {
+                Err(NetError::Backend(
+                    "lanvox-net was built without easytier-core".into(),
+                ))
+            }
         }
-    }
-}
-
-#[async_trait]
-impl NetworkAdapter for EasyTierAdapter {
-    fn mode(&self) -> NetworkMode {
-        NetworkMode::EasyTier
-    }
-
-    async fn connect(&self, ticket: &RoomTicket) -> Result<LocalEndpoint, NetError> {
-        if ticket.mode != NetworkMode::EasyTier {
-            return Err(NetError::ModeMismatch {
-                expected: NetworkMode::EasyTier,
-                actual: ticket.mode,
-            });
-        }
-        let _keys = ticket
-            .derive_keys()
-            .map_err(|e| NetError::Backend(e.to_string()))?;
-
-        // Phase 1 TODO: 接入 `easytier::launcher::NetworkInstance`（no_tun = true）
-        // 并订阅其路由表变化推送到 `self.events_tx`
-        let ep = LocalEndpoint {
-            peer_id: format!("et-{}", &ticket.room_id_hex()[..8]),
-            virtual_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 144, 0, 1)), 19443),
-            mode: NetworkMode::EasyTier,
-            privilege_mode: self.privilege_mode,
-        };
-        info!(peer_id = %ep.peer_id, mode = ?self.privilege_mode, "EasyTier adapter initialized (scaffold)");
-        *self.endpoint.write().await = Some(ep.clone());
-        Ok(ep)
-    }
-
-    async fn disconnect(&self) -> Result<(), NetError> {
-        *self.endpoint.write().await = None;
-        Ok(())
-    }
-
-    fn subscribe_peers(&self) -> broadcast::Receiver<PeerTopologyEvent> {
-        self.events_tx.subscribe()
-    }
-
-    async fn bind_datagram_socket(
-        &self,
-        local_port: u16,
-    ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
-        let sock = StdUdpDatagramSocket::bind(SocketAddr::from(([127, 0, 0, 1], local_port))).await?;
-        Ok(Arc::new(sock))
+        NetworkMode::Tailscale => Ok(Arc::new(TailscaleSidecarAdapter::new("127.0.0.1:19444"))),
+        NetworkMode::Docker => Ok(Arc::new(DockerDirectAdapter::new())),
     }
 }
 
@@ -140,6 +97,7 @@ impl NetworkAdapter for TailscaleSidecarAdapter {
             virtual_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), 19443),
             mode: NetworkMode::Tailscale,
             privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
+            listen_urls: Vec::new(),
         })
     }
 
@@ -155,7 +113,8 @@ impl NetworkAdapter for TailscaleSidecarAdapter {
         &self,
         local_port: u16,
     ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
-        let sock = StdUdpDatagramSocket::bind(SocketAddr::from(([127, 0, 0, 1], local_port))).await?;
+        let sock =
+            StdUdpDatagramSocket::bind(SocketAddr::from(([127, 0, 0, 1], local_port))).await?;
         Ok(Arc::new(sock))
     }
 }
@@ -201,6 +160,7 @@ impl NetworkAdapter for DockerDirectAdapter {
             virtual_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             mode: NetworkMode::Docker,
             privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
+            listen_urls: Vec::new(),
         })
     }
 

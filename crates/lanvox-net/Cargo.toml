@@ -5,13 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-# Phase 1 启用真实 EasyTier 内嵌核心时打开此 feature
-easytier-core = []
+default = ["easytier-core"]
+easytier-core = ["dep:easytier", "dep:socket2"]
 
 [dependencies]
 async-trait.workspace = true
+# Pin the launcher API: later 2.x releases are not API-compatible with 2.0.3.
+# 2.0.3's no-feature NicCtx stub does not compile; enabling tun fixes its types,
+# but runtime flags.no_tun remains true and no Wintun device/DLL is loaded.
+easytier = { version = "=2.0.3", optional = true, default-features = false, features = ["smoltcp", "websocket", "wireguard", "quic", "tun"] }
 lanvox-proto.workspace = true
+serde.workspace = true
+# EasyTier's Windows ICMP proxy references Type::RAW, gated by socket2/all.
+socket2 = { version = "0.5", optional = true, features = ["all"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
