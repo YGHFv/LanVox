@@ -1788,3 +1788,35 @@ textarea,
 }
 .member-chip-remove:hover { background: var(--bg-danger-soft); color: var(--danger-text); }
 
+/* Sprint 4: IPv6 assist & remote video watch tabs */
+.ipv6-helper-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.stage-watch-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.stage-watch-pill {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.stage-watch-pill.is-active {
+  border-color: var(--green);
+  color: var(--text);
+  background: #22c55e1c;
+}
+
+

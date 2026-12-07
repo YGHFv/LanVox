@@ -16,8 +16,8 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::{
-    AsyncDatagramSocket, LocalEndpoint, NetError, NetworkAdapter, PeerNodeInfo, PeerTopologyEvent,
-    TunnelPrivilegeMode,
+    probe_local_ipv6, synthesize_ipv6_assist_urls, AsyncDatagramSocket, LocalEndpoint, NetError,
+    NetworkAdapter, PeerNodeInfo, PeerTopologyEvent, TunnelPrivilegeMode,
 };
 
 const MEDIA_PORT: u16 = 19443;
@@ -94,6 +94,29 @@ impl EasyTierAdapter {
         self.state.read().unwrap().running_info.clone()
     }
 
+    /// Dialable public IPv6 hints derived only from currently running listeners.
+    /// Enumeration is local-only; a firewall can still block inbound connections.
+    /// Returns no stale hints before connect or after the session has shut down.
+    pub fn ipv6_assist_urls(&self) -> Vec<String> {
+        let listen_urls = self
+            .state
+            .read()
+            .unwrap()
+            .endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.listen_urls.clone())
+            .unwrap_or_default();
+        if listen_urls.is_empty() {
+            return Vec::new();
+        }
+        let addresses: Vec<_> = probe_local_ipv6()
+            .global_ipv6_addrs
+            .iter()
+            .filter_map(|addr| addr.parse().ok())
+            .collect();
+        synthesize_ipv6_assist_urls(&listen_urls, &addresses)
+    }
+
     fn build_config(ticket: &RoomTicket) -> Result<TomlConfigLoader, NetError> {
         let keys = ticket
             .derive_keys()
@@ -137,6 +160,10 @@ impl EasyTierAdapter {
         flags.no_tun = true;
         flags.dev_name.clear();
         flags.use_smoltcp = true;
+        // 2.0.3 adds this IPv6 UDP listener implicitly when enable_ipv6 is true.
+        // Keep it ephemeral, and do not add a duplicate explicit UDP listener.
+        flags.enable_ipv6 = true;
+        flags.ipv6_listener = "udp://[::]:0".into();
         config.set_flags(flags);
         config.set_listeners(vec![
             "tcp://0.0.0.0:0".parse().unwrap(),
@@ -145,6 +172,9 @@ impl EasyTierAdapter {
             // which Windows rejects when the destination is 127.0.0.1 (10049).
             // IPv6 TCP uses the OS-selected source address and works locally.
             "tcp://[::1]:0".parse().unwrap(),
+            // Keep the loopback listener above for local peers/tests while also
+            // accepting native public IPv6 connections on an OS-assigned port.
+            "tcp://[::]:0".parse().unwrap(),
         ]);
         let peers = ticket
             .bootstrap_peers
@@ -500,6 +530,16 @@ mod tests {
         assert!(config.get_flags().no_tun);
         assert!(config.get_flags().dev_name.is_empty());
         assert!(config.get_flags().use_smoltcp);
+        assert!(config.get_flags().enable_ipv6);
+        assert_eq!(config.get_flags().ipv6_listener, "udp://[::]:0");
+        assert!(config
+            .get_listeners()
+            .iter()
+            .any(|listener| listener.as_str() == "tcp://[::]:0"));
+        assert!(config
+            .get_listeners()
+            .iter()
+            .any(|listener| listener.as_str() == "tcp://[::1]:0"));
         assert!(config.get_dhcp());
         assert!(config
             .get_ipv4()
@@ -523,6 +563,53 @@ mod tests {
             .collect();
         assert_eq!(identity.network_secret.as_deref(), Some(expected.as_str()));
         assert!(config.get_rpc_portal().is_none());
+    }
+
+    #[test]
+    fn config_accepts_validated_public_ipv6_bootstrap_peers() {
+        let mut ticket = RoomTicket::generate(NetworkMode::EasyTier, "IPv6 assist config");
+        ticket.bootstrap_peers = [
+            "udp://[240E:0001:0000:0000:0000:0000:0000:ABCD]:54321",
+            "tcp://[2606:4700::1111]:12345",
+        ]
+        .into_iter()
+        .map(|url| crate::validate_ipv6_assist_url(url).unwrap())
+        .collect();
+        // build_config only reserves an ephemeral loopback portal port; no
+        // EasyTier instance or overlay/wildcard listener is started in this test.
+        let config = EasyTierAdapter::build_config(&ticket).unwrap();
+        assert_eq!(
+            config
+                .get_peers()
+                .iter()
+                .map(|peer| peer.uri.to_string())
+                .collect::<Vec<_>>(),
+            ticket.bootstrap_peers
+        );
+    }
+
+    #[test]
+    fn ipv6_assist_uses_only_live_listener_endpoints() {
+        let adapter = EasyTierAdapter::default();
+        assert!(adapter.ipv6_assist_urls().is_empty());
+        adapter.state.write().unwrap().endpoint = Some(LocalEndpoint {
+            peer_id: "unit-test".into(),
+            virtual_addr: "172.16.0.1:19443".parse().unwrap(),
+            mode: NetworkMode::EasyTier,
+            privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
+            listen_urls: vec![
+                "udp://[240e::1]:54321".into(),
+                "tcp://[2606:4700::1111]:12345".into(),
+                "tcp://[::1]:9876".into(),
+                "udp://0.0.0.0:54321".into(),
+            ],
+        });
+        assert_eq!(
+            adapter.ipv6_assist_urls(),
+            vec!["udp://[240e::1]:54321", "tcp://[2606:4700::1111]:12345"]
+        );
+        adapter.state.write().unwrap().endpoint = None;
+        assert!(adapter.ipv6_assist_urls().is_empty());
     }
 
     #[test]

@@ -1,7 +1,8 @@
-//! Minimal GDI capture. Handles never outlive a call or cross threads. GDI is a
-//! visible-desktop fallback: protected, minimized, GPU-only or occluded windows
-//! may be unavailable/black. Unlike PrintWindow, BitBlt/StretchBlt do not invoke
-//! an untrusted application's window procedure, which can block indefinitely.
+//! GDI capture with a reusable, allocation-bounded memory DC and top-down DIB.
+//! Source DCs remain call/thread-local; the exclusively owned cache is transferable.
+//! GDI is a visible-desktop fallback: protected, minimized, GPU-only or occluded
+//! windows may be unavailable/black. Unlike PrintWindow, BitBlt/StretchBlt do not
+//! invoke an untrusted application's window procedure, which can block indefinitely.
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
@@ -128,6 +129,7 @@ impl Drop for SourceDc {
     }
 }
 
+#[derive(Debug)]
 struct MemoryDc(Handle);
 
 impl MemoryDc {
@@ -149,6 +151,7 @@ impl Drop for MemoryDc {
     }
 }
 
+#[derive(Debug)]
 struct Dib {
     bitmap: Handle,
     bits: NonNull<u8>,
@@ -239,9 +242,49 @@ impl Drop for SelectedBitmap<'_> {
     fn drop(&mut self) {
         // SAFETY: The DC and previous bitmap remain live, and the borrowed DIB
         // cannot be deleted until this guard has restored the DC's original bitmap.
+        // SelectObject is non-BOOL: GDI flushes this thread's batch before the
+        // selection changes, including on early errors/unwind. No queued drawing
+        // may survive the exclusive capture call and race a subsequent owner.
         unsafe { SelectObject(self.dc.0, self.previous) };
     }
 }
+
+#[derive(Debug)]
+struct CachedSurface {
+    // Fields drop in declaration order. Per-call guards normally restore the
+    // original bitmap; deleting the DC first also releases its selection if a
+    // restore ever fails, so DeleteObject cannot leak a still-selected DIB.
+    dc: MemoryDc,
+    dib: Dib,
+    cached_w: u32,
+    cached_h: u32,
+}
+
+impl CachedSurface {
+    fn new(source: &SourceDc, width: u32, height: u32) -> Result<Self, VideoError> {
+        // SourceDc always holds a non-null DC. In particular, do NOT replace this
+        // with CreateCompatibleDC(NULL): Windows ties that DC to its creator
+        // thread's lifetime, making it unsuitable for a Send capturer cache.
+        let dc = MemoryDc::new(source.dc)?;
+        let dib = Dib::new(&dc, width, height)?;
+        Ok(Self {
+            dib,
+            dc,
+            cached_w: width,
+            cached_h: height,
+        })
+    }
+}
+
+// SAFETY: This cache exclusively owns its memory DC, DIB and pixel allocation;
+// none is exposed publicly, and capture requires &mut WindowsFrameCapturer.
+// GDI memory DCs created from a NON-NULL DC (enforced by new's SourceDc argument)
+// are not invalidated when the creating thread exits. Unlike GetDC/GetWindowDC,
+// DeleteDC/DeleteObject need not run on the acquiring thread. All drawing is
+// flushed and selections restored by the per-call guard before transfer, even
+// on error/unwind. The pointer is used only while the DIB is alive. This is Send,
+// deliberately NOT Sync: neither its handles nor pixel storage are shared.
+unsafe impl Send for CachedSurface {}
 
 struct SourceGeometry {
     window: Option<Handle>,
@@ -315,15 +358,17 @@ fn source_geometry(source: &CaptureSource) -> Result<SourceGeometry, VideoError>
     Ok(geometry)
 }
 
-/// Only source identity, dimensions, and a monotonic clock persist between calls.
-/// No unsafe `Send` implementation is needed: all thread-affine GDI objects are
-/// acquired, used and released inside `capture_frame` on the calling thread.
+/// Reuses one DC/DIB allocation until fitted capture dimensions change. Source
+/// DCs are acquired/released on the calling thread; the owned cache can safely
+/// move with this Send (but not Sync) capturer, including after its creator exits.
+/// Cached resources are dropped on every capture error and on capturer drop.
 #[derive(Debug)]
 pub struct WindowsFrameCapturer {
     source: CaptureSource,
     max_width: u32,
     max_height: u32,
     started: Instant,
+    cached: Option<CachedSurface>,
 }
 
 impl WindowsFrameCapturer {
@@ -335,26 +380,44 @@ impl WindowsFrameCapturer {
             max_width,
             max_height,
             started: Instant::now(),
+            cached: None,
         })
     }
-}
 
-impl FrameCapturer for WindowsFrameCapturer {
-    fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+    fn ensure_surface(
+        &mut self,
+        source: &SourceDc,
+        width: u32,
+        height: u32,
+    ) -> Result<&CachedSurface, VideoError> {
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|surface| (surface.cached_w, surface.cached_h) != (width, height))
+        {
+            // Release the old allocation BEFORE allocating the replacement. Both
+            // peak memory and failure paths therefore retain at most one surface.
+            self.cached = None;
+            self.cached = Some(CachedSurface::new(source, width, height)?);
+        }
+        Ok(self.cached.as_ref().expect("surface was initialized"))
+    }
+
+    fn capture_frame_inner(&mut self) -> Result<CapturedFrame, VideoError> {
         let source = source_geometry(&self.source)?;
         let (width, height) =
             fit_dimensions(source.width, source.height, self.max_width, self.max_height)?;
         let source_dc = SourceDc::acquire(source.window)?;
-        let memory_dc = MemoryDc::new(source_dc.dc)?;
-        let dib = Dib::new(&memory_dc, width, height)?;
-        let _selection = SelectedBitmap::new(&memory_dc, &dib)?;
+        let started = self.started;
+        let surface = self.ensure_surface(&source_dc, width, height)?;
+        let _selection = SelectedBitmap::new(&surface.dc, &surface.dib)?;
         const COPY: u32 = 0x00CC0020 | 0x40000000; // SRCCOPY | CAPTUREBLT
         let copied = if (width, height) == (source.width, source.height) {
             // SAFETY: Both DCs and their selected surfaces are live; all extents
             // fit i32 and the destination is exactly the bounded DIB allocation.
             unsafe {
                 BitBlt(
-                    memory_dc.0,
+                    surface.dc.0,
                     0,
                     0,
                     width as i32,
@@ -367,14 +430,14 @@ impl FrameCapturer for WindowsFrameCapturer {
             }
         } else {
             // SAFETY: memory_dc is live; COLORONCOLOR is nearest-neighbor scaling.
-            if unsafe { SetStretchBltMode(memory_dc.0, 3) } == 0 {
+            if unsafe { SetStretchBltMode(surface.dc.0, 3) } == 0 {
                 return Err(capture_error("SetStretchBltMode"));
             }
             // SAFETY: Same bounded destination and validated source DC/extents as
             // BitBlt. Native-size intermediate frame allocations are avoided.
             unsafe {
                 StretchBlt(
-                    memory_dc.0,
+                    surface.dc.0,
                     0,
                     0,
                     width as i32,
@@ -396,8 +459,20 @@ impl FrameCapturer for WindowsFrameCapturer {
         if unsafe { GdiFlush() } == 0 {
             return Err(capture_error("GdiFlush"));
         }
-        let timestamp_us = self.started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        CapturedFrame::new(width, height, timestamp_us, dib.copy_rgba())
+        let timestamp_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        CapturedFrame::new(width, height, timestamp_us, surface.dib.copy_rgba())
+    }
+}
+
+impl FrameCapturer for WindowsFrameCapturer {
+    fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+        let result = self.capture_frame_inner();
+        if result.is_err() {
+            // The inner call's selection/source guards have already unwound.
+            // Invalidate even on geometry/GetDC errors, not just blit failures.
+            self.cached = None;
+        }
+        result
     }
 }
 
@@ -409,11 +484,74 @@ mod tests {
     // Keep these actual-handle lifetime tests from reusing each other's handles.
     static GDI_TEST: Mutex<()> = Mutex::new(());
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetGuiResources(process: Handle, flags: u32) -> u32;
+    }
+
+    fn gdi_object_count() -> u32 {
+        // SAFETY: The pseudo-handle denotes this process; GR_GDIOBJECTS is zero.
+        unsafe { GetGuiResources(GetCurrentProcess(), 0) }
+    }
+
     #[link(name = "gdi32")]
     extern "system" {
         fn GetMapMode(dc: Handle) -> i32;
         fn GetCurrentObject(dc: Handle, object_type: u32) -> Handle;
         fn GetObjectW(object: Handle, bytes: i32, buffer: *mut c_void) -> i32;
+        fn PatBlt(dc: Handle, x: i32, y: i32, width: i32, height: i32, operation: u32) -> i32;
+    }
+
+    fn uncaptured() -> WindowsFrameCapturer {
+        // No source needs to be visible to exercise the real cached GDI objects.
+        WindowsFrameCapturer {
+            source: CaptureSource::Window {
+                hwnd: 0,
+                title: "invalid test source".into(),
+            },
+            max_width: 640,
+            max_height: 360,
+            started: Instant::now(),
+            cached: None,
+        }
+    }
+
+    fn surface_handles(capturer: &WindowsFrameCapturer) -> (Handle, Handle, *mut u8) {
+        let surface = capturer.cached.as_ref().unwrap();
+        (surface.dc.0, surface.dib.bitmap, surface.dib.bits.as_ptr())
+    }
+
+    fn assert_deleted((dc, bitmap, _): (Handle, Handle, *mut u8)) {
+        // SAFETY: These APIs validate opaque handles even after deletion.
+        assert_eq!(unsafe { GetMapMode(dc) }, 0);
+        assert_eq!(bitmap_description_bytes(bitmap), 0);
+    }
+
+    fn fill_surface(surface: &CachedSurface, white: bool) -> Vec<u8> {
+        let _selection = SelectedBitmap::new(&surface.dc, &surface.dib).unwrap();
+        // SAFETY: The live test-owned DC has this exact DIB selected and its
+        // dimensions fit the bounded allocation; no other thread accesses it.
+        assert_ne!(
+            unsafe {
+                PatBlt(
+                    surface.dc.0,
+                    0,
+                    0,
+                    surface.cached_w as i32,
+                    surface.cached_h as i32,
+                    if white { 0x00FF0062 } else { 0x00000042 },
+                )
+            },
+            0
+        );
+        // SAFETY: Flush this thread's drawing before reading DIB bytes.
+        assert_ne!(unsafe { GdiFlush() }, 0);
+        surface.dib.copy_rgba()
     }
 
     fn bitmap_description_bytes(bitmap: Handle) -> i32 {
@@ -511,6 +649,142 @@ mod tests {
     }
 
     #[test]
+    fn cached_dc_dib_and_storage_are_reused_and_all_resized_surfaces_are_deleted() {
+        let _lock = GDI_TEST.lock().unwrap();
+        let source = SourceDc::acquire(None).unwrap();
+        let mut capturer = uncaptured();
+        capturer.ensure_surface(&source, 32, 16).unwrap();
+        let mut handles = surface_handles(&capturer);
+        for index in 0..128 {
+            let surface = capturer.ensure_surface(&source, 32, 16).unwrap();
+            let white = index % 2 == 0;
+            let rgba = fill_surface(surface, white);
+            assert_eq!(rgba.len(), 32 * 16 * 4);
+            assert!(rgba.chunks_exact(4).all(|pixel| {
+                pixel
+                    == if white {
+                        [255, 255, 255, 255]
+                    } else {
+                        [0, 0, 0, 255]
+                    }
+            }));
+            assert_eq!(surface_handles(&capturer), handles);
+            // SAFETY: The per-frame selection guard restored this live DC.
+            assert_ne!(unsafe { GetCurrentObject(handles.0, 7) }, handles.1);
+        }
+        for (width, height) in [(16, 32), (8, 8), (32, 16)] {
+            let old = handles;
+            let surface = capturer.ensure_surface(&source, width, height).unwrap();
+            assert_eq!((surface.cached_w, surface.cached_h), (width, height));
+            assert_eq!(surface.dib.len, (width * height * 4) as usize);
+            assert_deleted(old);
+            handles = surface_handles(&capturer);
+        }
+        drop(capturer);
+        assert_deleted(handles);
+    }
+
+    #[test]
+    fn resize_failure_and_capture_error_invalidate_and_release_the_cache() {
+        let _lock = GDI_TEST.lock().unwrap();
+        let source = SourceDc::acquire(None).unwrap();
+        let mut capturer = uncaptured();
+        capturer.ensure_surface(&source, 8, 8).unwrap();
+        let handles = surface_handles(&capturer);
+        assert!(capturer.ensure_surface(&source, 0, 8).is_err());
+        assert!(capturer.cached.is_none());
+        assert_deleted(handles);
+        capturer.ensure_surface(&source, 8, 8).unwrap();
+        let handles = surface_handles(&capturer);
+        // Geometry fails before any new GDI handles are acquired. Even this
+        // early error must release an already allocated cache.
+        assert!(capturer.capture_frame().is_err());
+        assert!(capturer.cached.is_none());
+        assert_deleted(handles);
+    }
+
+    #[test]
+    fn cached_selected_objects_are_released_on_error_and_unwind() {
+        let _lock = GDI_TEST.lock().unwrap();
+        let source = SourceDc::acquire(None).unwrap();
+        for panic in [false, true] {
+            let mut handles = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut capturer = uncaptured();
+                capturer.ensure_surface(&source, 8, 8)?;
+                handles = surface_handles(&capturer);
+                let surface = capturer.cached.as_ref().unwrap();
+                let _selection = SelectedBitmap::new(&surface.dc, &surface.dib)?;
+                // SAFETY: Live test-owned selected surface. Intentionally leave
+                // drawing batched: guard cleanup must flush it on both exits.
+                assert_ne!(unsafe { PatBlt(surface.dc.0, 0, 0, 8, 8, 0x00FF0062) }, 0);
+                if panic {
+                    panic!("injected cached capture panic");
+                }
+                Err::<(), _>(VideoError::CaptureFailed("injected copy failure".into()))
+            }));
+            assert!(result.is_err() || result.unwrap().is_err());
+            assert_deleted(handles);
+        }
+    }
+
+    #[test]
+    fn repeated_resize_error_and_drop_have_zero_process_gdi_handle_growth() {
+        let _lock = GDI_TEST.lock().unwrap();
+        let source = SourceDc::acquire(None).unwrap();
+        let before = gdi_object_count();
+        for _ in 0..64 {
+            let mut capturer = uncaptured();
+            for (width, height) in [(8, 8), (16, 8), (8, 16), (8, 8)] {
+                capturer.ensure_surface(&source, width, height).unwrap();
+            }
+            // Replacement allocates a DC, then fails DIB dimension validation.
+            // This checks hidden partial-construction handles as well as those
+            // already checked individually in the lifetime tests above.
+            assert!(capturer.ensure_surface(&source, 0, 8).is_err());
+            assert_eq!(gdi_object_count(), before);
+            capturer.ensure_surface(&source, 8, 8).unwrap();
+            assert!(capturer.capture_frame().is_err());
+            assert_eq!(gdi_object_count(), before);
+            capturer.ensure_surface(&source, 8, 8).unwrap();
+            let surface = capturer.cached.as_ref().unwrap();
+            // SAFETY: Live test-owned objects. Deliberately leave the DIB selected
+            // to simulate a failed selection restore; DC-first Drop must still
+            // release both handles instead of leaking the selected bitmap.
+            assert!(!unsafe { SelectObject(surface.dc.0, surface.dib.bitmap) }.is_null());
+            let handles = surface_handles(&capturer);
+            drop(capturer);
+            assert_deleted(handles);
+            assert_eq!(gdi_object_count(), before);
+        }
+    }
+
+    #[test]
+    fn send_cache_survives_creator_thread_exit_and_drops_on_another_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<WindowsFrameCapturer>();
+        let _lock = GDI_TEST.lock().unwrap();
+        let mut capturer = std::thread::spawn(|| {
+            let source = SourceDc::acquire(None).unwrap();
+            let mut capturer = uncaptured();
+            let surface = capturer.ensure_surface(&source, 2, 2).unwrap();
+            assert_eq!(fill_surface(surface, true), [255; 16]);
+            capturer
+        })
+        .join()
+        .unwrap();
+        // join proves the allocating thread has exited. Reuse both the original
+        // handles and the pixel pointer from a different thread, then drop here.
+        let handles = surface_handles(&capturer);
+        let source = SourceDc::acquire(None).unwrap();
+        let surface = capturer.ensure_surface(&source, 2, 2).unwrap();
+        assert_eq!(fill_surface(surface, false), [0, 0, 0, 255].repeat(4));
+        assert_eq!(surface_handles(&capturer), handles);
+        drop(capturer);
+        assert_deleted(handles);
+    }
+
+    #[test]
     fn dib_bgra_conversion_preserves_top_down_rows_and_exports_opaque_alpha() {
         let _lock = GDI_TEST.lock().unwrap();
         let dc = MemoryDc::new(ptr::null_mut()).unwrap();
@@ -538,8 +812,13 @@ mod tests {
         let mut capturer = WindowsFrameCapturer::new(source.source, 640, 360).unwrap();
         let mut codec = LanVoxScreenCodec::new();
         let mut previous_timestamp = 0;
+        let mut cached_handles = None;
         for _ in 0..2 {
             let frame = capturer.capture_frame().unwrap();
+            let handles = surface_handles(&capturer);
+            if let Some(previous) = cached_handles.replace(handles) {
+                assert_eq!(handles, previous);
+            }
             frame.validate().unwrap();
             assert!(frame.width <= 640 && frame.height <= 360);
             assert!(frame.timestamp_us >= previous_timestamp);
@@ -548,6 +827,14 @@ mod tests {
             let encoded = codec.encode(&frame, false).unwrap();
             assert_eq!(codec.decode(&encoded).unwrap(), frame);
         }
+        capturer.max_width = 1;
+        capturer.max_height = 1;
+        let resized = capturer.capture_frame().unwrap();
+        assert_eq!((resized.width, resized.height), (1, 1));
+        assert_deleted(cached_handles.unwrap());
+        let handles = surface_handles(&capturer);
+        drop(capturer);
+        assert_deleted(handles);
     }
 
     #[test]

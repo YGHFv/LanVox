@@ -13,6 +13,8 @@ struct TestAdapter {
     connect_peer: Option<PeerNodeInfo>,
     fail_connect: AtomicBool,
     disconnected: AtomicUsize,
+    listen_urls: Vec<String>,
+    connected_tickets: RwLock<Vec<RoomTicket>>,
 }
 
 impl TestAdapter {
@@ -26,6 +28,8 @@ impl TestAdapter {
             connect_peer: None,
             fail_connect: AtomicBool::new(false),
             disconnected: AtomicUsize::new(0),
+            listen_urls: vec!["tcp://0.0.0.0:45678".into()],
+            connected_tickets: RwLock::new(Vec::new()),
         }
     }
 
@@ -52,12 +56,13 @@ impl NetworkAdapter for TestAdapter {
             return Err(NetError::Backend("test startup failure".into()));
         }
         assert_eq!(ticket.mode, self.mode);
+        self.connected_tickets.write().unwrap().push(ticket.clone());
         let endpoint = LocalEndpoint {
             peer_id: "local-test".into(),
             virtual_addr: "10.144.0.1:19443".parse().unwrap(),
             mode: self.mode,
             privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
-            listen_urls: vec!["tcp://0.0.0.0:45678".into()],
+            listen_urls: self.listen_urls.clone(),
         };
         *self.endpoint.write().unwrap() = Some(endpoint.clone());
         if let Some(peer) = &self.connect_peer {
@@ -616,6 +621,241 @@ async fn authenticated_voice_registration_uses_only_the_current_room_credentials
         engine.register_authenticated_voice_peer(&announcement, 100_000),
         Err(CoreError::NotInRoom)
     ));
+}
+
+#[tokio::test]
+async fn ipv6_assist_status_tracks_preferences_capabilities_and_refreshed_listeners() {
+    let mut backend = TestAdapter::new(NetworkMode::EasyTier, 16);
+    // Synthetic listener metadata only; this adapter does not bind these URLs.
+    backend.listen_urls = vec!["tcp://[::]:45678".into(), "udp://127.0.0.1:1234".into()];
+    let adapter = Arc::new(backend);
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    let initial = engine.ipv6_assist_status().await;
+    assert!(initial.assist_enabled);
+    assert!(!initial.local_has_public_ipv6);
+    assert!(initial.local_assist_urls.is_empty());
+    assert_eq!(initial.active_helper_count, 0);
+    let caps = engine.probe_ipv6_capabilities().await;
+    assert_eq!(engine.state.read().unwrap().cached_ipv6_caps, caps);
+    assert_eq!(
+        engine.ipv6_assist_status().await.local_has_public_ipv6,
+        caps.has_public_ipv6
+    );
+    // Deterministic capability fixture, independent of the test host's network.
+    engine.state.write().unwrap().cached_ipv6_caps = Ipv6Capabilities {
+        has_public_ipv6: true,
+        global_ipv6_addrs: vec!["240e::1234".into(), "invalid".into(), "fd00::1".into()],
+        can_assist_peers: true,
+    };
+    assert!(engine
+        .ipv6_assist_status()
+        .await
+        .local_assist_urls
+        .is_empty());
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "IPv6 status");
+    engine.join_room(&ticket).await.unwrap();
+    let status = engine.ipv6_assist_status().await;
+    assert_eq!(status.local_assist_urls, ["tcp://[240e::1234]:45678"]);
+    assert_eq!(
+        serde_json::from_str::<Ipv6AssistStatus>(&serde_json::to_string(&status).unwrap()).unwrap(),
+        status
+    );
+    let disabled = engine.set_ipv6_assist_enabled(false).await;
+    assert!(!disabled.assist_enabled && disabled.local_has_public_ipv6);
+    assert!(disabled.local_assist_urls.is_empty());
+    let logs = engine.snapshot().logs;
+    engine.set_ipv6_assist_enabled(false).await;
+    assert_eq!(
+        engine.snapshot().logs,
+        logs,
+        "unchanged policy does not log again"
+    );
+    assert!(logs
+        .iter()
+        .any(|entry| entry.message.contains("enabled=false")));
+    assert_eq!(engine.set_ipv6_assist_enabled(true).await, status);
+    adapter
+        .endpoint
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .listen_urls = vec!["udp://[::]:34567".into()];
+    LanVoxEngine::refresh_adapter(
+        adapter.as_ref(),
+        &engine.state,
+        &engine.snapshots_tx,
+        8_000,
+        false,
+    )
+    .await;
+    assert_eq!(
+        engine.ipv6_assist_status().await.local_assist_urls,
+        ["udp://[240e::1234]:34567"]
+    );
+    engine.leave_room().await.unwrap();
+    let idle = engine.ipv6_assist_status().await;
+    assert!(idle.local_has_public_ipv6 && idle.assist_enabled);
+    assert!(idle.local_assist_urls.is_empty());
+    assert_eq!(idle.active_helper_count, 0);
+}
+
+#[tokio::test]
+async fn join_with_extra_bootstrap_connects_the_enriched_ticket_and_counts_only_admitted_helpers() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    let mut ticket = RoomTicket::generate(NetworkMode::EasyTier, "assisted join");
+    ticket.bootstrap_peers = vec!["tcp://127.0.0.1:1234".into(), "udp://[240e::1]:4567".into()];
+    let uri = ticket.to_uri().unwrap();
+    let extras = [
+        "udp://[240e::1]:4567", // Already in the invite.
+        " UDP://[240E::2]:04567 ",
+        "udp://[240e::2]:4567", // Duplicate extra.
+        "tcp://[2606:4700::1111]:1234",
+        "tcp://[::1]:1234",
+        "udp://[2001:db8::1]:1234",
+        "bad URL",
+    ]
+    .map(String::from)
+    .to_vec();
+    let joined = engine
+        .join_room_with_extra_bootstrap(&uri, "Alice", extras)
+        .await
+        .unwrap();
+    let enriched = joined.ticket.as_ref().unwrap();
+    assert_eq!(
+        enriched.bootstrap_peers,
+        [
+            "tcp://127.0.0.1:1234",
+            "udp://[240e::1]:4567",
+            "udp://[240e::2]:4567",
+            "tcp://[2606:4700::1111]:1234",
+        ]
+    );
+    assert_eq!(
+        adapter.connected_tickets.read().unwrap().last(),
+        Some(enriched)
+    );
+    assert_eq!(
+        RoomTicket::from_uri(joined.ticket_uri.as_deref().unwrap()).unwrap(),
+        *enriched
+    );
+    assert_eq!(enriched.master_secret, ticket.master_secret);
+    assert_eq!(enriched.room_id, ticket.room_id);
+    assert_eq!(
+        joined.room_state.members["local-test"].display_name,
+        "Alice"
+    );
+    assert_eq!(engine.ipv6_assist_status().await.active_helper_count, 2);
+    // Disabling local advertising does not disable use of a remote helper.
+    assert_eq!(
+        engine
+            .set_ipv6_assist_enabled(false)
+            .await
+            .active_helper_count,
+        2
+    );
+    assert!(engine
+        .join_room_with_extra_bootstrap("invalid", "Bob", vec![])
+        .await
+        .is_err());
+    assert_eq!(engine.snapshot().ticket.as_ref(), Some(enriched));
+    assert_eq!(engine.ipv6_assist_status().await.active_helper_count, 2);
+    engine
+        .join_room_with_extra_bootstrap(&uri, "Bob", vec!["udp://[240e::3]:4567".into()])
+        .await
+        .unwrap();
+    assert_eq!(engine.ipv6_assist_status().await.active_helper_count, 1);
+    engine.join_room_uri(&uri, "Bob".into()).await.unwrap();
+    assert_eq!(engine.ipv6_assist_status().await.active_helper_count, 0);
+    ticket.bootstrap_peers = (1..=24)
+        .map(|port| format!("tcp://127.0.0.1:{port}"))
+        .collect();
+    engine
+        .join_room_with_extra_bootstrap(
+            &ticket.to_uri().unwrap(),
+            "Bob",
+            vec!["udp://[240e::2]:4567".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.ipv6_assist_status().await.active_helper_count,
+        0,
+        "full invite admits no extra URLs"
+    );
+    adapter.fail_connect.store(true, Ordering::Relaxed);
+    assert!(engine
+        .join_room_with_extra_bootstrap(&uri, "Bob", vec!["udp://[240e::2]:4567".into()])
+        .await
+        .is_err());
+    assert_eq!(engine.ipv6_assist_status().await.active_helper_count, 0);
+    assert!(engine.snapshot().ticket.is_none());
+}
+
+#[tokio::test]
+async fn room_creation_embeds_public_ipv6_listeners_only_when_assistance_is_enabled() {
+    let mut backend = TestAdapter::new(NetworkMode::EasyTier, 16);
+    // Fabricated metadata, never bound. A concrete public listener is already
+    // sufficient for synthesis even on a host with no public IPv6 interface.
+    backend.listen_urls = vec!["tcp://[240e::1234]:45678".into(), "tcp://[::1]:2345".into()];
+    let adapter = Arc::new(backend);
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    let created = engine
+        .create_room(
+            "public host".into(),
+            NetworkMode::EasyTier,
+            "Alice".into(),
+            vec!["tcp://127.0.0.1:1234".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    let ticket = created.ticket.as_ref().unwrap();
+    assert_eq!(
+        ticket.bootstrap_peers,
+        ["tcp://127.0.0.1:1234", "tcp://[240e::1234]:45678"]
+    );
+    assert_eq!(
+        RoomTicket::from_uri(created.ticket_uri.as_deref().unwrap()).unwrap(),
+        *ticket
+    );
+    assert_eq!(
+        adapter.connected_tickets.read().unwrap()[0].bootstrap_peers,
+        ["tcp://127.0.0.1:1234"],
+        "listeners are embedded only after successful connect"
+    );
+    assert!(created
+        .logs
+        .iter()
+        .any(|entry| entry.message.contains("Embedded public IPv6 assist URLs")));
+    assert_eq!(
+        engine.ipv6_assist_status().await.local_assist_urls,
+        ["tcp://[240e::1234]:45678"]
+    );
+    assert_eq!(
+        engine.ipv6_assist_status().await.active_helper_count,
+        0,
+        "local listener is not a remote helper"
+    );
+    engine.set_ipv6_assist_enabled(false).await;
+    let disabled = engine
+        .create_room(
+            "private host".into(),
+            NetworkMode::EasyTier,
+            "Alice".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(disabled.ticket.unwrap().bootstrap_peers.is_empty());
+    assert!(engine
+        .ipv6_assist_status()
+        .await
+        .local_assist_urls
+        .is_empty());
+    engine.leave_room().await.unwrap();
 }
 
 #[test]

@@ -71,7 +71,7 @@ function drawRgbaPreview(canvas: HTMLCanvasElement, frame: VideoPreviewFrame) {
 }
 
 function ScreenStage() {
-  const { preferences, videoCapabilities, setPreferences, notify } = useLanVoxStore();
+  const { preferences, videoCapabilities, remoteVideoPeers, setPreferences, notify } = useLanVoxStore();
   const [immersive, setImmersive] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [sourceKind, setSourceKind] = useState<"window" | "monitor">("window");
@@ -84,7 +84,46 @@ function ScreenStage() {
   const [videoTelemetry, setVideoTelemetry] = useState<VideoTelemetry>(emptyVideoTelemetry);
   const [hasPreviewFrame, setHasPreviewFrame] = useState(false);
   const [liveFrames, setLiveFrames] = useState(0);
+  const [watchPeerId, setWatchPeerId] = useState<string | null>(null);
+  const [hasRemoteFrame, setHasRemoteFrame] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const remoteCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const watchedPeer = watchPeerId ? remoteVideoPeers.find((p) => p.peer_id === watchPeerId) ?? null : null;
+
+  useEffect(() => {
+    if (watchPeerId && !remoteVideoPeers.some((p) => p.peer_id === watchPeerId)) {
+      setWatchPeerId(null);
+      setHasRemoteFrame(false);
+    }
+  }, [watchPeerId, remoteVideoPeers]);
+
+  useEffect(() => {
+    if (!watchPeerId || !isTauri) return;
+    let disposed = false;
+    let inFlight = false;
+    const pollRemote = async () => {
+      if (inFlight || disposed) return;
+      inFlight = true;
+      try {
+        const frame = await lanvoxApi.getRemoteVideoPreview(watchPeerId);
+        if (!disposed && frame && remoteCanvasRef.current) {
+          drawRgbaPreview(remoteCanvasRef.current, frame);
+          setHasRemoteFrame(true);
+        }
+      } catch {
+        /* ignore transient remote preview poll failure */
+      } finally {
+        inFlight = false;
+      }
+    };
+    void pollRemote();
+    const timer = setInterval(() => void pollRemote(), 120);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [watchPeerId]);
 
   useEffect(() => {
     return () => {
@@ -204,11 +243,50 @@ function ScreenStage() {
       <div className="stage-head">
         <span className="stage-title">
           <Monitor size={14} /> 屏幕共享
-          <Tag tone={sharing || selectedSource ? "green" : "neutral"}>
-            {sharing ? "预览推流中" : selectedSource ? "源已就绪" : videoCapabilities?.supports_wgc ? "WGC 就绪" : "Phase 2"}
+          <Tag tone={watchedPeer || sharing || selectedSource ? "green" : "neutral"}>
+            {watchedPeer
+              ? `观看 ${peerName(watchedPeer.peer_id)}`
+              : sharing
+                ? "预览推流中"
+                : selectedSource
+                  ? "源已就绪"
+                  : videoCapabilities?.supports_wgc
+                    ? "WGC 就绪"
+                    : "Phase 2"}
           </Tag>
         </span>
         <div className="stage-head-right">
+          {remoteVideoPeers.length > 0 && (
+            <div className="stage-watch-tabs" role="tablist" aria-label="观看画面切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!watchPeerId}
+                className={`stage-watch-pill ${!watchPeerId ? "is-active" : ""}`}
+                onClick={() => {
+                  setWatchPeerId(null);
+                  setHasRemoteFrame(false);
+                }}
+              >
+                我的共享
+              </button>
+              {remoteVideoPeers.map((rp) => (
+                <button
+                  key={rp.peer_id}
+                  type="button"
+                  role="tab"
+                  aria-selected={watchPeerId === rp.peer_id}
+                  className={`stage-watch-pill ${watchPeerId === rp.peer_id ? "is-active" : ""}`}
+                  onClick={() => {
+                    setWatchPeerId(rp.peer_id);
+                    setHasRemoteFrame(false);
+                  }}
+                >
+                  {peerName(rp.peer_id)}
+                </button>
+              ))}
+            </div>
+          )}
           <span className="mono muted">
             {preferences.resolution} · {preferences.fps} FPS · {preferences.codec}
           </span>
@@ -219,7 +297,54 @@ function ScreenStage() {
       </div>
 
       <div className="stage-viewport">
-        {pickerOpen ? (
+        {watchedPeer ? (
+          <div className="stage-live-wrap">
+            <canvas
+              ref={remoteCanvasRef}
+              className="stage-live-canvas"
+              style={{ display: hasRemoteFrame ? "block" : "none" }}
+            />
+            {!hasRemoteFrame && (
+              <div className="source-ready-box">
+                <Monitor size={28} className="text-green" />
+                <strong>正在缓冲 {peerName(watchedPeer.peer_id)} 的共享画面…</strong>
+                <small className="mono">
+                  {watchedPeer.width > 0 ? `${watchedPeer.width}×${watchedPeer.height}` : "等待关键帧"} · 已解码{" "}
+                  {watchedPeer.frames_decoded} 帧
+                </small>
+              </div>
+            )}
+            <div className="stage-live-bar">
+              <div className="stage-live-metrics mono">
+                <span className="dot green" />
+                <span>REMOTE</span>
+                <span>{peerName(watchedPeer.peer_id)}</span>
+                {watchedPeer.width > 0 && (
+                  <span>
+                    {watchedPeer.width}×{watchedPeer.height}
+                  </span>
+                )}
+                <span>解码 #{watchedPeer.frames_decoded}</span>
+                {watchedPeer.dropped_frames > 0 && (
+                  <span className="text-amber">丢帧 {watchedPeer.dropped_frames}</span>
+                )}
+                {watchedPeer.keyframe_requested && <span className="text-amber">PLI 恢复中</span>}
+              </div>
+              <div className="stage-live-actions">
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  onClick={() => {
+                    setWatchPeerId(null);
+                    setHasRemoteFrame(false);
+                  }}
+                >
+                  返回本地画面
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : pickerOpen ? (
           <div className="source-picker">
             <div className="source-picker-head">
               <div className="seg-control seg-inline" role="tablist" aria-label="共享源类型">

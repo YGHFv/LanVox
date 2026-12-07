@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
+    net::Ipv6Addr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,8 +16,8 @@ use crate::{
     auth::{self, Authenticated},
     error::ApiError,
     models::{
-        Account, LobbyRoom, Role, RoomAnnouncements, RoomMember, RoomPeerAnnouncement, ServerEvent,
-        ServerHealth, ServerSession,
+        Account, Ipv6AssistHelper, LobbyRoom, Role, RoomAnnouncements, RoomIpv6AssistPool,
+        RoomMember, RoomPeerAnnouncement, ServerEvent, ServerHealth, ServerSession,
     },
 };
 
@@ -100,6 +101,7 @@ enum RoomUpdate {
     Room(String),
     All,
     Announcements(String),
+    Ipv6Assist(String),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -137,6 +139,9 @@ struct Database {
     /// Keeping them under the transaction lock makes removal/publication atomic.
     #[serde(skip)]
     announcements: HashMap<String, HashMap<String, RoomPeerAnnouncement>>,
+    /// Opt-in helpers share the transaction lock but never survive a restart.
+    #[serde(skip)]
+    ipv6_assist: HashMap<String, HashMap<String, Ipv6AssistHelper>>,
 }
 
 impl Default for Database {
@@ -147,6 +152,7 @@ impl Default for Database {
             accounts: Vec::new(),
             rooms: Vec::new(),
             announcements: HashMap::new(),
+            ipv6_assist: HashMap::new(),
         }
     }
 }
@@ -222,6 +228,9 @@ impl ServerState {
                 RoomUpdate::Announcements(room_id) => {
                     updates.push(ServerEvent::AnnouncementsUpdated { revision, room_id });
                 }
+                RoomUpdate::Ipv6Assist(room_id) => {
+                    updates.push(ServerEvent::Ipv6AssistUpdated { revision, room_id });
+                }
                 RoomUpdate::Room(room_id) => {
                     updates.push(ServerEvent::RoomsUpdated {
                         revision,
@@ -231,14 +240,34 @@ impl ServerState {
                         database.announcements.get(&room_id).map_or(0, HashMap::len)
                     };
                     if count(&current) != count(&next) {
-                        // Removal invalidates both views, at the same atomic revision.
-                        updates.push(ServerEvent::AnnouncementsUpdated { revision, room_id });
+                        // Removal invalidates all affected views at one atomic revision.
+                        updates.push(ServerEvent::AnnouncementsUpdated {
+                            revision,
+                            room_id: room_id.clone(),
+                        });
+                    }
+                    if current.ipv6_assist.get(&room_id) != next.ipv6_assist.get(&room_id) {
+                        updates.push(ServerEvent::Ipv6AssistUpdated { revision, room_id });
                     }
                 }
-                RoomUpdate::All => updates.push(ServerEvent::RoomsUpdated {
-                    revision,
-                    room_id: None,
-                }),
+                RoomUpdate::All => {
+                    updates.push(ServerEvent::RoomsUpdated {
+                        revision,
+                        room_id: None,
+                    });
+                    // Profile changes also invalidate each active helper pool whose
+                    // display name changed, in stable room order at the same revision.
+                    for room in &next.rooms {
+                        if current.ipv6_assist.get(&room.room_id)
+                            != next.ipv6_assist.get(&room.room_id)
+                        {
+                            updates.push(ServerEvent::Ipv6AssistUpdated {
+                                revision,
+                                room_id: room.room_id.clone(),
+                            });
+                        }
+                    }
+                }
             }
         }
         let path = self.inner.data_file.clone();
@@ -466,6 +495,11 @@ impl ServerState {
                 }
             }
         }
+        for helpers in next.ipv6_assist.values_mut() {
+            if let Some(helper) = helpers.get_mut(&account.username) {
+                helper.display_name = display_name.clone();
+            }
+        }
         let rooms = next.rooms.clone();
         self.commit(current, next, Some(RoomUpdate::All)).await?;
         Ok(self.session_response(account, auth.expires_at, None, rooms))
@@ -570,6 +604,103 @@ impl ServerState {
         Ok(response)
     }
 
+    pub(crate) async fn ipv6_assist(
+        &self,
+        auth: Authenticated,
+        room_id: &str,
+    ) -> Result<RoomIpv6AssistPool, ApiError> {
+        let current = self.inner.database.lock().await;
+        let room = remembered_room(&current, &auth, room_id)?;
+        Ok(room_ipv6_assist_pool(
+            room,
+            current.ipv6_assist.get(room_id),
+        ))
+    }
+
+    pub(crate) async fn publish_ipv6_assist(
+        &self,
+        auth: Authenticated,
+        room_id: &str,
+        peer_id: String,
+        ipv6_urls: Vec<String>,
+        relay_capable: bool,
+    ) -> Result<RoomIpv6AssistPool, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        let room = remembered_room(&current, &auth, room_id)?;
+        let peer_id = peer_id.trim();
+        if peer_id.is_empty() || peer_id.len() > 128 || peer_id.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "peerId must contain 1-128 bytes after trimming, without control characters.",
+            ));
+        }
+        // Validate the entire request before constructing or modifying any live state.
+        let ipv6_urls = validate_ipv6_assist_urls(&ipv6_urls)?;
+        let helper = Ipv6AssistHelper {
+            username: auth.account.username.clone(),
+            display_name: room
+                .members
+                .iter()
+                .find(|member| member.username == auth.account.username)
+                .expect("membership checked under transaction lock")
+                .display_name
+                .clone(),
+            peer_id: peer_id.to_owned(),
+            ipv6_urls,
+            relay_capable,
+            updated_at: now_ms(),
+        };
+        let mut next = current.clone();
+        next.ipv6_assist
+            .entry(room_id.to_owned())
+            .or_default()
+            .insert(auth.account.username, helper);
+        let response = room_ipv6_assist_pool(room, next.ipv6_assist.get(room_id));
+        // Only the ordered event revision is durable, never the helper record.
+        self.commit(
+            current,
+            next,
+            Some(RoomUpdate::Ipv6Assist(room_id.to_owned())),
+        )
+        .await?;
+        Ok(response)
+    }
+
+    pub(crate) async fn withdraw_ipv6_assist(
+        &self,
+        auth: Authenticated,
+        room_id: &str,
+    ) -> Result<RoomIpv6AssistPool, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        let room = remembered_room(&current, &auth, room_id)?;
+        if !current
+            .ipv6_assist
+            .get(room_id)
+            .is_some_and(|helpers| helpers.contains_key(&auth.account.username))
+        {
+            return Ok(room_ipv6_assist_pool(
+                room,
+                current.ipv6_assist.get(room_id),
+            ));
+        }
+        let mut next = current.clone();
+        let helpers = next
+            .ipv6_assist
+            .get_mut(room_id)
+            .expect("helper checked under transaction lock");
+        helpers.remove(&auth.account.username);
+        if helpers.is_empty() {
+            next.ipv6_assist.remove(room_id);
+        }
+        let response = room_ipv6_assist_pool(room, next.ipv6_assist.get(room_id));
+        self.commit(
+            current,
+            next,
+            Some(RoomUpdate::Ipv6Assist(room_id.to_owned())),
+        )
+        .await?;
+        Ok(response)
+    }
+
     pub(crate) async fn create_room(
         &self,
         auth: Authenticated,
@@ -652,6 +783,7 @@ impl ServerState {
         let mut next = current.clone();
         next.rooms.retain(|room| room.room_id != room_id);
         next.announcements.remove(room_id);
+        next.ipv6_assist.remove(room_id);
         self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
             .await
     }
@@ -695,6 +827,12 @@ impl ServerState {
             announcements.remove(&username);
             if announcements.is_empty() {
                 next.announcements.remove(room_id);
+            }
+        }
+        if let Some(helpers) = next.ipv6_assist.get_mut(room_id) {
+            helpers.remove(&username);
+            if helpers.is_empty() {
+                next.ipv6_assist.remove(room_id);
             }
         }
         self.commit(current, next, Some(RoomUpdate::Room(room_id.to_owned())))
@@ -861,6 +999,77 @@ fn room_announcements(
     RoomAnnouncements {
         room_id: room.room_id.clone(),
         announcements,
+    }
+}
+
+fn room_ipv6_assist_pool(
+    room: &LobbyRoom,
+    stored: Option<&HashMap<String, Ipv6AssistHelper>>,
+) -> RoomIpv6AssistPool {
+    RoomIpv6AssistPool {
+        room_id: room.room_id.clone(),
+        // Stable membership order, independent of publication or HashMap order.
+        helpers: room
+            .members
+            .iter()
+            .filter_map(|member| stored?.get(&member.username).cloned())
+            .collect(),
+    }
+}
+
+fn validate_ipv6_assist_urls(urls: &[String]) -> Result<Vec<String>, ApiError> {
+    if !(1..=4).contains(&urls.len()) {
+        return Err(ApiError::bad_request("ipv6Urls must contain 1-4 URLs."));
+    }
+    let mut seen = HashSet::new();
+    let mut canonical = Vec::new();
+    for (index, url) in urls.iter().enumerate() {
+        let url = canonical_ipv6_assist_url(url).ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "ipv6Urls[{index}] must be udp://[<global-unicast-ipv6>]:<port> or \
+                 tcp://[<global-unicast-ipv6>]:<port>, with a port in 1-65535 and no other URL components."
+            ))
+        })?;
+        if seen.insert(url.clone()) {
+            canonical.push(url);
+        }
+    }
+    Ok(canonical)
+}
+
+fn canonical_ipv6_assist_url(url: &str) -> Option<String> {
+    // Deliberately parse only this small grammar. General URL parsers may accept
+    // credentials, trailing slashes, whitespace, zone IDs or escaped hostnames.
+    let (scheme, authority) = url.split_once("://[")?;
+    if !matches!(scheme, "udp" | "tcp") {
+        return None;
+    }
+    let (address, port) = authority.split_once("]:")?;
+    let address: Ipv6Addr = address.parse().ok()?;
+    if !is_global_unicast_ipv6(address)
+        || port.is_empty()
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    (port != 0).then(|| format!("{scheme}://[{address}]:{port}"))
+}
+
+fn is_global_unicast_ipv6(address: Ipv6Addr) -> bool {
+    let segments = address.segments();
+    // Restrict to 2000::/3 first, excluding local, multicast, mapped IPv4, etc.
+    if segments[0] & 0xe000 != 0x2000 {
+        return false;
+    }
+    match (segments[0], segments[1]) {
+        // Teredo, benchmarking, documentation, ORCHID/ORCHIDv2 and 6to4.
+        (0x2001, 0 | 0x0db8) | (0x2002, _) => false,
+        (0x2001, 2) if segments[2] == 0 => false,
+        (0x2001, subnet) if matches!(subnet & 0xfff0, 0x0010 | 0x0020) => false,
+        // The second documentation prefix, 3fff::/20 (RFC 9637).
+        (0x3fff, subnet) if subnet & 0xf000 == 0 => false,
+        _ => true,
     }
 }
 

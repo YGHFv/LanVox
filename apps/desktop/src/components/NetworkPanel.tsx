@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, AlertTriangle, ArrowDownToLine, Check, Copy, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
+import { Activity, AlertTriangle, ArrowDownToLine, Check, Copy, Globe, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
 import { type EngineLogEntry } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
 import { IconButton, Tag, modeLabels, peerName, virtualIp } from "./ui";
@@ -84,6 +84,116 @@ function LogConsole() {
         </button>
       </div>
     </section>
+  );
+}
+
+function Ipv6AssistCard({
+  copiedUrl,
+  onCopy,
+}: {
+  copiedUrl: string | null;
+  onCopy: (value: string, label: string) => void;
+}) {
+  const { ipv6Capabilities, ipv6AssistStatus, roomIpv6Helpers, preferences, probeIpv6 } = useLanVoxStore();
+  const [probing, setProbing] = useState(false);
+
+  const hasPublicV6 = ipv6AssistStatus.local_has_public_ipv6 || ipv6Capabilities.has_public_ipv6;
+  const assistingLocal = hasPublicV6 && preferences.ipv6AssistEnabled && ipv6AssistStatus.local_assist_urls.length > 0;
+  const firstAddr = ipv6Capabilities.global_ipv6_addrs[0] ?? null;
+
+  async function handleProbe() {
+    setProbing(true);
+    try {
+      await probeIpv6();
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  return (
+    <div className="inspector-block audio-telemetry">
+      <div className="inspector-subhead">
+        <span className="telemetry-title">
+          <Globe size={12} /> IPv6 辅助组网
+        </span>
+        <div className="console-btns">
+          <Tag tone={assistingLocal || roomIpv6Helpers.length > 0 ? "green" : hasPublicV6 ? "amber" : "neutral"}>
+            {assistingLocal
+              ? "本机辅助中"
+              : roomIpv6Helpers.length > 0
+                ? `${roomIpv6Helpers.length} 位队友辅助`
+                : hasPublicV6
+                  ? "公网 IPv6 就绪"
+                  : "仅 IPv4/内网"}
+          </Tag>
+          <IconButton label="重新探测公网 IPv6" disabled={probing} onClick={() => void handleProbe()}>
+            <RefreshCw size={11} className={probing ? "spin-icon" : ""} />
+          </IconButton>
+        </div>
+      </div>
+
+      <div className="kv-row">
+        <span>本机公网 IPv6</span>
+        <strong className="mono" title={firstAddr ?? undefined}>
+          {firstAddr
+            ? `${firstAddr.length > 22 ? `${firstAddr.slice(0, 19)}…` : firstAddr}${
+                ipv6Capabilities.global_ipv6_addrs.length > 1
+                  ? ` (+${ipv6Capabilities.global_ipv6_addrs.length - 1})`
+                  : ""
+              }`
+            : "未检测到"}
+        </strong>
+      </div>
+
+      <div className="kv-row">
+        <span>辅助策略</span>
+        <strong>
+          {!hasPublicV6
+            ? "等待 IPv6 队友协助"
+            : preferences.ipv6AssistEnabled
+              ? "已开启自动中继引导"
+              : "已在设置中关闭"}
+        </strong>
+      </div>
+
+      {ipv6AssistStatus.local_assist_urls.length > 0 && preferences.ipv6AssistEnabled && (
+        <div className="url-list">
+          {ipv6AssistStatus.local_assist_urls.slice(0, 2).map((url) => (
+            <button
+              type="button"
+              className="url-item mono"
+              key={url}
+              onClick={() => onCopy(url, "IPv6 辅助引导地址")}
+              title="复制本机 IPv6 辅助引导地址"
+            >
+              <span>{url}</span>
+              {copiedUrl === url ? <Check size={11} className="text-green" /> : <Copy size={11} />}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {roomIpv6Helpers.length > 0 && (
+        <div className="telemetry-peers">
+          {roomIpv6Helpers.map((helper) => (
+            <div className="ipv6-helper-row" key={helper.username}>
+              <span className="dot green" />
+              <span className="path-name">{helper.displayName}</span>
+              <span className="mono muted">{helper.ipv6Urls.length} 入口</span>
+              {helper.ipv6Urls[0] && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => onCopy(helper.ipv6Urls[0], `${helper.displayName} 的 IPv6 引导地址`)}
+                >
+                  复制
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -293,6 +403,7 @@ export function NetworkPanel() {
         </div>
       )}
 
+      <Ipv6AssistCard copiedUrl={copiedUrl} onCopy={(value, label) => void copyText(value, label)} />
       <AudioTelemetryCard />
       <LogConsole />
     </aside>

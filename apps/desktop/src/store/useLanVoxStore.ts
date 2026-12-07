@@ -3,6 +3,8 @@ import {
   DEMO_PLACEHOLDER_SERVER_URL,
   DockerApiError,
   emptyAudioTelemetry,
+  emptyIpv6AssistStatus,
+  emptyIpv6Capabilities,
   emptySnapshot,
   encodeDemoTicket,
   isTauri,
@@ -11,12 +13,16 @@ import {
   type AudioTelemetry,
   type CreateRoomOptions,
   type DockerAccount,
+  type DockerIpv6AssistHelper,
   type DockerLobbyRoom,
   type DockerRoomMember,
   type DockerServerConnectOptions,
+  type Ipv6AssistStatus,
+  type Ipv6Capabilities,
   type JoinRoomOptions,
   type NetworkMode,
   type PlatformInfo,
+  type RemotePeerVideoStats,
   type RoomSnapshot,
   type VideoCapabilities,
 } from "../lib/lanvoxApi";
@@ -38,6 +44,7 @@ export interface Preferences {
   fps: "60" | "120";
   codec: "AV1" | "HEVC" | "H.264";
   loopback: "process" | "exclude";
+  ipv6AssistEnabled: boolean;
 }
 
 export interface DockerAssistState {
@@ -70,6 +77,7 @@ const defaultPreferences: Preferences = {
   fps: "60",
   codec: "AV1",
   loopback: "process",
+  ipv6AssistEnabled: true,
 };
 
 const defaultDockerAssist: DockerAssistState = {
@@ -194,6 +202,10 @@ interface LanVoxStore {
   snapshot: RoomSnapshot;
   platformInfo: PlatformInfo | null;
   videoCapabilities: VideoCapabilities | null;
+  ipv6Capabilities: Ipv6Capabilities;
+  ipv6AssistStatus: Ipv6AssistStatus;
+  roomIpv6Helpers: DockerIpv6AssistHelper[];
+  remoteVideoPeers: RemotePeerVideoStats[];
   audioTelemetry: AudioTelemetry;
   displayName: string;
   preferences: Preferences;
@@ -212,6 +224,7 @@ interface LanVoxStore {
   volumes: Record<string, number>;
   setDisplayName: (name: string) => void;
   setPreferences: (patch: Partial<Preferences>) => void;
+  probeIpv6: () => Promise<void>;
   setSettingsOpen: (open: boolean, tab?: SettingsTab) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setNetGraphOpen: (open: boolean) => void;
@@ -299,13 +312,94 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     stopDockerEvents = null;
   };
 
+  const syncRoomIpv6Assist = async (roomId: string | null, publishLocal: boolean) => {
+    const { dockerServer, snapshot, preferences } = get();
+    if (!roomId || !isLiveDocker(dockerServer)) {
+      if (!roomId) set({ roomIpv6Helpers: [] });
+      return;
+    }
+    try {
+      const status = await lanvoxApi.getIpv6AssistStatus().catch(() => get().ipv6AssistStatus);
+      set({ ipv6AssistStatus: status });
+      if (
+        publishLocal &&
+        snapshot.connected &&
+        snapshot.local_peer_id &&
+        preferences.ipv6AssistEnabled &&
+        status.local_has_public_ipv6 &&
+        status.local_assist_urls.length > 0
+      ) {
+        const pool = await lanvoxApi.publishDockerRoomIpv6Helper(
+          dockerServer.serverUrl,
+          dockerServer.token,
+          roomId,
+          snapshot.local_peer_id,
+          status.local_assist_urls.slice(0, 4),
+          true,
+        );
+        set({ roomIpv6Helpers: pool.helpers });
+        return;
+      }
+      if (!publishLocal) {
+        await lanvoxApi.withdrawDockerRoomIpv6Helper(dockerServer.serverUrl, dockerServer.token, roomId).catch(() => {});
+      }
+      const pool = await lanvoxApi.fetchDockerRoomIpv6Helpers(dockerServer.serverUrl, dockerServer.token, roomId);
+      set({ roomIpv6Helpers: pool.helpers });
+    } catch (error) {
+      handleDockerAuthFailure(error);
+    }
+  };
+
+  const syncRoomVoiceAnnouncements = async (roomId: string | null, publishLocal: boolean) => {
+    const { dockerServer, snapshot } = get();
+    if (!isTauri || !roomId || !snapshot.connected || !isLiveDocker(dockerServer)) return;
+    try {
+      if (publishLocal && snapshot.local_peer_id) {
+        const localAnn = await lanvoxApi.getLocalVoiceAnnouncement().catch(() => null);
+        if (localAnn) {
+          await lanvoxApi.publishDockerRoomAnnouncement(
+            dockerServer.serverUrl,
+            dockerServer.token,
+            roomId,
+            snapshot.local_peer_id,
+            localAnn,
+          );
+        }
+      }
+      const list = await lanvoxApi.fetchDockerRoomAnnouncements(dockerServer.serverUrl, dockerServer.token, roomId);
+      const localPeerId = snapshot.local_peer_id;
+      const remotePayloads = list.announcements
+        .filter((item) => item.peerId !== localPeerId && item.payload !== null && item.payload !== undefined)
+        .map((item) => item.payload);
+      if (remotePayloads.length > 0) {
+        await lanvoxApi.registerRemoteVoiceAnnouncements(remotePayloads).catch(() => 0);
+      }
+    } catch (error) {
+      handleDockerAuthFailure(error);
+    }
+  };
+
   const openDockerEvents = () => {
     closeDockerEvents();
     const ds = get().dockerServer;
     if (!isLiveDocker(ds)) return;
-    stopDockerEvents = lanvoxApi.subscribeDockerEvents(ds.serverUrl, ds.token, () => {
-      void get().refreshDockerRooms();
-    });
+    stopDockerEvents = lanvoxApi.subscribeDockerEvents(
+      ds.serverUrl,
+      ds.token,
+      () => {
+        void get().refreshDockerRooms();
+      },
+      (roomId) => {
+        if (get().dockerServer.activeRoomId === roomId) {
+          void syncRoomVoiceAnnouncements(roomId, false);
+        }
+      },
+      (roomId) => {
+        if (get().dockerServer.activeRoomId === roomId) {
+          void syncRoomIpv6Assist(roomId, false);
+        }
+      },
+    );
   };
 
   const handleDockerAuthFailure = (error: unknown): boolean => {
@@ -421,6 +515,10 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     snapshot: emptySnapshot(),
     platformInfo: null,
     videoCapabilities: null,
+    ipv6Capabilities: emptyIpv6Capabilities(),
+    ipv6AssistStatus: emptyIpv6AssistStatus(),
+    roomIpv6Helpers: [],
+    remoteVideoPeers: [],
     audioTelemetry: emptyAudioTelemetry(),
     displayName: profile.displayName,
     preferences: profile.preferences,
@@ -482,6 +580,29 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             next.outputDevice === "default" ? null : next.outputDevice,
           )
           .catch(() => {});
+      }
+      if (typeof patch.ipv6AssistEnabled === "boolean") {
+        void lanvoxApi
+          .setIpv6AssistEnabled(patch.ipv6AssistEnabled)
+          .then((status) => {
+            set({ ipv6AssistStatus: status });
+            const activeRoomId = get().dockerServer.activeRoomId;
+            if (activeRoomId) {
+              void syncRoomIpv6Assist(activeRoomId, patch.ipv6AssistEnabled === true);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    probeIpv6: async () => {
+      try {
+        const [caps, status] = await Promise.all([
+          lanvoxApi.probeIpv6Capabilities(),
+          lanvoxApi.getIpv6AssistStatus(),
+        ]);
+        set({ ipv6Capabilities: caps, ipv6AssistStatus: status });
+      } catch {
+        /* ignore probe errors */
       }
     },
     setSettingsOpen: (settingsOpen, tab) =>
@@ -595,10 +716,35 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       if (snapshot.connected && dockerServer.activeRoomId === roomId) return;
       const prevRoomId = dockerServer.activeRoomId;
       const nickname = displayName.trim() || dockerServer.account?.displayName || "Player One";
-      await roomAction("join", () => lanvoxApi.joinRoom({ ticketUri: room.ticketUri, displayName: nickname }));
+      let extraBootstrapPeers: string[] = [];
+      if (isLiveDocker(dockerServer)) {
+        try {
+          const pool = await lanvoxApi.fetchDockerRoomIpv6Helpers(
+            dockerServer.serverUrl,
+            dockerServer.token,
+            roomId,
+          );
+          set({ roomIpv6Helpers: pool.helpers });
+          extraBootstrapPeers = pool.helpers.flatMap((h) => h.ipv6Urls).slice(0, 8);
+        } catch {
+          /* proceed with base ticket bootstrap peers */
+        }
+      }
+      await roomAction("join", () =>
+        lanvoxApi.joinRoom({
+          ticketUri: room.ticketUri,
+          displayName: nickname,
+          extraBootstrapPeers: extraBootstrapPeers.length > 0 ? extraBootstrapPeers : undefined,
+        }),
+      );
       if (get().snapshot.connected) {
-        if (prevRoomId && prevRoomId !== roomId) await markMemberPresence(prevRoomId, false);
+        if (prevRoomId && prevRoomId !== roomId) {
+          await syncRoomIpv6Assist(prevRoomId, false);
+          await markMemberPresence(prevRoomId, false);
+        }
         await markMemberPresence(roomId, true);
+        void syncRoomIpv6Assist(roomId, get().preferences.ipv6AssistEnabled);
+        void syncRoomVoiceAnnouncements(roomId, true);
       }
     },
 
@@ -809,9 +955,11 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       void (async () => {
         try {
           const prefs = get().preferences;
-          const [platformInfo, videoCapabilities] = await Promise.all([
+          const [platformInfo, videoCapabilities, ipv6Capabilities, ipv6AssistStatus] = await Promise.all([
             lanvoxApi.getPlatformInfo().catch(() => null),
             lanvoxApi.probeVideoCapabilities().catch(() => null),
+            lanvoxApi.probeIpv6Capabilities().catch(() => null),
+            lanvoxApi.setIpv6AssistEnabled(prefs.ipv6AssistEnabled).catch(() => null),
             lanvoxApi.setInputGain(prefs.inputGain).catch(() => null),
             lanvoxApi.setAudioDspOptions(prefs.agc, prefs.dtx).catch(() => null),
             lanvoxApi
@@ -824,6 +972,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           if (!disposed) {
             if (platformInfo) set({ platformInfo });
             if (videoCapabilities) set({ videoCapabilities });
+            if (ipv6Capabilities) set({ ipv6Capabilities });
+            if (ipv6AssistStatus) set({ ipv6AssistStatus });
           }
 
           const stop = await lanvoxApi.subscribe((snapshot) => {
@@ -874,6 +1024,14 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
                   if (!disposed) set({ audioTelemetry });
                 })
                 .catch(() => {});
+              if (get().snapshot.connected) {
+                void lanvoxApi
+                  .listRemoteVideoPeers()
+                  .then((remoteVideoPeers) => {
+                    if (!disposed) set({ remoteVideoPeers });
+                  })
+                  .catch(() => {});
+              }
             }, 600);
           }
         } catch (error) {
@@ -908,6 +1066,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         if (isLiveDocker(dockerServer)) {
           if (existing) {
             await markMemberPresence(existing.roomId, true);
+            void syncRoomIpv6Assist(existing.roomId, get().preferences.ipv6AssistEnabled);
+            void syncRoomVoiceAnnouncements(existing.roomId, true);
           } else {
             try {
               const created = await lanvoxApi.createDockerRoom(dockerServer.serverUrl, dockerServer.token, {
@@ -917,6 +1077,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
               });
               upsertRoomInState(created, created.roomId);
               await markMemberPresence(created.roomId, true);
+              void syncRoomIpv6Assist(created.roomId, get().preferences.ipv6AssistEnabled);
+              void syncRoomVoiceAnnouncements(created.roomId, true);
             } catch (error) {
               handleDockerAuthFailure(error);
             }
@@ -980,9 +1142,14 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         const matched = dockerServer.lobbyRooms.find(
           (r) => r.ticketUri === options.ticketUri || (snapshot.room_name && r.roomName === snapshot.room_name),
         );
-        if (prevRoomId && prevRoomId !== matched?.roomId) await markMemberPresence(prevRoomId, false);
+        if (prevRoomId && prevRoomId !== matched?.roomId) {
+          await syncRoomIpv6Assist(prevRoomId, false);
+          await markMemberPresence(prevRoomId, false);
+        }
         if (matched) {
           await markMemberPresence(matched.roomId, true);
+          void syncRoomIpv6Assist(matched.roomId, get().preferences.ipv6AssistEnabled);
+          void syncRoomVoiceAnnouncements(matched.roomId, true);
         } else if (!isLiveDocker(dockerServer) && snapshot.room_name && snapshot.ticket_uri) {
           const newId = `room-${Date.now()}`;
           const remembered: DockerLobbyRoom = {
@@ -1019,10 +1186,11 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
     leaveRoom: async () => {
       const activeId = get().dockerServer.activeRoomId;
+      if (activeId) await syncRoomIpv6Assist(activeId, false);
       await roomAction("leave", () => lanvoxApi.leaveRoom());
       if (!get().snapshot.connected) {
         if (activeId) await markMemberPresence(activeId, false);
-        set({ volumes: {} });
+        set({ volumes: {}, roomIpv6Helpers: [], remoteVideoPeers: [] });
       }
     },
 

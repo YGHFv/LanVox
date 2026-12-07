@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -5,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use lanvox_core::{
     AudioDeviceInfo, AudioTelemetry, LanVoxEngine, MediaTopology, NoiseSuppressionMode,
-    RoomSnapshot,
+    RoomSnapshot, VideoPacket,
 };
 use lanvox_net::TunnelPrivilegeMode;
 use lanvox_proto::NetworkMode;
 use lanvox_video::{
-    resize_rgba_to_fit, CaptureSourceDescriptor, CapturedFrame, FrameCapturer, ScreenSharePipeline,
-    VideoCodec, VideoEncoderConfig, VideoTelemetry, WindowsFrameCapturer,
+    resize_rgba_to_fit, CaptureSourceDescriptor, CapturedFrame, EncodedVideoFrame, FrameCapturer,
+    ScreenSharePipeline, VideoCodec, VideoEncoderConfig, VideoError, VideoPacketizer,
+    VideoTelemetry, WindowsFrameCapturer,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
@@ -146,6 +148,22 @@ struct VideoPreviewFrameDto {
     rgba_base64: String,
 }
 
+impl VideoPreviewFrameDto {
+    fn from_frame(frame: &CapturedFrame) -> Self {
+        Self {
+            width: frame.width,
+            height: frame.height,
+            timestamp_us: frame.timestamp_us,
+            rgba_base64: encode_base64(&frame.rgba),
+        }
+    }
+
+    fn fitted(frame: &CapturedFrame) -> Option<Self> {
+        let frame = resize_rgba_to_fit(frame, 640, 360).ok()?;
+        Some(Self::from_frame(&frame))
+    }
+}
+
 /// Standard RFC 4648 alphabet and padding, without a dependency or line wrapping.
 fn encode_base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -189,6 +207,83 @@ fn screen_share_encoder_config(
     }
 }
 
+// voice_session recommends 1100 payload bytes for the transport's 1200-byte MTU.
+// ScreenSharePipeline currently has no payload-limit setter (its default is 1160).
+const QUIC_VIDEO_MAX_PAYLOAD_BYTES: usize = 1100;
+const VIDEO_FORWARD_QUEUE_CAPACITY: usize = 2;
+
+struct VideoPacketForwarder {
+    sender: tokio::sync::mpsc::Sender<Vec<VideoPacket>>,
+    keyframe_requested: Arc<AtomicBool>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl VideoPacketForwarder {
+    fn start(engine: Arc<LanVoxEngine>) -> Option<Self> {
+        // Synchronous embedders/tests still get local capture without a runtime.
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(VIDEO_FORWARD_QUEUE_CAPACITY);
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let request = Arc::clone(&keyframe_requested);
+        let worker = runtime.spawn(async move {
+            while let Some(packets) = receiver.recv().await {
+                if engine.send_video_packets(packets).await == 0 {
+                    // No live transport must not strand a later peer on deltas.
+                    request.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        Some(Self {
+            sender,
+            keyframe_requested,
+            worker,
+        })
+    }
+}
+
+impl Drop for VideoPacketForwarder {
+    fn drop(&mut self) {
+        // Cancel queued/in-flight sends even if the engine's session lock is busy.
+        self.worker.abort();
+    }
+}
+
+/// Refragment one complete, ordered batch produced by our local pipeline. Keep a
+/// separate packet sequence because smaller QUIC fragments change packet counts.
+fn repacketize_video_frame(
+    packets: Vec<VideoPacket>,
+    packetizer: &mut VideoPacketizer,
+) -> Result<Vec<VideoPacket>, VideoError> {
+    let header = packets.first().ok_or(VideoError::EmptyFrame)?.header;
+    let mut payload = Vec::with_capacity(packets.iter().map(|packet| packet.payload.len()).sum());
+    for packet in packets {
+        payload.extend_from_slice(&packet.payload);
+    }
+    packetizer.packetize(&EncodedVideoFrame {
+        frame_id: header.frame_id,
+        timestamp: header.timestamp,
+        codec: VideoCodec::LanVoxScreen,
+        keyframe: header.flags.is_key_frame(),
+        payload,
+    })
+}
+
+fn queue_video_frame(
+    pipeline: &mut ScreenSharePipeline,
+    packets: Vec<VideoPacket>,
+    packetizer: &mut VideoPacketizer,
+    sender: &tokio::sync::mpsc::Sender<Vec<VideoPacket>>,
+) {
+    let queued = repacketize_video_frame(packets, packetizer)
+        .ok()
+        .is_some_and(|packets| sender.try_send(packets).is_ok());
+    if !queued {
+        // Drop a whole excess/oversized frame, not individual fragments. The
+        // next published frame must not reference an unsent codec frame.
+        pipeline.request_keyframe();
+    }
+}
+
 struct ScreenShareWorkerState {
     pipeline: ScreenSharePipeline,
     // Cache only the fitted frame. IPC clones the Arc and encodes outside locks.
@@ -199,11 +294,26 @@ struct ScreenShareSession {
     shared: Arc<Mutex<ScreenShareWorkerState>>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    forwarder: Option<VideoPacketForwarder>,
 }
 
 impl ScreenShareSession {
-    fn start(pipeline: ScreenSharePipeline) -> Result<(Self, VideoTelemetry), String> {
+    fn start(
+        pipeline: ScreenSharePipeline,
+        forwarder: Option<VideoPacketForwarder>,
+    ) -> Result<(Self, VideoTelemetry), String> {
         let initial_telemetry = pipeline.telemetry();
+        let outbound = forwarder.as_ref().map(|forwarder| {
+            (
+                forwarder.sender.clone(),
+                Arc::clone(&forwarder.keyframe_requested),
+            )
+        });
+        let mut packetizer = VideoPacketizer::with_max_payload_bytes(
+            lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+            QUIC_VIDEO_MAX_PAYLOAD_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
         let mut session = Self {
             shared: Arc::new(Mutex::new(ScreenShareWorkerState {
                 pipeline,
@@ -211,6 +321,7 @@ impl ScreenShareSession {
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
+            forwarder,
         };
         let shared = Arc::clone(&session.shared);
         let stop_flag = Arc::clone(&session.stop_flag);
@@ -221,14 +332,28 @@ impl ScreenShareSession {
                     while !stop_flag.load(Ordering::Relaxed) {
                         let delay = {
                             let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                            // Errors are retained by the pipeline's telemetry. Do not
-                            // retain outbound packet batches in this local preview worker.
-                            if matches!(shared.pipeline.poll_outbound(), Ok(Some(_))) {
+                            if outbound
+                                .as_ref()
+                                .is_some_and(|(_, request)| request.swap(false, Ordering::Relaxed))
+                            {
+                                shared.pipeline.request_keyframe();
+                            }
+                            // Capture/encode errors remain in pipeline telemetry.
+                            if let Ok(Some(packets)) = shared.pipeline.poll_outbound() {
                                 shared.preview = shared
                                     .pipeline
                                     .latest_preview_frame()
                                     .and_then(|frame| resize_rgba_to_fit(frame, 640, 360).ok())
                                     .map(Arc::new);
+                                if let Some((sender, _)) = &outbound {
+                                    // No runtime calls or transport waits on this OS thread.
+                                    queue_video_frame(
+                                        &mut shared.pipeline,
+                                        packets,
+                                        &mut packetizer,
+                                        sender,
+                                    );
+                                }
                             }
                             shared
                                 .pipeline
@@ -263,6 +388,7 @@ impl ScreenShareSession {
 
     fn stop(&mut self) -> VideoTelemetry {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.forwarder.take();
         // Join without holding shared: an in-flight capture must finish first.
         let panicked = self.worker.take().is_some_and(|worker| {
             worker.thread().unpark();
@@ -297,13 +423,15 @@ impl ScreenShareManager {
         descriptor: &CaptureSourceDescriptor,
         capturer: Box<dyn FrameCapturer>,
         config: VideoEncoderConfig,
+        forwarder: Option<VideoPacketForwarder>,
     ) -> Result<VideoTelemetry, String> {
         self.stop();
         let mut pipeline =
-            ScreenSharePipeline::new(capturer, config, 2).map_err(|e| e.to_string())?;
+            ScreenSharePipeline::new(capturer, config, lanvox_core::VIDEO_MEDIA_STREAM_ID as u8)
+                .map_err(|e| e.to_string())?;
         pipeline.set_source(descriptor);
         pipeline.start();
-        let (session, telemetry) = ScreenShareSession::start(pipeline)?;
+        let (session, telemetry) = ScreenShareSession::start(pipeline, forwarder)?;
         self.session = Some(session);
         Ok(telemetry)
     }
@@ -337,7 +465,82 @@ fn normalize_audio_device_id(device_id: Option<String>) -> Option<String> {
     device_id.filter(|id| !id.is_empty() && id != "default")
 }
 
+fn parse_voice_announcements(
+    announcements: Vec<serde_json::Value>,
+) -> Vec<lanvox_core::VoicePeerAnnouncement> {
+    announcements
+        .into_iter()
+        .filter_map(|announcement| serde_json::from_value(announcement).ok())
+        .collect()
+}
+
 impl AppState {
+    // Own the engine in each future: Tauri's non-Result async replies cannot
+    // retain a borrowed State guard (tauri-apps/tauri#2533).
+    fn probe_ipv6_capabilities(
+        &self,
+    ) -> impl Future<Output = lanvox_core::Ipv6Capabilities> + Send + 'static {
+        let engine = Arc::clone(&self.engine);
+        async move { engine.probe_ipv6_capabilities().await }
+    }
+
+    fn get_ipv6_assist_status(
+        &self,
+    ) -> impl Future<Output = lanvox_core::Ipv6AssistStatus> + Send + 'static {
+        let engine = Arc::clone(&self.engine);
+        async move { engine.ipv6_assist_status().await }
+    }
+
+    fn set_ipv6_assist_enabled(
+        &self,
+        enabled: bool,
+    ) -> impl Future<Output = lanvox_core::Ipv6AssistStatus> + Send + 'static {
+        let engine = Arc::clone(&self.engine);
+        async move { engine.set_ipv6_assist_enabled(enabled).await }
+    }
+
+    fn get_local_voice_announcement(
+        &self,
+    ) -> impl Future<Output = Option<serde_json::Value>> + Send + 'static {
+        let engine = Arc::clone(&self.engine);
+        async move {
+            engine
+                .local_voice_announcement()
+                .await
+                .and_then(|announcement| serde_json::to_value(announcement).ok())
+        }
+    }
+
+    fn register_remote_voice_announcements(
+        &self,
+        announcements: Vec<serde_json::Value>,
+    ) -> impl Future<Output = usize> + Send + 'static {
+        let engine = Arc::clone(&self.engine);
+        async move {
+            engine
+                .register_remote_voice_announcements(parse_voice_announcements(announcements))
+                .await
+        }
+    }
+
+    fn list_remote_video_peers(
+        &self,
+    ) -> impl Future<Output = Vec<lanvox_core::RemotePeerVideoStats>> + Send + 'static {
+        let engine = Arc::clone(&self.engine);
+        async move { engine.list_remote_video_peers().await }
+    }
+
+    fn get_remote_video_preview(
+        &self,
+        peer_id: String,
+    ) -> impl Future<Output = Option<VideoPreviewFrameDto>> + Send + 'static {
+        let engine = Arc::clone(&self.engine);
+        async move {
+            let frame = engine.remote_video_preview(&peer_id).await?;
+            VideoPreviewFrameDto::fitted(&frame)
+        }
+    }
+
     fn start_screen_share(
         &self,
         source_id: &str,
@@ -360,7 +563,12 @@ impl AppState {
             u32::from(config.height),
         )
         .map_err(|e| e.to_string())?;
-        manager.start_with_capturer(&descriptor, Box::new(capturer), config)
+        manager.start_with_capturer(
+            &descriptor,
+            Box::new(capturer),
+            config,
+            VideoPacketForwarder::start(Arc::clone(&self.engine)),
+        )
     }
 
     fn stop_screen_share(&self) -> VideoTelemetry {
@@ -383,17 +591,11 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .preview()?;
-        Some(VideoPreviewFrameDto {
-            width: frame.width,
-            height: frame.height,
-            timestamp_us: frame.timestamp_us,
-            rgba_base64: encode_base64(&frame.rgba),
-        })
+        Some(VideoPreviewFrameDto::from_frame(&frame))
     }
 
     fn set_audio_dsp_options(&self, agc_enabled: bool, dtx_enabled: bool) {
-        self.engine
-            .set_audio_dsp_options(agc_enabled, dtx_enabled);
+        self.engine.set_audio_dsp_options(agc_enabled, dtx_enabled);
     }
 
     fn select_audio_devices(
@@ -442,13 +644,70 @@ async fn join_room(
     state: State<'_, AppState>,
     ticket_uri: String,
     display_name: String,
+    extra_bootstrap_peers: Option<Vec<String>>,
 ) -> Result<RoomSnapshotDto, String> {
     state
         .engine
-        .join_room_uri(&ticket_uri, display_name)
+        .join_room_with_extra_bootstrap(
+            &ticket_uri,
+            &display_name,
+            extra_bootstrap_peers.unwrap_or_default(),
+        )
         .await
         .map(RoomSnapshotDto::from)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn probe_ipv6_capabilities(
+    state: State<'_, AppState>,
+) -> impl Future<Output = lanvox_core::Ipv6Capabilities> + Send + 'static {
+    state.probe_ipv6_capabilities()
+}
+
+#[tauri::command(async)]
+fn get_ipv6_assist_status(
+    state: State<'_, AppState>,
+) -> impl Future<Output = lanvox_core::Ipv6AssistStatus> + Send + 'static {
+    state.get_ipv6_assist_status()
+}
+
+#[tauri::command(async)]
+fn set_ipv6_assist_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> impl Future<Output = lanvox_core::Ipv6AssistStatus> + Send + 'static {
+    state.set_ipv6_assist_enabled(enabled)
+}
+
+#[tauri::command(async)]
+fn get_local_voice_announcement(
+    state: State<'_, AppState>,
+) -> impl Future<Output = Option<serde_json::Value>> + Send + 'static {
+    state.get_local_voice_announcement()
+}
+
+#[tauri::command(async)]
+fn register_remote_voice_announcements(
+    state: State<'_, AppState>,
+    announcements: Vec<serde_json::Value>,
+) -> impl Future<Output = usize> + Send + 'static {
+    state.register_remote_voice_announcements(announcements)
+}
+
+#[tauri::command(async)]
+fn list_remote_video_peers(
+    state: State<'_, AppState>,
+) -> impl Future<Output = Vec<lanvox_core::RemotePeerVideoStats>> + Send + 'static {
+    state.list_remote_video_peers()
+}
+
+#[tauri::command(async)]
+fn get_remote_video_preview(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> impl Future<Output = Option<VideoPreviewFrameDto>> + Send + 'static {
+    state.get_remote_video_preview(peer_id)
 }
 
 #[tauri::command]
@@ -522,7 +781,7 @@ fn get_audio_telemetry(state: State<'_, AppState>) -> AudioTelemetry {
 }
 
 #[tauri::command]
-fn start_screen_share(
+async fn start_screen_share(
     state: State<'_, AppState>,
     source_id: String,
     max_width: u16,
@@ -592,6 +851,13 @@ pub fn run() {
             stop_screen_share,
             get_video_telemetry,
             get_video_preview_frame,
+            probe_ipv6_capabilities,
+            get_ipv6_assist_status,
+            set_ipv6_assist_enabled,
+            get_local_voice_announcement,
+            register_remote_voice_announcements,
+            list_remote_video_peers,
+            get_remote_video_preview,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LanVox desktop application")
@@ -722,6 +988,7 @@ mod tests {
                 &descriptor,
                 Box::new(capturer),
                 screen_share_encoder_config(width, height, fps),
+                VideoPacketForwarder::start(Arc::clone(&state.engine)),
             )
             .expect("start synthetic share");
         (
@@ -731,6 +998,333 @@ mod tests {
                 dropped: dropped_rx,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn ipv6_capability_probe_and_assist_toggle_round_trip_without_a_room() {
+        let state = AppState::default();
+        let initial = state.get_ipv6_assist_status().await;
+        assert!(initial.assist_enabled);
+        assert!(initial.local_assist_urls.is_empty());
+        assert_eq!(initial.active_helper_count, 0);
+
+        // The core only enumerates local interfaces: no sockets or remote probes.
+        let capabilities = state.probe_ipv6_capabilities().await;
+        assert_eq!(
+            capabilities.has_public_ipv6,
+            !capabilities.global_ipv6_addrs.is_empty()
+        );
+        assert_eq!(capabilities.can_assist_peers, capabilities.has_public_ipv6);
+        assert_eq!(
+            serde_json::to_value(&capabilities).unwrap(),
+            serde_json::json!({
+                "has_public_ipv6": capabilities.has_public_ipv6,
+                "global_ipv6_addrs": capabilities.global_ipv6_addrs,
+                "can_assist_peers": capabilities.can_assist_peers,
+            })
+        );
+        for enabled in [false, false, true, true, false, true] {
+            let status = state.set_ipv6_assist_enabled(enabled).await;
+            assert_eq!(status, state.get_ipv6_assist_status().await);
+            assert_eq!(status.assist_enabled, enabled);
+            assert_eq!(status.local_has_public_ipv6, capabilities.has_public_ipv6);
+            assert_eq!(
+                serde_json::to_value(status).unwrap(),
+                serde_json::json!({
+                    "local_has_public_ipv6": capabilities.has_public_ipv6,
+                    "assist_enabled": enabled,
+                    "local_assist_urls": [],
+                    "active_helper_count": 0,
+                })
+            );
+        }
+        assert!(state.engine.snapshot().local_endpoint.is_none());
+        assert!(state.engine.snapshot().ticket.is_none());
+    }
+
+    fn mixed_voice_announcements() -> (
+        Vec<serde_json::Value>,
+        Vec<lanvox_core::VoicePeerAnnouncement>,
+    ) {
+        let ticket = lanvox_proto::RoomTicket::generate(NetworkMode::EasyTier, "IPC unit test");
+        let first = lanvox_core::VoicePeerAnnouncement::sign(&ticket, "peer-a", [1; 32], 123);
+        let second = lanvox_core::VoicePeerAnnouncement::sign_with_address(
+            &ticket,
+            "peer-b",
+            "127.0.0.1:19443".parse().unwrap(),
+            [2; 32],
+            124,
+        );
+        let first_json = serde_json::to_value(&first).unwrap();
+        let second_json = serde_json::to_value(&second).unwrap();
+        let mut bad_pin = first_json.clone();
+        bad_pin["fingerprint"] = serde_json::json!([1, 2]);
+        let mut bad_mac = first_json.clone();
+        bad_mac["mac"] = serde_json::json!("not a byte array");
+        let mut bad_address = second_json.clone();
+        bad_address["voice_addr"] = serde_json::json!("invalid socket address");
+        (
+            vec![
+                serde_json::Value::Null,
+                first_json,
+                serde_json::json!({}),
+                bad_pin,
+                bad_mac,
+                serde_json::json!(42),
+                bad_address,
+                second_json,
+                serde_json::json!("not an announcement"),
+            ],
+            vec![first, second],
+        )
+    }
+
+    #[test]
+    fn malformed_voice_json_never_discards_adjacent_valid_announcements() {
+        let (mixed, valid) = mixed_voice_announcements();
+        assert_eq!(parse_voice_announcements(mixed), valid);
+        assert!(parse_voice_announcements(Vec::new()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnected_voice_announcements_return_none_and_register_zero() {
+        let state = AppState::default();
+        let before = state.engine.snapshot();
+        assert!(state.get_local_voice_announcement().await.is_none());
+        assert_eq!(
+            state.register_remote_voice_announcements(Vec::new()).await,
+            0
+        );
+        assert_eq!(
+            state
+                .register_remote_voice_announcements(vec![serde_json::Value::Null])
+                .await,
+            0
+        );
+        let (mixed, _) = mixed_voice_announcements();
+        assert_eq!(state.register_remote_voice_announcements(mixed).await, 0);
+        assert_eq!(state.engine.snapshot(), before);
+    }
+
+    #[tokio::test]
+    async fn disconnected_remote_video_commands_return_empty_and_none() {
+        let state = AppState::default();
+        let before = state.engine.snapshot();
+        assert!(state.list_remote_video_peers().await.is_empty());
+        for peer_id in ["", "missing-peer", "peer-α"] {
+            assert!(state
+                .get_remote_video_preview(peer_id.into())
+                .await
+                .is_none());
+        }
+        assert_eq!(state.engine.snapshot(), before);
+    }
+
+    #[test]
+    fn fitted_preview_dto_preserves_pixels_timestamp_and_aspect_ratio() {
+        for (width, height, expected) in [
+            (800, 450, (640, 360)),
+            (160, 90, (160, 90)),
+            (360, 640, (202, 360)),
+            (1280, 200, (640, 100)),
+        ] {
+            let mut frame = SyntheticCapturer::new(width, height)
+                .unwrap()
+                .capture_frame()
+                .unwrap();
+            frame.timestamp_us = 123_456;
+            let fitted = resize_rgba_to_fit(&frame, 640, 360).unwrap();
+            let dto = VideoPreviewFrameDto::fitted(&frame).unwrap();
+            assert_eq!((dto.width, dto.height), expected);
+            assert_eq!(dto.timestamp_us, frame.timestamp_us);
+            assert_eq!(decode_test_base64(&dto.rgba_base64), fitted.rgba);
+            let restored: VideoPreviewFrameDto =
+                serde_json::from_value(serde_json::to_value(dto).unwrap()).unwrap();
+            assert_eq!(decode_test_base64(&restored.rgba_base64), fitted.rgba);
+        }
+        let invalid = CapturedFrame {
+            width: 1,
+            height: 1,
+            timestamp_us: 0,
+            rgba: Vec::new(),
+        };
+        assert!(VideoPreviewFrameDto::fitted(&invalid).is_none());
+    }
+
+    #[test]
+    fn quic_repacketization_bounds_payloads_and_preserves_metadata_and_sequences() {
+        let mut source = VideoPacketizer::new(2);
+        let mut outbound = VideoPacketizer::with_max_payload_bytes(
+            lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+            QUIC_VIDEO_MAX_PAYLOAD_BYTES,
+        )
+        .unwrap();
+        let mut next_sequence = 0_u16;
+        for (index, length) in [1, 1100, 1101, 1160, 2321, 1100 * 255]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = EncodedVideoFrame {
+                frame_id: index as u32,
+                timestamp: 123 + index as u32 * 9000,
+                codec: VideoCodec::LanVoxScreen,
+                keyframe: index == 0,
+                payload: (0..length).map(|offset| offset as u8).collect(),
+            };
+            let packets =
+                repacketize_video_frame(source.packetize(&frame).unwrap(), &mut outbound).unwrap();
+            let count = packets.len();
+            let mut payload = Vec::new();
+            for (index, packet) in packets.into_iter().enumerate() {
+                assert!(packet.payload.len() <= QUIC_VIDEO_MAX_PAYLOAD_BYTES);
+                assert_eq!(usize::from(packet.header.payload_len), packet.payload.len());
+                assert_eq!(packet.header.frame_id, frame.frame_id);
+                assert_eq!(packet.header.timestamp, frame.timestamp);
+                assert_eq!(
+                    packet.header.stream_id,
+                    lanvox_core::VIDEO_MEDIA_STREAM_ID as u8
+                );
+                assert_eq!(packet.header.flags.is_key_frame(), frame.keyframe);
+                assert_eq!(packet.header.flags.is_end_of_frame(), index + 1 == count);
+                assert_eq!(usize::from(packet.header.frag_index), index);
+                assert_eq!(usize::from(packet.header.frag_count), count);
+                assert_eq!(packet.header.packet_seq, next_sequence);
+                next_sequence = next_sequence.wrapping_add(1);
+                payload.extend_from_slice(&packet.payload);
+            }
+            assert_eq!(payload, frame.payload);
+        }
+        let oversized = EncodedVideoFrame {
+            frame_id: 99,
+            timestamp: 900_000,
+            codec: VideoCodec::LanVoxScreen,
+            keyframe: true,
+            payload: vec![0; QUIC_VIDEO_MAX_PAYLOAD_BYTES * 255 + 1],
+        };
+        assert!(matches!(
+            repacketize_video_frame(source.packetize(&oversized).unwrap(), &mut outbound),
+            Err(VideoError::TooManyFragments { fragments: 256 })
+        ));
+        assert_eq!(
+            repacketize_video_frame(Vec::new(), &mut outbound),
+            Err(VideoError::EmptyFrame)
+        );
+    }
+
+    fn synthetic_pipeline() -> ScreenSharePipeline {
+        ScreenSharePipeline::new(
+            Box::new(SyntheticCapturer::new(160, 90).unwrap()),
+            screen_share_encoder_config(160, 90, 60),
+            lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bounded_video_forwarding_drops_whole_excess_frames_and_recovers_with_a_keyframe() {
+        let mut pipeline = synthetic_pipeline();
+        let mut packetizer =
+            VideoPacketizer::with_max_payload_bytes(2, QUIC_VIDEO_MAX_PAYLOAD_BYTES).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(VIDEO_FORWARD_QUEUE_CAPACITY);
+        let now = Instant::now();
+        for index in 0..VIDEO_FORWARD_QUEUE_CAPACITY + 2 {
+            let packets = pipeline
+                .poll_outbound_at(now + Duration::from_millis(index as u64 * 20))
+                .unwrap()
+                .unwrap();
+            queue_video_frame(&mut pipeline, packets, &mut packetizer, &sender);
+        }
+        assert_eq!(receiver.len(), VIDEO_FORWARD_QUEUE_CAPACITY);
+        assert!(pipeline.latest_preview_frame().is_some());
+        let mut remote = lanvox_video::RemoteVideoRegistry::new();
+        while let Ok(packets) = receiver.try_recv() {
+            for packet in packets {
+                remote.receive_packet("local", packet).unwrap();
+            }
+        }
+        assert_eq!(remote.peer_stats()[0].frames_decoded, 2);
+        let recovery = pipeline
+            .poll_outbound_at(now + Duration::from_millis(100))
+            .unwrap()
+            .unwrap();
+        assert!(recovery[0].header.flags.is_key_frame());
+        queue_video_frame(&mut pipeline, recovery, &mut packetizer, &sender);
+        for packet in receiver.try_recv().unwrap() {
+            remote.receive_packet("local", packet).unwrap();
+        }
+        assert_eq!(remote.peer_stats()[0].frames_decoded, 3);
+        assert_eq!(
+            remote.latest_frame("local"),
+            pipeline.latest_preview_frame()
+        );
+
+        drop(receiver);
+        let unsent = pipeline
+            .poll_outbound_at(now + Duration::from_millis(120))
+            .unwrap()
+            .unwrap();
+        queue_video_frame(&mut pipeline, unsent, &mut packetizer, &sender);
+        let recovery = pipeline
+            .poll_outbound_at(now + Duration::from_millis(140))
+            .unwrap()
+            .unwrap();
+        assert!(recovery[0].header.flags.is_key_frame());
+    }
+
+    #[test]
+    fn screen_share_forwarding_without_a_runtime_is_optional() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        assert!(VideoPacketForwarder::start(Arc::new(LanVoxEngine::default())).is_none());
+    }
+
+    #[tokio::test]
+    async fn video_forwarder_calls_disconnected_engine_and_aborts_on_drop() {
+        let engine = Arc::new(LanVoxEngine::default());
+        let weak_engine = Arc::downgrade(&engine);
+        let forwarder = VideoPacketForwarder::start(engine).unwrap();
+        let sender = forwarder.sender.clone();
+        let mut pipeline = synthetic_pipeline();
+        sender
+            .try_send(pipeline.poll_outbound().unwrap().unwrap())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !forwarder.keyframe_requested.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("forwarder called engine and requested recovery for zero deliveries");
+        drop(forwarder);
+        tokio::time::timeout(Duration::from_secs(5), sender.closed())
+            .await
+            .expect("dropping forwarder cancels receiver even with a live sender");
+        assert!(weak_engine.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn stopping_screen_share_joins_capture_and_aborts_runtime_forwarder() {
+        let state = AppState::default();
+        let (_, signals) = start_synthetic_share(&state, "synthetic:async-stop", 160, 90, 1);
+        signals.wait_for_frame();
+        let sender = state
+            .screen_share
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .unwrap()
+            .forwarder
+            .as_ref()
+            .unwrap()
+            .sender
+            .clone();
+        assert!(state.get_video_preview_frame().is_some());
+        assert!(!state.stop_screen_share().active);
+        signals.assert_dropped();
+        tokio::time::timeout(Duration::from_secs(5), sender.closed())
+            .await
+            .expect("stop aborts bounded forwarding without waiting for transport");
+        assert!(state.get_video_preview_frame().is_none());
     }
 
     #[test]
@@ -923,6 +1517,7 @@ mod tests {
                 &descriptor,
                 Box::new(FailedCapturer(captured_tx)),
                 screen_share_encoder_config(160, 90, 1),
+                VideoPacketForwarder::start(Arc::clone(&state.engine)),
             )
             .unwrap();
         captured_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1066,8 +1661,8 @@ mod tests {
 
     #[test]
     fn video_capabilities_and_capture_sources_serialize_frontend_contract() {
-        let capabilities = serde_json::to_value(probe_video_capabilities())
-            .expect("serialize video capabilities");
+        let capabilities =
+            serde_json::to_value(probe_video_capabilities()).expect("serialize video capabilities");
         let mut capability_fields: Vec<_> = capabilities
             .as_object()
             .unwrap()
@@ -1110,7 +1705,15 @@ mod tests {
         source_fields.sort_unstable();
         assert_eq!(
             source_fields,
-            ["height", "id", "is_primary", "kind", "source", "title", "width"]
+            [
+                "height",
+                "id",
+                "is_primary",
+                "kind",
+                "source",
+                "title",
+                "width"
+            ]
         );
     }
 

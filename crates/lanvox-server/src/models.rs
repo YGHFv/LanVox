@@ -82,7 +82,26 @@ pub struct RoomAnnouncements {
     pub announcements: Vec<RoomPeerAnnouncement>,
 }
 
-/// Lightweight invalidations: clients refetch their session, rooms or announcements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ipv6AssistHelper {
+    pub username: String,
+    pub display_name: String,
+    pub peer_id: String,
+    pub ipv6_urls: Vec<String>,
+    pub relay_capable: bool,
+    /// Server publication time in Unix milliseconds.
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomIpv6AssistPool {
+    pub room_id: String,
+    pub helpers: Vec<Ipv6AssistHelper>,
+}
+
+/// Lightweight invalidations: clients refetch their session, rooms or room pools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -100,6 +119,11 @@ pub enum ServerEvent {
         #[serde(rename = "roomId")]
         room_id: String,
     },
+    Ipv6AssistUpdated {
+        revision: u64,
+        #[serde(rename = "roomId")]
+        room_id: String,
+    },
 }
 
 impl ServerEvent {
@@ -108,6 +132,7 @@ impl ServerEvent {
             Self::Connected { .. } => "connected",
             Self::RoomsUpdated { .. } => "rooms_updated",
             Self::AnnouncementsUpdated { .. } => "announcements_updated",
+            Self::Ipv6AssistUpdated { .. } => "ipv6_assist_updated",
         }
     }
 }

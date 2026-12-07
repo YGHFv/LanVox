@@ -158,6 +158,52 @@ impl HttpServer {
         .await
     }
 
+    async fn ipv6_assist(&self, token: &str, room_id: &str) -> Value {
+        body(
+            self.request(
+                Method::GET,
+                &format!("/api/v1/rooms/{room_id}/ipv6-assist"),
+                Some(token),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn assist(&self, token: &str, room_id: &str, peer_id: &str, urls: &[&str]) -> Value {
+        body(
+            self.request(
+                Method::POST,
+                &format!("/api/v1/rooms/{room_id}/ipv6-assist"),
+                Some(token),
+            )
+            .json(&json!({"peerId": peer_id, "ipv6Urls": urls}))
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn withdraw_ipv6_assist(&self, token: &str, room_id: &str) -> Value {
+        body(
+            self.request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{room_id}/ipv6-assist"),
+                Some(token),
+            )
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
     async fn stop(mut self) {
         self.shutdown.take().unwrap().send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), self.task.take().unwrap())
@@ -228,6 +274,13 @@ impl EventStream {
         assert_eq!(
             self.next().await,
             json!({"type": "announcements_updated", "revision": revision, "roomId": room_id})
+        );
+    }
+
+    async fn expect_ipv6_assist(&mut self, revision: u64, room_id: &str) {
+        assert_eq!(
+            self.next().await,
+            json!({"type": "ipv6_assist_updated", "revision": revision, "roomId": room_id})
         );
     }
 
@@ -1218,6 +1271,848 @@ async fn announcements_are_removed_on_leave_kick_deletion_and_restart_and_never_
     );
     drop(events);
     restarted.stop().await;
+}
+
+#[tokio::test]
+async fn ipv6_assist_requires_bearer_auth_and_remembered_membership_without_an_admin_bypass() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let admin = server.register("admin").await;
+    let alice = server.register("alice").await;
+    let outsider = server.register("outsider").await;
+    let room = server
+        .create_room(token(&alice), "Member IPv6 helpers", "easytier")
+        .await;
+    let path = format!("/api/v1/rooms/{}/ipv6-assist", room_id(&room));
+    let publication = json!({"peerId": "peer", "ipv6Urls": ["udp://[240e::1]:11010"]});
+    assert_eq!(admin["account"]["role"], "owner");
+
+    for method in [Method::GET, Method::POST, Method::DELETE] {
+        for request in [
+            server.request(method.clone(), &path, None),
+            server.request(method.clone(), &path, Some("invalid")),
+            server.request(method.clone(), &path, Some(&"f".repeat(64))),
+            server
+                .request(method.clone(), &path, None)
+                .query(&[("token", token(&alice))]),
+            server
+                .request(method.clone(), &path, Some(token(&alice)))
+                .header("authorization", "Bearer duplicate"),
+        ] {
+            let response = request.json(&publication).send().await.unwrap();
+            assert_eq!(response.headers()["www-authenticate"], "Bearer");
+            let error = body(response, StatusCode::UNAUTHORIZED).await;
+            assert_eq!(error["error"], "unauthorized");
+        }
+        for caller in [&admin, &outsider] {
+            let error = body(
+                server
+                    .request(method.clone(), &path, Some(token(caller)))
+                    .json(&publication)
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            assert_eq!(error["error"], "forbidden");
+        }
+        for caller in [&alice, &admin, &outsider] {
+            let error = body(
+                server
+                    .request(
+                        method.clone(),
+                        "/api/v1/rooms/missing/ipv6-assist",
+                        Some(token(caller)),
+                    )
+                    .json(&publication)
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+            assert_eq!(error["error"], "not_found");
+        }
+    }
+    assert_eq!(
+        server
+            .request(Method::POST, "/api/v1/auth/logout", Some(token(&alice)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    for method in [Method::GET, Method::POST, Method::DELETE] {
+        body(
+            server
+                .request(method, &path, Some(token(&alice)))
+                .json(&publication)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered_sse() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let room = server
+        .create_room(token(&alice), "IPv6 teammates", "easytier")
+        .await;
+    let id = room_id(&room);
+    let invited = server.invite(token(&alice), id, "bob").await;
+    assert!(invited["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|member| member["online"] == false));
+    let empty = json!({"roomId": id, "helpers": []});
+    assert_eq!(server.ipv6_assist(token(&alice), id).await, empty);
+    assert_eq!(server.ipv6_assist(token(&bob), id).await, empty);
+    let mut bearer =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    let mut eventsource = EventStream::open(
+        server
+            .request(Method::GET, "/api/v1/events", None)
+            .query(&[("token", token(&bob))]),
+    )
+    .await;
+    for stream in [&mut bearer, &mut eventsource] {
+        assert_eq!(
+            stream.next().await,
+            json!({"type": "connected", "revision": 2})
+        );
+    }
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let published = body(
+        server
+            .request(
+                Method::POST,
+                &format!("/api/v1/rooms/{id}/ipv6-assist"),
+                Some(token(&alice)),
+            )
+            .json(&json!({
+                "peerId": "  shared-peer  ",
+                "ipv6Urls": [
+                    "udp://[240E:0000:0000:0000:0000:0000:0000:0001]:011010",
+                    "udp://[240e::1]:11010",
+                    "tcp://[2606:4700:0000:0000:0000:0000:0000:1111]:11010",
+                    "tcp://[2606:4700::1111]:11010"
+                ],
+                "username": "bob", "displayName": "Forged", "updatedAt": 0
+            }))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let updated_at = published["helpers"][0]["updatedAt"].as_u64().unwrap();
+    assert!(updated_at >= started);
+    assert!(
+        updated_at
+            <= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+    );
+    assert_eq!(
+        published,
+        json!({"roomId": id, "helpers": [{
+            "username": "alice", "displayName": "Display alice", "peerId": "shared-peer",
+            "ipv6Urls": ["udp://[240e::1]:11010", "tcp://[2606:4700::1111]:11010"],
+            "relayCapable": true, "updatedAt": updated_at
+        }]})
+    );
+    // The public models round-trip the exact camelCase HTTP contract.
+    let typed: lanvox_server::models::RoomIpv6AssistPool =
+        serde_json::from_value(published.clone()).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), published);
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_ipv6_assist(3, id).await;
+    }
+    let both = server
+        .assist(token(&bob), id, "shared-peer", &["udp://[240e::2]:11010"])
+        .await;
+    assert_eq!(both["helpers"].as_array().unwrap().len(), 2);
+    assert_eq!(both["helpers"][0], published["helpers"][0]);
+    assert_eq!(both["helpers"][1]["username"], "bob");
+    assert_eq!(both["helpers"][1]["relayCapable"], true);
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_ipv6_assist(4, id).await;
+    }
+    // Upserts are keyed by authenticated username, not peer ID or session token.
+    let second_session = server.login("bob").await;
+    let replaced = body(
+        server
+            .request(
+                Method::POST,
+                &format!("/api/v1/rooms/{id}/ipv6-assist"),
+                Some(token(&second_session)),
+            )
+            .json(&json!({"peerId": "bob-new-peer", "relayCapable": false,
+                "ipv6Urls": ["tcp://[2606:4700::1001]:65535", "udp://[240e::3]:1"]}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replaced["helpers"].as_array().unwrap().len(), 2);
+    assert_eq!(replaced["helpers"][0], published["helpers"][0]);
+    assert_eq!(replaced["helpers"][1]["peerId"], "bob-new-peer");
+    assert_eq!(replaced["helpers"][1]["displayName"], "Display bob");
+    assert_eq!(replaced["helpers"][1]["relayCapable"], false);
+    assert_eq!(
+        replaced["helpers"][1]["ipv6Urls"],
+        json!(["tcp://[2606:4700::1001]:65535", "udp://[240e::3]:1"])
+    );
+    assert!(
+        replaced["helpers"][1]["updatedAt"].as_u64().unwrap()
+            >= both["helpers"][1]["updatedAt"].as_u64().unwrap()
+    );
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_ipv6_assist(5, id).await;
+    }
+    assert_eq!(server.ipv6_assist(token(&alice), id).await, replaced);
+    let bob_only = json!({"roomId": id, "helpers": [replaced["helpers"][1]]});
+    assert_eq!(
+        server.withdraw_ipv6_assist(token(&alice), id).await,
+        bob_only
+    );
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_ipv6_assist(6, id).await;
+    }
+    assert_eq!(
+        server.withdraw_ipv6_assist(token(&alice), id).await,
+        bob_only
+    );
+    assert_eq!(server.withdraw_ipv6_assist(token(&bob), id).await, empty);
+    for stream in [&mut bearer, &mut eventsource] {
+        stream.expect_ipv6_assist(7, id).await;
+    }
+    assert_eq!(server.withdraw_ipv6_assist(token(&bob), id).await, empty);
+    let republished = server
+        .assist(
+            token(&bob),
+            id,
+            "new-advertisement",
+            &["udp://[240e::4]:11010"],
+        )
+        .await;
+    assert_eq!(republished["helpers"].as_array().unwrap().len(), 1);
+    for stream in [&mut bearer, &mut eventsource] {
+        // Idempotent DELETEs neither emit events nor consume revisions.
+        stream.expect_ipv6_assist(8, id).await;
+    }
+    drop(bearer);
+    drop(eventsource);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ipv6_assist_validates_every_url_and_peer_id_atomically_without_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let room = server
+        .create_room(token(&alice), "Strict IPv6 URLs", "easytier")
+        .await;
+    let id = room_id(&room);
+    let path = format!("/api/v1/rooms/{id}/ipv6-assist");
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 1})
+    );
+    let accepted = server
+        .assist(
+            token(&alice),
+            id,
+            &format!("  {}  ", "é".repeat(64)),
+            &["udp://[240e::1]:11010"],
+        )
+        .await;
+    assert_eq!(accepted["helpers"][0]["peerId"], "é".repeat(64));
+    assert_eq!(
+        accepted["helpers"][0]["peerId"].as_str().unwrap().len(),
+        128
+    );
+    events.expect_ipv6_assist(2, id).await;
+
+    for invalid_url in [
+        "",
+        "udp://127.0.0.1:11010",
+        "tcp://8.8.8.8:11010",
+        "udp://[192.0.2.1]:11010",
+        "udp://helper.example:11010",
+        "udp://240e::1:11010",
+        "udp://[::]:11010",
+        "udp://[::1]:11010",
+        "udp://[fe80::1]:11010",
+        "udp://[febf:ffff::1]:11010",
+        "udp://[fc00::1]:11010",
+        "udp://[fd00::1]:11010",
+        "udp://[ff02::1]:11010",
+        "udp://[2001:db8::1]:11010",
+        "udp://[2001:0000::1]:11010",
+        "udp://[2001:0002::1]:11010",
+        "udp://[2001:0010::1]:11010",
+        "udp://[2001:001f:ffff::1]:11010",
+        "udp://[2001:0020::1]:11010",
+        "udp://[2001:002f:ffff::1]:11010",
+        "udp://[2002::1]:11010",
+        "udp://[::ffff:8.8.8.8]:11010",
+        "udp://[1fff:ffff::1]:11010",
+        "udp://[4000::1]:11010",
+        "udp://[3fff::1]:11010",
+        "udp://[240e::1]:0",
+        "udp://[240e::1]:00000",
+        "udp://[240e::1]:65536",
+        "udp://[240e::1]:-1",
+        "udp://[240e::1]:+11010",
+        "udp://[240e::1]:",
+        "udp://[240e::1]",
+        "udp://[240e::1]:11010/",
+        "udp://[240e::1]:11010/path",
+        "udp://[240e::1]:11010?peer=evil",
+        "tcp://[240e::1]:11010#fragment",
+        "tcp://user:password@[240e::1]:11010",
+        "tcp://[240e::1]@evil.example:11010",
+        "udp://[240e::1%eth0]:11010",
+        "udp://[240e::1%25eth0]:11010",
+        "udp://[%32%34%30%65::1]:11010",
+        "udp://[240e::1]:11010%2fpath",
+        " UDP://[240e::1]:11010",
+        "UDP://[240e::1]:11010",
+        "http://[240e::1]:11010",
+        "quic://[240e::1]:11010",
+        " udp://[240e::1]:11010",
+        "udp://[240e::1]:11010 ",
+        "udp://[240e::1]:11010\n",
+        "udp://[240e::1]:11010\\path",
+        "udp://[240e::1]:11010:1234",
+        "udp://[not-ipv6]:11010",
+    ] {
+        let error = body(
+            server.request(Method::POST, &path, Some(token(&alice)))
+                // A valid first item must not be partially committed when the next fails.
+                .json(&json!({"peerId": "must-not-replace", "ipv6Urls": ["tcp://[2606:4700::1111]:11010", invalid_url]}))
+                .send().await.unwrap(),
+            StatusCode::BAD_REQUEST,
+        ).await;
+        assert_eq!(error["error"], "invalid_request", "URL: {invalid_url:?}");
+        assert!(error["message"].as_str().unwrap().contains("ipv6Urls[1]"));
+        assert_eq!(server.ipv6_assist(token(&alice), id).await, accepted);
+    }
+    for urls in [json!([]), json!(vec!["udp://[240e::1]:11010"; 5])] {
+        let error = body(
+            server
+                .request(Method::POST, &path, Some(token(&alice)))
+                .json(&json!({"peerId": "must-not-replace", "ipv6Urls": urls}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"], "invalid_request");
+        assert!(error["message"].as_str().unwrap().contains("ipv6Urls"));
+    }
+    for peer_id in [
+        "".to_owned(),
+        " \t\n ".into(),
+        "p".repeat(129),
+        "é".repeat(65),
+        "bad\npeer".into(),
+    ] {
+        let error = body(
+            server
+                .request(Method::POST, &path, Some(token(&alice)))
+                .json(&json!({"peerId": peer_id, "ipv6Urls": ["udp://[240e::1]:11010"]}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"], "invalid_request");
+        assert!(error["message"].as_str().unwrap().contains("peerId"));
+    }
+    for invalid in [
+        json!({"ipv6Urls": ["udp://[240e::1]:11010"]}),
+        json!({"peerId": "peer"}),
+        json!({"peerId": 12, "ipv6Urls": ["udp://[240e::1]:11010"]}),
+        json!({"peerId": "peer", "ipv6Urls": "udp://[240e::1]:11010"}),
+        json!({"peerId": "peer", "ipv6Urls": [null]}),
+        json!({"peerId": "peer", "ipv6Urls": ["udp://[240e::1]:11010"], "relayCapable": null}),
+        json!({"peerId": "peer", "ipv6Urls": ["udp://[240e::1]:11010"], "relayCapable": "true"}),
+    ] {
+        let error = body(
+            server
+                .request(Method::POST, &path, Some(token(&alice)))
+                .json(&invalid)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(error["error"], "invalid_request");
+    }
+    body(
+        server
+            .request(Method::POST, &path, Some(token(&alice)))
+            .header("content-type", "application/json")
+            .body("{bad-json")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(server.ipv6_assist(token(&alice), id).await, accepted);
+    let four_urls = [
+        "udp://[240e::1]:11010",
+        "tcp://[240e::1]:11010",
+        "udp://[2606:4700::1111]:11010",
+        "tcp://[2606:4700::1111]:11010",
+    ];
+    let final_pool = server
+        .assist(token(&alice), id, &"p".repeat(128), &four_urls)
+        .await;
+    assert_eq!(final_pool["helpers"][0]["ipv6Urls"], json!(four_urls));
+    events.expect_ipv6_assist(3, id).await; // Rejections did not consume revisions or emit events.
+    drop(events);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn profile_changes_propagate_to_each_active_ipv6_pool_without_republishing_urls() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let first = server
+        .create_room(token(&alice), "First helpers", "easytier")
+        .await;
+    let second = server
+        .create_room(token(&bob), "Second helpers", "easytier")
+        .await;
+    let unrelated = server
+        .create_room(token(&alice), "No helpers", "easytier")
+        .await;
+    server.invite(token(&alice), room_id(&first), "bob").await;
+    server.invite(token(&bob), room_id(&second), "alice").await;
+    server
+        .assist(
+            token(&alice),
+            room_id(&first),
+            "alice-first",
+            &["udp://[240e::1]:11010"],
+        )
+        .await;
+    let second_before = server
+        .assist(
+            token(&alice),
+            room_id(&second),
+            "alice-second",
+            &["tcp://[2606:4700::1111]:11010"],
+        )
+        .await;
+    let first_before = server
+        .assist(
+            token(&bob),
+            room_id(&first),
+            "bob-first",
+            &["udp://[240e::2]:11010"],
+        )
+        .await;
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&bob)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 8})
+    );
+    body(
+        server
+            .request(Method::PATCH, "/api/v1/auth/profile", Some(token(&alice)))
+            .json(&json!({"displayName": "  IPv6 Alice  "}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    events.expect_update(9, None).await;
+    events.expect_ipv6_assist(9, room_id(&first)).await;
+    events.expect_ipv6_assist(9, room_id(&second)).await;
+    for (room, mut expected) in [(&first, first_before), (&second, second_before)] {
+        for helper in expected["helpers"].as_array_mut().unwrap() {
+            if helper["username"] == "alice" {
+                helper["displayName"] = json!("IPv6 Alice");
+            }
+        }
+        assert_eq!(
+            server.ipv6_assist(token(&bob), room_id(room)).await,
+            expected
+        );
+    }
+    assert_eq!(
+        server.ipv6_assist(token(&alice), room_id(&unrelated)).await,
+        json!({"roomId": room_id(&unrelated), "helpers": []})
+    );
+    body(
+        server
+            .request(Method::PATCH, "/api/v1/auth/profile", Some(token(&alice)))
+            .json(&json!({"displayName": "IPv6 Alice"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    events.expect_update(10, None).await;
+    let republished = server
+        .assist(
+            token(&alice),
+            room_id(&first),
+            "new-peer",
+            &["udp://[240e::3]:11010"],
+        )
+        .await;
+    assert_eq!(republished["helpers"][0]["displayName"], "IPv6 Alice");
+    events.expect_ipv6_assist(11, room_id(&first)).await;
+    drop(events);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ipv6_helpers_are_cleaned_on_leave_kick_deletion_and_restart_but_not_logout_or_presence() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let room = server
+        .create_room(token(&alice), "Ephemeral IPv6 helpers", "easytier")
+        .await;
+    let id = room_id(&room);
+    let path = format!("/api/v1/rooms/{id}/ipv6-assist");
+    server.invite(token(&alice), id, "bob").await;
+    let alice_only = server
+        .assist(
+            token(&alice),
+            id,
+            "ephemeral-alice-ipv6-peer",
+            &["udp://[240e::1]:11010"],
+        )
+        .await;
+    server
+        .assist(
+            token(&bob),
+            id,
+            "ephemeral-bob-ipv6-peer",
+            &["tcp://[2606:4700::1111]:11010"],
+        )
+        .await;
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 4})
+    );
+    for (remover, revision) in [(&bob, 5), (&alice, 9)] {
+        body(
+            server
+                .request(
+                    Method::DELETE,
+                    &format!("/api/v1/rooms/{id}/members/bob"),
+                    Some(token(remover)),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        events.expect_update(revision, Some(id)).await;
+        events.expect_ipv6_assist(revision, id).await;
+        assert_eq!(server.ipv6_assist(token(&alice), id).await, alice_only);
+        for method in [Method::GET, Method::POST, Method::DELETE] {
+            body(
+                server
+                    .request(method, &path, Some(token(&bob)))
+                    .json(&json!({"peerId": "forbidden", "ipv6Urls": ["udp://[240e::2]:11010"]}))
+                    .send()
+                    .await
+                    .unwrap(),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        }
+        server.invite(token(&alice), id, "bob").await;
+        events.expect_update(revision + 1, Some(id)).await;
+        assert_eq!(server.ipv6_assist(token(&bob), id).await, alice_only);
+        server
+            .assist(
+                token(&bob),
+                id,
+                "fresh-bob-ipv6-peer",
+                &["udp://[240e::2]:11010"],
+            )
+            .await;
+        events.expect_ipv6_assist(revision + 2, id).await;
+        server.presence(token(&bob), id, false).await;
+        events.expect_update(revision + 3, Some(id)).await;
+        assert_eq!(
+            server.ipv6_assist(token(&alice), id).await["helpers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    let before_logout = server.ipv6_assist(token(&alice), id).await;
+    assert_eq!(
+        server
+            .request(Method::POST, "/api/v1/auth/logout", Some(token(&bob)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        server.ipv6_assist(token(&alice), id).await,
+        before_logout,
+        "Even the last session's logout is not an explicit helper withdrawal"
+    );
+    let bob_login = server.login("bob").await;
+    assert_eq!(
+        server.ipv6_assist(token(&bob_login), id).await,
+        before_logout
+    );
+    let persisted = fs::read_to_string(directory.path().join("state.json")).unwrap();
+    let stored: Value = serde_json::from_str(&persisted).unwrap();
+    assert!(stored.get("ipv6Assist").is_none());
+    for private in [
+        "ephemeral-alice-ipv6-peer",
+        "fresh-bob-ipv6-peer",
+        "240e::1",
+        "240e::2",
+        "2606:4700::1111",
+    ] {
+        assert!(
+            !persisted.contains(private),
+            "Helper data leaked to disk: {private}"
+        );
+    }
+    drop(events);
+    server.stop().await;
+
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = restarted.login("alice").await;
+    let bob = restarted.login("bob").await;
+    let empty = json!({"roomId": id, "helpers": []});
+    assert_eq!(restarted.ipv6_assist(token(&alice), id).await, empty);
+    assert_eq!(restarted.ipv6_assist(token(&bob), id).await, empty);
+    let mut events =
+        EventStream::open(restarted.request(Method::GET, "/api/v1/events", Some(token(&alice))))
+            .await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 12})
+    );
+    restarted
+        .assist(
+            token(&alice),
+            id,
+            "post-restart-helper",
+            &["udp://[240e::3]:11010"],
+        )
+        .await;
+    events.expect_ipv6_assist(13, id).await;
+    restarted
+        .announce(token(&alice), id, "coexisting-voice-binding", json!({}))
+        .await;
+    events.expect_announcements(14, id).await;
+    assert_eq!(
+        restarted
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{id}"),
+                Some(token(&alice))
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    events.expect_update(15, Some(id)).await;
+    events.expect_announcements(15, id).await;
+    events.expect_ipv6_assist(15, id).await;
+    for method in [Method::GET, Method::POST, Method::DELETE] {
+        body(
+            restarted
+                .request(method, &path, Some(token(&alice)))
+                .json(&json!({"peerId": "deleted", "ipv6Urls": ["udp://[240e::3]:11010"]}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    let fresh = restarted
+        .create_room(token(&alice), "Fresh helper pool", "easytier")
+        .await;
+    events.expect_update(16, Some(room_id(&fresh))).await;
+    assert_eq!(
+        restarted.ipv6_assist(token(&alice), room_id(&fresh)).await,
+        json!({"roomId": room_id(&fresh), "helpers": []})
+    );
+    drop(events);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn ipv6_assist_failed_commits_preserve_helpers_membership_and_profile_without_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let room = server
+        .create_room(token(&alice), "Atomic IPv6 helpers", "easytier")
+        .await;
+    let id = room_id(&room);
+    let path = format!("/api/v1/rooms/{id}/ipv6-assist");
+    let original_room = server.invite(token(&alice), id, "bob").await;
+    let original_pool = server
+        .assist(
+            token(&bob),
+            id,
+            "committed-helper",
+            &["udp://[240e::1]:11010"],
+        )
+        .await;
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    assert_eq!(
+        events.next().await,
+        json!({"type": "connected", "revision": 3})
+    );
+    let state_path = directory.path().join("state.json");
+    let backup = directory.path().join("state.backup");
+    fs::rename(&state_path, &backup).unwrap();
+    fs::create_dir(&state_path).unwrap();
+    for request in [
+        server.request(Method::POST, &path, Some(token(&alice)))
+            .json(&json!({"peerId": "must-not-appear", "ipv6Urls": ["tcp://[2606:4700::1111]:11010"]})),
+        server.request(Method::POST, &path, Some(token(&bob)))
+            .json(&json!({"peerId": "must-not-replace", "ipv6Urls": ["tcp://[2606:4700::1111]:11010"]})),
+        server.request(Method::DELETE, &path, Some(token(&bob))),
+        server.request(Method::DELETE, &format!("/api/v1/rooms/{id}/members/bob"), Some(token(&alice))),
+        server.request(Method::DELETE, &format!("/api/v1/rooms/{id}"), Some(token(&alice))),
+        server.request(Method::PATCH, "/api/v1/auth/profile", Some(token(&bob)))
+            .json(&json!({"displayName": "Must not replace helper name"})),
+    ] {
+        let error = body(request.send().await.unwrap(), StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert_eq!(error["error"], "internal_error");
+        assert!(!error.to_string().contains(directory.path().to_str().unwrap()));
+        assert_eq!(server.ipv6_assist(token(&alice), id).await, original_pool);
+        assert_eq!(server.rooms(token(&alice)).await, vec![original_room.clone()]);
+    }
+    // An idempotent withdrawal must not require a disk write or emit an event.
+    assert_eq!(
+        server.withdraw_ipv6_assist(token(&alice), id).await,
+        original_pool
+    );
+    fs::remove_dir(&state_path).unwrap();
+    fs::rename(&backup, &state_path).unwrap();
+    let replaced = server
+        .assist(
+            token(&bob),
+            id,
+            "retried-helper",
+            &["tcp://[2606:4700::1111]:11010"],
+        )
+        .await;
+    assert_eq!(replaced["helpers"][0]["displayName"], "Display bob");
+    events.expect_ipv6_assist(4, id).await;
+    assert_eq!(
+        server.withdraw_ipv6_assist(token(&bob), id).await,
+        json!({"roomId": id, "helpers": []})
+    );
+    events.expect_ipv6_assist(5, id).await;
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    drop(events);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_ipv6_publications_and_membership_removal_never_lose_or_resurrect_helpers() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let room = server
+        .create_room(token(&alice), "Concurrent IPv6 helpers", "easytier")
+        .await;
+    let id = room_id(&room);
+    let path = format!("/api/v1/rooms/{id}/ipv6-assist");
+    server.invite(token(&alice), id, "bob").await;
+    tokio::join!(
+        server.assist(
+            token(&alice),
+            id,
+            "alice-helper",
+            &["udp://[240e::1]:11010"]
+        ),
+        server.assist(token(&bob), id, "bob-helper", &["udp://[240e::2]:11010"])
+    );
+    let both = server.ipv6_assist(token(&alice), id).await;
+    assert_eq!(both["helpers"].as_array().unwrap().len(), 2);
+    assert_eq!(both["helpers"][0]["username"], "alice");
+    assert_eq!(both["helpers"][1]["username"], "bob");
+    for _ in 0..4 {
+        let publication = server
+            .request(Method::POST, &path, Some(token(&bob)))
+            .json(&json!({"peerId": "racing-bob", "ipv6Urls": ["udp://[240e::3]:11010"]}));
+        let removal = server.request(
+            Method::DELETE,
+            &format!("/api/v1/rooms/{id}/members/bob"),
+            Some(token(&alice)),
+        );
+        let (publication, removal) = tokio::join!(publication.send(), removal.send());
+        let publication = publication.unwrap();
+        assert!(matches!(
+            publication.status(),
+            StatusCode::OK | StatusCode::FORBIDDEN
+        ));
+        body(removal.unwrap(), StatusCode::OK).await;
+        let alice_only = json!({"roomId": id, "helpers": [both["helpers"][0]]});
+        assert_eq!(server.ipv6_assist(token(&alice), id).await, alice_only);
+        server.invite(token(&alice), id, "bob").await;
+        assert_eq!(server.ipv6_assist(token(&bob), id).await, alice_only);
+        server
+            .assist(token(&bob), id, "bob-helper", &["udp://[240e::2]:11010"])
+            .await;
+    }
+    server.stop().await;
 }
 
 #[tokio::test]

@@ -3,6 +3,8 @@
 //! proves room membership, not an independent per-user identity. Announcements
 //! are replayable within the caller's permitted clock-skew window.
 
+use std::net::SocketAddr;
+
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use lanvox_proto::RoomTicket;
@@ -20,6 +22,9 @@ pub const VOICE_PEER_AUTH_MAX_SKEW_MS: u64 = 30_000;
 pub struct VoicePeerAnnouncement {
     pub peer_id: String,
     pub fingerprint: CertificateFingerprint,
+    /// Authenticated media address. Absent on legacy pin-only announcements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_addr: Option<SocketAddr>,
     pub issued_at_ms: u64,
     pub mac: [u8; 32],
 }
@@ -31,9 +36,36 @@ impl VoicePeerAnnouncement {
         fingerprint: CertificateFingerprint,
         issued_at_ms: u64,
     ) -> Self {
-        let mut announcement = Self {
-            peer_id: peer_id.into(),
+        Self::sign_binding(ticket, peer_id.into(), fingerprint, None, issued_at_ms)
+    }
+
+    pub fn sign_with_address(
+        ticket: &RoomTicket,
+        peer_id: impl Into<String>,
+        voice_addr: SocketAddr,
+        fingerprint: CertificateFingerprint,
+        issued_at_ms: u64,
+    ) -> Self {
+        Self::sign_binding(
+            ticket,
+            peer_id.into(),
             fingerprint,
+            Some(voice_addr),
+            issued_at_ms,
+        )
+    }
+
+    fn sign_binding(
+        ticket: &RoomTicket,
+        peer_id: String,
+        fingerprint: CertificateFingerprint,
+        voice_addr: Option<SocketAddr>,
+        issued_at_ms: u64,
+    ) -> Self {
+        let mut announcement = Self {
+            peer_id,
+            fingerprint,
+            voice_addr,
             issued_at_ms,
             mac: [0; 32],
         };
@@ -53,6 +85,14 @@ impl VoicePeerAnnouncement {
     ) -> Result<TrustedVoicePeer, VoiceSessionError> {
         if self.peer_id.is_empty() || self.peer_id.len() > 256 {
             return Err(VoiceSessionError::Trust("invalid announced peer ID"));
+        }
+        if self.voice_addr.is_some_and(|addr| {
+            addr.port() == 0
+                || addr.ip().is_unspecified()
+                || addr.ip().is_multicast()
+                || matches!(addr, SocketAddr::V4(addr) if addr.ip().is_broadcast())
+        }) {
+            return Err(VoiceSessionError::Trust("invalid announced voice address"));
         }
         // abs_diff is overflow-safe at both ends of the u64 timestamp range.
         if now_ms.abs_diff(self.issued_at_ms) > max_skew_ms {
@@ -88,6 +128,25 @@ impl VoicePeerAnnouncement {
         mac.update(self.peer_id.as_bytes());
         mac.update(&self.fingerprint);
         mac.update(&self.issued_at_ms.to_be_bytes());
+        if let Some(addr) = self.voice_addr {
+            // An explicit tagged suffix preserves legacy pin-only MACs, while
+            // adding/removing/changing an address invalidates the signature.
+            mac.update(b"\0voice-addr-v1");
+            match addr {
+                SocketAddr::V4(addr) => {
+                    mac.update(&[4]);
+                    mac.update(&addr.ip().octets());
+                    mac.update(&addr.port().to_be_bytes());
+                }
+                SocketAddr::V6(addr) => {
+                    mac.update(&[6]);
+                    mac.update(&addr.ip().octets());
+                    mac.update(&addr.port().to_be_bytes());
+                    mac.update(&addr.flowinfo().to_be_bytes());
+                    mac.update(&addr.scope_id().to_be_bytes());
+                }
+            }
+        }
         mac
     }
 }
@@ -171,6 +230,64 @@ mod tests {
         let future = VoicePeerAnnouncement::sign(&ticket, "alice", [0xa7; 32], u64::MAX);
         assert!(future.verify(&ticket, 0, 1_000).is_err());
         assert!(future.verify(&ticket, u64::MAX, 0).is_ok());
+    }
+
+    #[test]
+    fn authenticates_addresses_without_changing_legacy_pin_only_macs() {
+        let ticket = ticket();
+        for address in ["127.0.0.1:19443", "[::1]:19443", "[240e::1234]:19443"] {
+            let address: SocketAddr = address.parse().unwrap();
+            let announcement = VoicePeerAnnouncement::sign_with_address(
+                &ticket, "alice", address, [0xa7; 32], 100_000,
+            );
+            let wire = serde_json::to_vec(&announcement).unwrap();
+            let decoded: VoicePeerAnnouncement = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(decoded, announcement);
+            assert!(decoded.verify(&ticket, 100_000, 0).is_ok());
+            let mut tampered = announcement.clone();
+            tampered.voice_addr = None;
+            assert!(tampered.verify(&ticket, 100_000, 0).is_err());
+            let mut tampered = announcement;
+            let mut other = address;
+            other.set_port(address.port() + 1);
+            tampered.voice_addr = Some(other);
+            assert!(tampered.verify(&ticket, 100_000, 0).is_err());
+        }
+        let legacy = VoicePeerAnnouncement::sign(&ticket, "alice", [0xa7; 32], 100_000);
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert!(wire.get("voice_addr").is_none());
+        let decoded: VoicePeerAnnouncement = serde_json::from_value(wire).unwrap();
+        assert!(decoded.voice_addr.is_none());
+        assert!(decoded.verify(&ticket, 100_000, 0).is_ok());
+        let mut injected = decoded;
+        injected.voice_addr = Some("127.0.0.1:19443".parse().unwrap());
+        assert!(injected.verify(&ticket, 100_000, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_announced_addresses_even_with_valid_macs() {
+        let ticket = ticket();
+        // Address validation only: none of these endpoints is ever bound.
+        for address in [
+            "127.0.0.1:0",
+            "0.0.0.0:19443",
+            "[::]:19443",
+            "224.0.0.1:19443",
+            "[ff02::1]:19443",
+            "255.255.255.255:19443",
+        ] {
+            let announcement = VoicePeerAnnouncement::sign_with_address(
+                &ticket,
+                "alice",
+                address.parse().unwrap(),
+                [0xa7; 32],
+                100_000,
+            );
+            assert!(
+                announcement.verify(&ticket, 100_000, 0).is_err(),
+                "{address}"
+            );
+        }
     }
 
     #[test]

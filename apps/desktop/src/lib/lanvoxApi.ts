@@ -56,6 +56,43 @@ export interface DockerRoomAnnouncements {
   announcements: DockerRoomPeerAnnouncement[];
 }
 
+export interface DockerIpv6AssistHelper {
+  username: string;
+  displayName: string;
+  peerId: string;
+  ipv6Urls: string[];
+  relayCapable: boolean;
+  updatedAt: number;
+}
+
+export interface DockerRoomIpv6AssistPool {
+  roomId: string;
+  helpers: DockerIpv6AssistHelper[];
+}
+
+export interface Ipv6Capabilities {
+  has_public_ipv6: boolean;
+  global_ipv6_addrs: string[];
+  can_assist_peers: boolean;
+}
+
+export interface Ipv6AssistStatus {
+  local_has_public_ipv6: boolean;
+  assist_enabled: boolean;
+  local_assist_urls: string[];
+  active_helper_count: number;
+}
+
+export interface RemotePeerVideoStats {
+  peer_id: string;
+  width: number;
+  height: number;
+  packets_received: number;
+  frames_decoded: number;
+  dropped_frames: number;
+  keyframe_requested: boolean;
+}
+
 export interface DockerServerSession {
   token?: string;
   tokenType?: string;
@@ -244,6 +281,7 @@ export interface CreateRoomOptions {
 export interface JoinRoomOptions {
   ticketUri: string;
   displayName: string;
+  extraBootstrapPeers?: string[];
 }
 
 export interface AudioState {
@@ -288,6 +326,23 @@ export function emptyAudioTelemetry(): AudioTelemetry {
     dropped_outgoing: 0,
     running: false,
     last_device_error: null,
+  };
+}
+
+export function emptyIpv6Capabilities(): Ipv6Capabilities {
+  return {
+    has_public_ipv6: false,
+    global_ipv6_addrs: [],
+    can_assist_peers: false,
+  };
+}
+
+export function emptyIpv6AssistStatus(): Ipv6AssistStatus {
+  return {
+    local_has_public_ipv6: false,
+    assist_enabled: true,
+    local_assist_urls: [],
+    active_helper_count: 0,
   };
 }
 
@@ -739,11 +794,64 @@ export const lanvoxApi = {
     );
   },
 
+  async fetchDockerRoomIpv6Helpers(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+  ): Promise<DockerRoomIpv6AssistPool> {
+    return dockerFetch<DockerRoomIpv6AssistPool>(
+      serverUrl,
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/ipv6-assist`,
+      {
+        method: "GET",
+        token,
+        timeoutMs: 4500,
+      },
+    );
+  },
+
+  async publishDockerRoomIpv6Helper(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+    peerId: string,
+    ipv6Urls: string[],
+    relayCapable = true,
+  ): Promise<DockerRoomIpv6AssistPool> {
+    return dockerFetch<DockerRoomIpv6AssistPool>(
+      serverUrl,
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/ipv6-assist`,
+      {
+        method: "POST",
+        token,
+        body: { peerId, ipv6Urls, relayCapable },
+        timeoutMs: 4500,
+      },
+    );
+  },
+
+  async withdrawDockerRoomIpv6Helper(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+  ): Promise<DockerRoomIpv6AssistPool> {
+    return dockerFetch<DockerRoomIpv6AssistPool>(
+      serverUrl,
+      `/api/v1/rooms/${encodeURIComponent(roomId)}/ipv6-assist`,
+      {
+        method: "DELETE",
+        token,
+        timeoutMs: 4500,
+      },
+    );
+  },
+
   subscribeDockerEvents(
     serverUrl: string,
     token: string,
     onRoomsUpdated: () => void,
     onAnnouncementsUpdated?: (roomId: string) => void,
+    onIpv6AssistUpdated?: (roomId: string) => void,
   ): () => void {
     const cleanUrl = normalizeServerBaseUrl(serverUrl);
     if (!cleanUrl || !token || typeof EventSource === "undefined") {
@@ -752,22 +860,31 @@ export const lanvoxApi = {
     const url = `${cleanUrl}/api/v1/events?token=${encodeURIComponent(token)}`;
     const es = new EventSource(url);
     const roomsHandler = () => onRoomsUpdated();
-    const announcementsHandler = (event: MessageEvent<string>) => {
-      if (!onAnnouncementsUpdated) return;
+    const parseRoomId = (event: MessageEvent<string>): string | null => {
       try {
         const parsed = JSON.parse(event.data) as { roomId?: unknown };
-        if (typeof parsed.roomId === "string" && parsed.roomId) {
-          onAnnouncementsUpdated(parsed.roomId);
-        }
+        return typeof parsed.roomId === "string" && parsed.roomId ? parsed.roomId : null;
       } catch {
-        /* ignore malformed event payload */
+        return null;
       }
+    };
+    const announcementsHandler = (event: MessageEvent<string>) => {
+      if (!onAnnouncementsUpdated) return;
+      const roomId = parseRoomId(event);
+      if (roomId) onAnnouncementsUpdated(roomId);
+    };
+    const ipv6AssistHandler = (event: MessageEvent<string>) => {
+      if (!onIpv6AssistUpdated) return;
+      const roomId = parseRoomId(event);
+      if (roomId) onIpv6AssistUpdated(roomId);
     };
     es.addEventListener("rooms_updated", roomsHandler);
     es.addEventListener("announcements_updated", announcementsHandler as EventListener);
+    es.addEventListener("ipv6_assist_updated", ipv6AssistHandler as EventListener);
     return () => {
       es.removeEventListener("rooms_updated", roomsHandler);
       es.removeEventListener("announcements_updated", announcementsHandler as EventListener);
+      es.removeEventListener("ipv6_assist_updated", ipv6AssistHandler as EventListener);
       es.close();
     };
   },
@@ -909,6 +1026,41 @@ export const lanvoxApi = {
   async getVideoPreviewFrame(): Promise<VideoPreviewFrame | null> {
     if (isTauri) return invoke<VideoPreviewFrame | null>("get_video_preview_frame", {});
     return null;
+  },
+
+  async listRemoteVideoPeers(): Promise<RemotePeerVideoStats[]> {
+    if (isTauri) return invoke<RemotePeerVideoStats[]>("list_remote_video_peers", {});
+    return [];
+  },
+
+  async getRemoteVideoPreview(peerId: string): Promise<VideoPreviewFrame | null> {
+    if (isTauri) return invoke<VideoPreviewFrame | null>("get_remote_video_preview", { peerId });
+    return null;
+  },
+
+  async probeIpv6Capabilities(): Promise<Ipv6Capabilities> {
+    if (isTauri) return invoke<Ipv6Capabilities>("probe_ipv6_capabilities", {});
+    return emptyIpv6Capabilities();
+  },
+
+  async getIpv6AssistStatus(): Promise<Ipv6AssistStatus> {
+    if (isTauri) return invoke<Ipv6AssistStatus>("get_ipv6_assist_status", {});
+    return emptyIpv6AssistStatus();
+  },
+
+  async setIpv6AssistEnabled(enabled: boolean): Promise<Ipv6AssistStatus> {
+    if (isTauri) return invoke<Ipv6AssistStatus>("set_ipv6_assist_enabled", { enabled });
+    return { ...emptyIpv6AssistStatus(), assist_enabled: enabled };
+  },
+
+  async getLocalVoiceAnnouncement(): Promise<unknown | null> {
+    if (isTauri) return invoke<unknown | null>("get_local_voice_announcement", {});
+    return null;
+  },
+
+  async registerRemoteVoiceAnnouncements(announcements: unknown[]): Promise<number> {
+    if (!isTauri || announcements.length === 0) return 0;
+    return invoke<number>("register_remote_voice_announcements", { announcements });
   },
 
   async updateAudioState(state: AudioState): Promise<RoomSnapshot> {

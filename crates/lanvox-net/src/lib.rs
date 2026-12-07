@@ -3,9 +3,14 @@ pub mod adapters;
 mod easytier;
 #[cfg(feature = "easytier-core")]
 mod easytier_datagram;
+pub mod ipv6_assist;
 pub mod tailscale;
 #[cfg(feature = "easytier-core")]
 pub use easytier_datagram::OVERLAY_DATAGRAM_MTU;
+pub use ipv6_assist::{
+    is_global_unicast_ipv6, merge_bootstrap_peers_with_ipv6_assist, probe_local_ipv6,
+    synthesize_ipv6_assist_urls, validate_ipv6_assist_url, Ipv6Capabilities,
+};
 
 use std::net::SocketAddr;
 use std::sync::Arc;

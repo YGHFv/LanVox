@@ -337,7 +337,25 @@ impl VideoDepacketizer {
         dropped
     }
 
-    fn validate_packet(&self, header: MediaPacketHeader, payload: &[u8]) -> Result<(), VideoError> {
+    /// A decoded frame supersedes incomplete assemblies at or behind its ID.
+    /// Count their losses, but let the decoder owner decide whether recovery is
+    /// still needed (a newly decoded keyframe has already repaired the reference).
+    pub(crate) fn discard_through(&mut self, frame_id: u32) {
+        let previous_len = self.in_flight.len();
+        self.in_flight.retain(|frame| {
+            let distance = frame.metadata.frame_id.wrapping_sub(frame_id);
+            distance != 0 && distance < (1_u32 << 31)
+        });
+        self.dropped_frames = self
+            .dropped_frames
+            .saturating_add((previous_len - self.in_flight.len()) as u64);
+    }
+
+    pub(crate) fn validate_packet(
+        &self,
+        header: MediaPacketHeader,
+        payload: &[u8],
+    ) -> Result<(), VideoError> {
         let reason = if header.version != MEDIA_PROTO_VERSION {
             Some("unsupported media version")
         } else if header.packet_type != MediaPacketType::Video {

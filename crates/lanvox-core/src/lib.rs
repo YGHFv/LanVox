@@ -2,7 +2,7 @@ pub mod topology;
 pub mod voice_auth;
 pub mod voice_session;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,12 +19,22 @@ use tokio::task::JoinHandle;
 pub use lanvox_audio::{
     AudioDeviceInfo, AudioTelemetry, NoiseSuppressionMode, SystemAudioCaptureMode,
 };
-pub use lanvox_net::adapters::create_adapter;
+pub use lanvox_net::{adapters::create_adapter, Ipv6Capabilities};
+pub use lanvox_video::{CapturedFrame, RemotePeerVideoStats, VideoPacket};
 pub use topology::{MediaTopology, TopologyDecision, TopologyPlanner};
 pub use voice_auth::VoicePeerAnnouncement;
+pub use voice_session::VIDEO_MEDIA_STREAM_ID;
 pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
 
 const MAX_LOG_ENTRIES: usize = 100;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 type AdapterFactory =
     dyn Fn(NetworkMode) -> Result<Arc<dyn NetworkAdapter>, NetError> + Send + Sync;
 
@@ -45,6 +55,16 @@ pub struct EngineConfig {
     pub audio: AudioPipelineConfig,
     pub video: VideoEncoderConfig,
     pub transport: TransportConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ipv6AssistStatus {
+    pub local_has_public_ipv6: bool,
+    pub assist_enabled: bool,
+    pub local_assist_urls: Vec<String>,
+    /// Valid extra bootstrap hints admitted for this connection, not a probe of
+    /// remote liveness. Cleared on leaving or switching rooms.
+    pub active_helper_count: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -142,6 +162,9 @@ struct EngineState {
     // Distinguish untouched per-launch selections from an explicit reset to
     // default devices via select_audio_devices(None, None).
     audio_devices_selected: bool,
+    ipv6_assist_enabled: bool,
+    cached_ipv6_caps: Ipv6Capabilities,
+    active_ipv6_helper_count: usize,
     logs: VecDeque<EngineLogEntry>,
 }
 
@@ -156,6 +179,9 @@ impl EngineState {
             topology: Self::idle_topology(),
             audio: LocalAudioUiState::from_config(&config.audio),
             audio_devices_selected: false,
+            ipv6_assist_enabled: true,
+            cached_ipv6_caps: Ipv6Capabilities::default(),
+            active_ipv6_helper_count: 0,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         }
     }
@@ -207,7 +233,34 @@ impl EngineState {
         }
     }
 
+    fn local_ipv6_assist_urls(&self, endpoint: &LocalEndpoint) -> Vec<String> {
+        if !self.ipv6_assist_enabled {
+            return Vec::new();
+        }
+        let addresses = self
+            .cached_ipv6_caps
+            .global_ipv6_addrs
+            .iter()
+            .filter_map(|addr| addr.parse().ok())
+            .collect::<Vec<_>>();
+        lanvox_net::synthesize_ipv6_assist_urls(&endpoint.listen_urls, &addresses)
+    }
+
+    fn ipv6_assist_status(&self) -> Ipv6AssistStatus {
+        Ipv6AssistStatus {
+            local_has_public_ipv6: self.cached_ipv6_caps.has_public_ipv6,
+            assist_enabled: self.ipv6_assist_enabled,
+            local_assist_urls: self
+                .endpoint
+                .as_ref()
+                .map(|endpoint| self.local_ipv6_assist_urls(endpoint))
+                .unwrap_or_default(),
+            active_helper_count: self.active_ipv6_helper_count,
+        }
+    }
+
     fn clear_room(&mut self) {
+        self.active_ipv6_helper_count = 0;
         self.ticket = None;
         self.ticket_uri = None;
         self.endpoint = None;
@@ -306,6 +359,9 @@ struct RoomSession {
     adapter: Option<Arc<dyn NetworkAdapter>>,
     listener: Option<JoinHandle<()>>,
     voice: Option<VoiceSession>,
+    // Transport allowlists are immutable; retain verified room bindings for the
+    // next explicit voice startup rather than weakening live TLS authentication.
+    voice_announcements: BTreeMap<String, VoicePeerAnnouncement>,
 }
 
 impl RoomSession {
@@ -399,6 +455,27 @@ impl LanVoxEngine {
         &self.config
     }
 
+    /// Enumerates local interfaces only: no sockets or reachability probes.
+    pub async fn probe_ipv6_capabilities(&self) -> Ipv6Capabilities {
+        let caps = lanvox_net::probe_local_ipv6();
+        self.state.write().unwrap().cached_ipv6_caps = caps.clone();
+        caps
+    }
+
+    pub async fn ipv6_assist_status(&self) -> Ipv6AssistStatus {
+        self.state.read().unwrap().ipv6_assist_status()
+    }
+
+    pub async fn set_ipv6_assist_enabled(&self, enabled: bool) -> Ipv6AssistStatus {
+        let mut state = self.state.write().unwrap();
+        if state.ipv6_assist_enabled != enabled {
+            state.ipv6_assist_enabled = enabled;
+            state.log("info", format!("IPv6 client assistance enabled={enabled}"));
+            state.publish(&self.snapshots_tx);
+        }
+        state.ipv6_assist_status()
+    }
+
     pub async fn create_room(
         &self,
         room_name: String,
@@ -410,7 +487,7 @@ impl LanVoxEngine {
         let mut ticket = RoomTicket::generate(mode, room_name);
         ticket.bootstrap_peers = bootstrap_peers;
         ticket.sfu_addr = sfu_addr;
-        self.connect_ticket(ticket, display_name).await
+        self.connect_ticket(ticket, display_name, true, 0).await
     }
 
     pub async fn join_room_uri(
@@ -418,15 +495,32 @@ impl LanVoxEngine {
         ticket_uri: &str,
         display_name: String,
     ) -> Result<RoomSnapshot, CoreError> {
+        self.join_room_with_extra_bootstrap(ticket_uri, &display_name, Vec::new())
+            .await
+    }
+
+    pub async fn join_room_with_extra_bootstrap(
+        &self,
+        ticket_uri: &str,
+        display_name: &str,
+        extra_bootstrap_peers: Vec<String>,
+    ) -> Result<RoomSnapshot, CoreError> {
         // Decode before changing sessions: a malformed invite must not evict the
         // user from a healthy room or leak its URI into the diagnostics log.
-        let ticket = RoomTicket::from_uri(ticket_uri)?;
-        self.connect_ticket(ticket, display_name).await
+        let mut ticket = RoomTicket::from_uri(ticket_uri)?;
+        let base = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(&ticket.bootstrap_peers, &[]);
+        ticket.bootstrap_peers = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(
+            &ticket.bootstrap_peers,
+            &extra_bootstrap_peers,
+        );
+        let helper_count = ticket.bootstrap_peers.len().saturating_sub(base.len());
+        self.connect_ticket(ticket, display_name.into(), false, helper_count)
+            .await
     }
 
     /// Legacy endpoint-only entry point, using a default local display name.
     pub async fn join_room(&self, ticket: &RoomTicket) -> Result<LocalEndpoint, CoreError> {
-        self.connect_ticket(ticket.clone(), "Player".into())
+        self.connect_ticket(ticket.clone(), "Player".into(), false, 0)
             .await?
             .local_endpoint
             .ok_or(CoreError::NotInRoom)
@@ -434,10 +528,12 @@ impl LanVoxEngine {
 
     async fn connect_ticket(
         &self,
-        ticket: RoomTicket,
+        mut ticket: RoomTicket,
         display_name: String,
+        embed_local_ipv6: bool,
+        helper_count: usize,
     ) -> Result<RoomSnapshot, CoreError> {
-        let ticket_uri = ticket.to_uri()?;
+        let mut ticket_uri = ticket.to_uri()?;
         // Serialize the entire switch, including backend startup/shutdown. The
         // state lock itself is never held across an await.
         let mut session = self.session.lock().await;
@@ -448,6 +544,7 @@ impl LanVoxEngine {
             adapter: Some(adapter.clone()),
             listener: None,
             voice: None,
+            voice_announcements: BTreeMap::new(),
         });
         {
             let mut state = self.state.write().unwrap();
@@ -473,9 +570,40 @@ impl LanVoxEngine {
                 return Err(error.into());
             }
         };
+        if embed_local_ipv6 {
+            self.probe_ipv6_capabilities().await;
+            let urls = self.state.read().unwrap().local_ipv6_assist_urls(&endpoint);
+            if !urls.is_empty() {
+                let merged = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(
+                    &ticket.bootstrap_peers,
+                    &urls,
+                );
+                if merged != ticket.bootstrap_peers {
+                    ticket.bootstrap_peers = merged;
+                    ticket_uri = match ticket.to_uri() {
+                        Ok(uri) => uri,
+                        Err(error) => {
+                            self.stop_session(&mut session).await?;
+                            return Err(error.into());
+                        }
+                    };
+                    self.state.write().unwrap().log(
+                        "info",
+                        "Embedded public IPv6 assist URLs into the invite ticket",
+                    );
+                }
+            }
+        }
         let peers = adapter.peer_snapshot().await.unwrap_or_default();
         let snapshot = {
             let mut state = self.state.write().unwrap();
+            state.active_ipv6_helper_count = helper_count;
+            if helper_count != 0 {
+                state.log(
+                    "info",
+                    format!("Merged {helper_count} extra IPv6 bootstrap helpers"),
+                );
+            }
             state.ticket = Some(ticket);
             state.ticket_uri = Some(ticket_uri);
             state.endpoint = Some(endpoint.clone());
@@ -683,6 +811,97 @@ impl LanVoxEngine {
         Ok(announcement.verify(ticket, now_ms, voice_auth::VOICE_PEER_AUTH_MAX_SKEW_MS)?)
     }
 
+    pub async fn local_voice_announcement(&self) -> Option<VoicePeerAnnouncement> {
+        let room = self.session.lock().await;
+        let voice = room.as_ref()?.voice.as_ref()?;
+        let state = self.state.read().unwrap();
+        let ticket = state.ticket.as_ref()?;
+        let peer_id = &state.endpoint.as_ref()?.peer_id;
+        Some(VoicePeerAnnouncement::sign_with_address(
+            ticket,
+            peer_id.clone(),
+            voice.local_addr().ok()?,
+            voice.local_fingerprint(),
+            now_ms(),
+        ))
+    }
+
+    /// Authenticate and retain unique remote pins for the next explicit voice
+    /// startup. Existing live QUIC allowlists are deliberately not changed.
+    /// Neither discovery nor a self-asserted media address is certificate trust.
+    pub async fn register_remote_voice_announcements(
+        &self,
+        announcements: Vec<VoicePeerAnnouncement>,
+    ) -> usize {
+        let mut room = self.session.lock().await;
+        let Some(room) = room.as_mut() else { return 0 };
+        let local_id = self
+            .state
+            .read()
+            .unwrap()
+            .endpoint
+            .as_ref()
+            .map(|ep| ep.peer_id.clone());
+        let local_pin = room.voice.as_ref().map(VoiceSession::local_fingerprint);
+        let now = now_ms();
+        room.voice_announcements.retain(|_, announcement| {
+            self.register_authenticated_voice_peer(announcement, now)
+                .is_ok()
+        });
+        let mut registered = HashSet::new();
+        for announcement in announcements {
+            if local_id.as_deref() == Some(announcement.peer_id.as_str()) {
+                continue;
+            }
+            let Ok(trusted) = self.register_authenticated_voice_peer(&announcement, now) else {
+                continue;
+            };
+            if local_pin == Some(trusted.fingerprint)
+                || room.voice_announcements.values().any(|known| {
+                    known.peer_id != trusted.peer_id && known.fingerprint == trusted.fingerprint
+                })
+                || (!room.voice_announcements.contains_key(&trusted.peer_id)
+                    && room.voice_announcements.len() >= 64)
+            {
+                continue;
+            }
+            registered.insert(trusted.peer_id.clone());
+            room.voice_announcements
+                .insert(trusted.peer_id, announcement);
+        }
+        registered.len()
+    }
+
+    /// Best-effort packet/peer deliveries admitted to the QUIC QoS queues; this
+    /// is not an acknowledgment of reception or completed frame decoding.
+    pub async fn send_video_packets(&self, packets: Vec<VideoPacket>) -> usize {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .map_or(0, |voice| voice.send_video_packets(&packets))
+    }
+
+    pub async fn list_remote_video_peers(&self) -> Vec<RemotePeerVideoStats> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .map(VoiceSession::list_remote_video_peers)
+            .unwrap_or_default()
+    }
+
+    pub async fn remote_video_preview(&self, peer_id: &str) -> Option<CapturedFrame> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .and_then(|voice| voice.remote_video_preview(peer_id))
+    }
+
     pub fn audio_telemetry(&self) -> AudioTelemetry {
         self.audio_controls.telemetry()
     }
@@ -693,11 +912,40 @@ impl LanVoxEngine {
     pub async fn start_voice_session(
         &self,
         identity: &lanvox_transport::QuicIdentity,
-        trusted_peers: Vec<TrustedVoicePeer>,
+        mut trusted_peers: Vec<TrustedVoicePeer>,
         mut config: VoiceSessionConfig,
     ) -> Result<std::net::SocketAddr, CoreError> {
         let mut room = self.session.lock().await;
         let room = room.as_mut().ok_or(CoreError::NotInRoom)?;
+        {
+            let state = self.state.read().unwrap();
+            let ticket = state.ticket.as_ref().ok_or(CoreError::NotInRoom)?;
+            let now = now_ms();
+            // Expired cached announcements never silently become startup pins.
+            room.voice_announcements.retain(|_, announcement| {
+                announcement
+                    .verify(ticket, now, voice_auth::VOICE_PEER_AUTH_MAX_SKEW_MS)
+                    .is_ok()
+            });
+            for announcement in room.voice_announcements.values() {
+                if let Some(existing) = trusted_peers
+                    .iter()
+                    .find(|peer| peer.peer_id == announcement.peer_id)
+                {
+                    if existing.fingerprint != announcement.fingerprint {
+                        return Err(VoiceSessionError::Trust(
+                            "conflicting authenticated voice pins",
+                        )
+                        .into());
+                    }
+                } else {
+                    trusted_peers.push(TrustedVoicePeer {
+                        peer_id: announcement.peer_id.clone(),
+                        fingerprint: announcement.fingerprint,
+                    });
+                }
+            }
+        }
         if let Some(mut voice) = room.voice.take() {
             voice.stop().await;
         }

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use lanvox_proto::PeerMemberState;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +43,23 @@ impl TopologyPlanner {
         members: &[PeerMemberState],
         docker_sfu_addr: Option<&str>,
     ) -> TopologyDecision {
+        self.decide_with_ipv6_helpers(
+            broadcaster_id,
+            stream_bitrate_kbps,
+            members,
+            docker_sfu_addr,
+            &HashSet::new(),
+        )
+    }
+
+    pub fn decide_with_ipv6_helpers(
+        &self,
+        broadcaster_id: &str,
+        stream_bitrate_kbps: u32,
+        members: &[PeerMemberState],
+        docker_sfu_addr: Option<&str>,
+        ipv6_helper_peer_ids: &HashSet<String>,
+    ) -> TopologyDecision {
         if let Some(addr) = docker_sfu_addr {
             return TopologyDecision {
                 topology: MediaTopology::DockerSfu {
@@ -76,19 +95,27 @@ impl TopologyPlanner {
             };
         }
 
-        // 选举 SuperNode: Score = 0.5 * 归一化上行 + 0.3 * 延迟分 + 0.2 * 稳定性分
+        // Public-IPv6 helpers get a bonus, but still respect the uplink filter.
+        let score = |peer: &PeerMemberState| {
+            supernode_score(peer)
+                + if ipv6_helper_peer_ids.contains(&peer.peer_id) {
+                    0.25
+                } else {
+                    0.0
+                }
+        };
         let best_relay = viewers
             .iter()
             .filter(|m| m.metrics.estimated_uplink_kbps >= required_mesh_uplink / 2)
             .max_by(|a, b| {
-                supernode_score(a)
-                    .partial_cmp(&supernode_score(b))
+                score(a)
+                    .partial_cmp(&score(b))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .or_else(|| {
                 viewers.iter().max_by(|a, b| {
-                    supernode_score(a)
-                        .partial_cmp(&supernode_score(b))
+                    score(a)
+                        .partial_cmp(&score(b))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
             });
@@ -99,8 +126,15 @@ impl TopologyPlanner {
                     relay_peer_id: relay.peer_id.clone(),
                 },
                 reason: format!(
-                    "elected supernode {} (uplink={}kbps, rtt={:.1}ms)",
-                    relay.peer_id, relay.metrics.estimated_uplink_kbps, relay.metrics.rtt_ms
+                    "elected supernode {} (uplink={}kbps, rtt={:.1}ms{})",
+                    relay.peer_id,
+                    relay.metrics.estimated_uplink_kbps,
+                    relay.metrics.rtt_ms,
+                    if ipv6_helper_peer_ids.contains(&relay.peer_id) {
+                        ", ipv6-assist"
+                    } else {
+                        ""
+                    }
                 ),
             },
             None => TopologyDecision {
@@ -170,6 +204,60 @@ mod tests {
                 relay_peer_id: "fiber-bro".into()
             }
         );
+    }
+
+    #[test]
+    fn ipv6_helper_bonus_changes_supernode_election_but_not_mesh_or_sfu() {
+        let planner = TopologyPlanner::default();
+        let members = vec![
+            make_member("host", 20_000, 10.0, 0.0),
+            make_member("ipv4-fiber", 80_000, 12.0, 0.0),
+            make_member("ipv6-helper", 60_000, 15.0, 0.0),
+            make_member("p4", 20_000, 30.0, 0.02),
+            make_member("p5", 20_000, 30.0, 0.02),
+        ];
+        let helpers = HashSet::from(["ipv6-helper".into(), "absent".into()]);
+        assert_eq!(
+            planner.decide("host", 8_000, &members, None).topology,
+            MediaTopology::SuperNodeRelay {
+                relay_peer_id: "ipv4-fiber".into()
+            }
+        );
+        let assisted = planner.decide_with_ipv6_helpers("host", 8_000, &members, None, &helpers);
+        assert_eq!(
+            assisted.topology,
+            MediaTopology::SuperNodeRelay {
+                relay_peer_id: "ipv6-helper".into()
+            }
+        );
+        assert!(assisted.reason.contains("ipv6-assist"));
+        assert_eq!(
+            planner.decide_with_ipv6_helpers("host", 8_000, &members, None, &HashSet::new()),
+            planner.decide("host", 8_000, &members, None)
+        );
+        assert_eq!(
+            planner
+                .decide_with_ipv6_helpers("host", 1_000, &members[..3], None, &helpers)
+                .topology,
+            MediaTopology::MeshDirect
+        );
+        assert_eq!(
+            planner.decide_with_ipv6_helpers("host", 8_000, &members, Some("sfu:19443"), &helpers),
+            planner.decide("host", 8_000, &members, Some("sfu:19443"))
+        );
+        // A helper cannot use the bonus to bypass the existing uplink gate.
+        let mut constrained = members;
+        constrained[2].metrics.estimated_uplink_kbps = 1_000;
+        let decision =
+            planner.decide_with_ipv6_helpers("host", 8_000, &constrained, None, &helpers);
+        assert!(!decision.reason.contains("ipv6-assist"));
+        // If no candidate passes the gate, the fallback election also uses it.
+        for member in &mut constrained[1..] {
+            member.metrics.estimated_uplink_kbps = 1_000;
+        }
+        let fallback =
+            planner.decide_with_ipv6_helpers("host", 8_000, &constrained, None, &helpers);
+        assert!(fallback.reason.contains("ipv6-assist"));
     }
 
     #[test]

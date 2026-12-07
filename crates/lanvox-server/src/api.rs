@@ -20,7 +20,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use crate::{
     auth::{Authenticated, EventAuthenticated},
     error::ApiError,
-    models::{LobbyRoom, RoomAnnouncements, ServerEvent, ServerHealth, ServerSession},
+    models::{
+        LobbyRoom, RoomAnnouncements, RoomIpv6AssistPool, ServerEvent, ServerHealth, ServerSession,
+    },
     state::ServerState,
 };
 
@@ -55,6 +57,12 @@ pub fn router(state: ServerState) -> Router {
         .route(
             "/api/v1/rooms/{room_id}/announcements",
             get(announcements).post(publish_announcement),
+        )
+        .route(
+            "/api/v1/rooms/{room_id}/ipv6-assist",
+            get(ipv6_assist)
+                .post(publish_ipv6_assist)
+                .delete(withdraw_ipv6_assist),
         )
         .route("/api/v1/rooms/{room_id}/presence", post(presence))
         .route("/api/v1/rooms/{room_id}/invite", post(invite))
@@ -139,6 +147,19 @@ fn default_max_members() -> u16 {
 struct AnnouncementRequest {
     peer_id: String,
     payload: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ipv6AssistRequest {
+    peer_id: String,
+    ipv6_urls: Vec<String>,
+    #[serde(default = "default_relay_capable")]
+    relay_capable: bool,
+}
+
+fn default_relay_capable() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -291,6 +312,42 @@ async fn publish_announcement(
             .publish_announcement(auth, &room_id, request.peer_id, request.payload)
             .await?,
     ))
+}
+
+async fn ipv6_assist(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+    Path(room_id): Path<String>,
+) -> Result<Json<RoomIpv6AssistPool>, ApiError> {
+    Ok(Json(state.ipv6_assist(auth, &room_id).await?))
+}
+
+async fn publish_ipv6_assist(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+    Path(room_id): Path<String>,
+    json: Result<Json<Ipv6AssistRequest>, JsonRejection>,
+) -> Result<Json<RoomIpv6AssistPool>, ApiError> {
+    let request = payload(json)?;
+    Ok(Json(
+        state
+            .publish_ipv6_assist(
+                auth,
+                &room_id,
+                request.peer_id,
+                request.ipv6_urls,
+                request.relay_capable,
+            )
+            .await?,
+    ))
+}
+
+async fn withdraw_ipv6_assist(
+    State(state): State<ServerState>,
+    auth: Authenticated,
+    Path(room_id): Path<String>,
+) -> Result<Json<RoomIpv6AssistPool>, ApiError> {
+    Ok(Json(state.withdraw_ipv6_assist(auth, &room_id).await?))
 }
 
 async fn create_room(

@@ -9,6 +9,7 @@ pub mod frame_capture;
 pub mod pacing;
 pub mod packetizer;
 pub mod probe;
+pub mod registry;
 pub mod session;
 
 pub use capture::{list_capture_sources, CaptureSourceDescriptor, CaptureSourceKind};
@@ -23,6 +24,7 @@ pub use packetizer::{
     DEFAULT_VIDEO_MAX_PAYLOAD_BYTES, MAX_IN_FLIGHT_VIDEO_FRAMES,
 };
 pub use probe::{probe_video_capabilities, VideoCapabilities};
+pub use registry::{RemotePeerVideoStats, RemoteVideoRegistry, DEFAULT_MAX_REMOTE_STREAMS};
 pub use session::{ScreenSharePipeline, VideoTelemetry};
 
 use serde::{Deserialize, Serialize};

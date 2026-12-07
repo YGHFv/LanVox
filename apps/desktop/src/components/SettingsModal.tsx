@@ -562,7 +562,23 @@ function DockerTab() {
 function SecurityTab() {
   const privilege = useLanVoxStore((state) => state.snapshot.privilege_mode);
   const platformInfo = useLanVoxStore((state) => state.platformInfo);
+  const ipv6Capabilities = useLanVoxStore((state) => state.ipv6Capabilities);
+  const ipv6AssistStatus = useLanVoxStore((state) => state.ipv6AssistStatus);
+  const preferences = useLanVoxStore((state) => state.preferences);
+  const setPreferences = useLanVoxStore((state) => state.setPreferences);
+  const probeIpv6 = useLanVoxStore((state) => state.probeIpv6);
+  const [probingV6, setProbingV6] = useState(false);
   const noTun = privilege.toLowerCase().includes("notun") || privilege.toLowerCase().includes("no_tun");
+  const hasPublicV6 = ipv6Capabilities.has_public_ipv6 || ipv6AssistStatus.local_has_public_ipv6;
+
+  async function refreshIpv6() {
+    setProbingV6(true);
+    try {
+      await probeIpv6();
+    } finally {
+      setProbingV6(false);
+    }
+  }
 
   return (
     <div className="settings-stack">
@@ -574,6 +590,38 @@ function SecurityTab() {
             <small>不创建虚拟网卡，不改系统路由，不需要管理员权限。</small>
           </div>
           <Tag tone={noTun ? "green" : "amber"}>{noTun ? "安全默认" : "非默认"}</Tag>
+        </div>
+      </div>
+
+      <div className="settings-group">
+        <div className="settings-group-head">
+          <h4>IPv6 客户端辅助组网</h4>
+          <button type="button" className="link-btn" disabled={probingV6} onClick={() => void refreshIpv6()}>
+            {probingV6 ? <Spinner /> : <RefreshCw size={12} />} 重新探测
+          </button>
+        </div>
+        <SwitchRow
+          label="当本机具备公网 IPv6 时辅助队友组网"
+          hint="自动向同房队友通告本机可直连的公网 IPv6 引导/中继地址，帮助 IPv4 CGNAT 或复杂 NAT 环境下的队友免服务器互联"
+          checked={preferences.ipv6AssistEnabled}
+          onChange={(ipv6AssistEnabled) => setPreferences({ ipv6AssistEnabled })}
+        />
+        <div className="connected-box">
+          <div>
+            <strong className="mono">
+              {hasPublicV6
+                ? ipv6Capabilities.global_ipv6_addrs[0] ?? "已检测到公网 IPv6"
+                : "当前网络未检测到公网 IPv6（2000::/3）"}
+            </strong>
+            <small>
+              {hasPublicV6
+                ? `共发现 ${Math.max(1, ipv6Capabilities.global_ipv6_addrs.length)} 个全局单播地址 · ${
+                    preferences.ipv6AssistEnabled ? "入房后将自动提供辅助引导" : "辅助功能已关闭"
+                  }`
+                : "入房时将自动发现并借助房内具备公网 IPv6 的队友建立连接"}
+            </small>
+          </div>
+          <Tag tone={hasPublicV6 ? "green" : "neutral"}>{hasPublicV6 ? "公网 IPv6" : "仅 IPv4"}</Tag>
         </div>
       </div>
 

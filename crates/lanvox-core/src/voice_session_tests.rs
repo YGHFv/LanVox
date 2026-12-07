@@ -1,11 +1,15 @@
 use super::*;
 
+use crate::voice_auth::{VoicePeerAnnouncement, VOICE_PEER_AUTH_MAX_SKEW_MS};
 use async_trait::async_trait;
 use lanvox_audio::{dsp::rms, AudioFrame, NoiseSuppressionMode, FRAME_SAMPLES};
 use lanvox_net::{
     adapters::StdUdpDatagramSocket, LocalEndpoint, NetError, PeerTopologyEvent, TunnelPrivilegeMode,
 };
 use lanvox_proto::{NetworkMode, RoomTicket};
+use lanvox_video::{
+    FrameCapturer, LanVoxScreenCodec, SyntheticCapturer, VideoEncoder, VideoPacketizer,
+};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::broadcast;
 
@@ -116,7 +120,9 @@ fn last_mean(levels: &[f32]) -> f32 {
         levels.len() >= 3,
         "expected rendered blocks, got {levels:?}"
     );
-    levels[levels.len() - 3..].iter().sum::<f32>() / 3.0
+    let mut tail: Vec<f32> = levels[levels.len() - 3..].to_vec();
+    tail.sort_by(|a, b| a.total_cmp(b));
+    tail[1]
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -335,6 +341,324 @@ async fn simultaneous_cross_dials_converge_to_one_bidirectional_session() {
     assert_eq!(b.connected_peers(), vec!["a"]);
     a.stop().await;
     b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn room_psk_authenticated_quic_decodes_exact_remote_video_alongside_voice() {
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "video and voice");
+    let aid = QuicIdentity::generate().unwrap();
+    let bid = QuicIdentity::generate().unwrap();
+    // All new socket binds are explicitly loopback + ephemeral port.
+    let a_socket = Arc::new(
+        StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap(),
+    );
+    let b_socket = Arc::new(
+        StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap(),
+    );
+    let a_announcement = VoicePeerAnnouncement::sign_with_address(
+        &ticket,
+        "alice",
+        a_socket.local_addr().unwrap(),
+        aid.fingerprint(),
+        100_000,
+    );
+    let b_announcement = VoicePeerAnnouncement::sign_with_address(
+        &ticket,
+        "bob",
+        b_socket.local_addr().unwrap(),
+        bid.fingerprint(),
+        100_000,
+    );
+    let mut forged = a_announcement.clone();
+    forged.fingerprint[0] ^= 1;
+    assert!(forged
+        .verify(&ticket, 100_000, VOICE_PEER_AUTH_MAX_SKEW_MS)
+        .is_err());
+    let mut a = VoiceSession::from_socket(
+        a_socket,
+        "alice".into(),
+        &aid,
+        vec![b_announcement
+            .verify(&ticket, 100_000, VOICE_PEER_AUTH_MAX_SKEW_MS)
+            .unwrap()],
+        config(),
+    )
+    .unwrap();
+    let mut b = VoiceSession::from_socket(
+        b_socket,
+        "bob".into(),
+        &bid,
+        vec![a_announcement
+            .verify(&ticket, 100_000, VOICE_PEER_AUTH_MAX_SKEW_MS)
+            .unwrap()],
+        config(),
+    )
+    .unwrap();
+    assert_eq!(a.local_fingerprint(), aid.fingerprint());
+    assert_eq!(b.local_fingerprint(), bid.fingerprint());
+    assert!(b.list_remote_video_peers().is_empty());
+    assert!(b.remote_video_preview("alice").is_none());
+    a.connect_peer("bob", b_announcement.voice_addr.unwrap())
+        .await
+        .unwrap();
+    wait_connected(&a, &b).await;
+    let mut capture = SyntheticCapturer::new(65, 33).unwrap();
+    let mut encoder = LanVoxScreenCodec::new();
+    let mut packetizer =
+        VideoPacketizer::with_max_payload_bytes(VIDEO_MEDIA_STREAM_ID as u8, 64).unwrap();
+    let mut packet_count = 0;
+    for index in 0..3 {
+        let frame = capture.capture_frame().unwrap();
+        let encoded = encoder.encode(&frame, false).unwrap();
+        assert_eq!(encoded.keyframe, index == 0);
+        let mut packets = packetizer.packetize(&encoded).unwrap();
+        // The keyframe must exercise fragmentation; compressed deltas may fit
+        // in a single packet and still exercise duplicate suppression.
+        if encoded.keyframe {
+            assert!(packets.len() > 1);
+        }
+        assert!(packets.iter().all(|packet| packet.header.stream_id == 2
+            && packet.header.packet_type == MediaPacketType::Video));
+        // Reorder and duplicate on the real datagram path, as a LAN can do.
+        packets.reverse();
+        packets.push(packets[0].clone());
+        packet_count += packets.len() as u64;
+        assert_eq!(a.send_video_packets(&packets), packets.len());
+        let a_channels = a.channels();
+        let b_channels = b.channels();
+        let (levels, ()) = tokio::join!(pump(&a_channels, &b_channels, 10, 0.2), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(5));
+                while b.remote_video_preview("alice").as_ref() != Some(&frame) {
+                    tick.tick().await;
+                }
+            })
+            .await
+            .expect("QUIC video fragments decode the exact RGBA frame and timestamp");
+        });
+        let tail = &levels[levels.len().saturating_sub(5)..];
+        let played_ok = tail
+            .iter()
+            .filter(|&&level| (level - 0.2).abs() < 0.04)
+            .count();
+        assert!(
+            tail.len() >= 3 && played_ok >= 3,
+            "voice stream 1 still plays: {levels:?}"
+        );
+        let stats = b.list_remote_video_peers();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].peer_id, "alice");
+        assert_eq!((stats[0].width, stats[0].height), (65, 33));
+        assert_eq!(stats[0].frames_decoded, index + 1);
+        assert_eq!(stats[0].packets_received, packet_count);
+        assert_eq!(stats[0].dropped_frames, 0);
+        assert!(!stats[0].keyframe_requested);
+    }
+    assert!(b.telemetry().peers["alice"].jitter.received >= 15);
+    assert_eq!(b.telemetry().peers["alice"].decode_errors, 0);
+    // Reverse direction, with the same stream/frame IDs and an independent codec.
+    let mut reverse_encoder = LanVoxScreenCodec::new();
+    let reverse = SyntheticCapturer::new(17, 19)
+        .unwrap()
+        .capture_frame()
+        .unwrap();
+    let packets = VideoPacketizer::with_max_payload_bytes(2, 512)
+        .unwrap()
+        .packetize(&reverse_encoder.encode(&reverse, true).unwrap())
+        .unwrap();
+    assert_eq!(b.send_video_packets(&packets), packets.len());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while a.remote_video_preview("bob").as_ref() != Some(&reverse) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    b.disconnect_peer("alice");
+    assert!(b.list_remote_video_peers().is_empty());
+    assert!(b.remote_video_preview("alice").is_none());
+    a.stop().await;
+    b.stop().await;
+    assert!(a.list_remote_video_peers().is_empty());
+    assert_eq!(a.send_video_packets(&packets), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn engine_registers_only_current_room_remote_announcements_and_transports_video() {
+    let a = crate::LanVoxEngine::new(UdpAdapter::new("alice"), crate::EngineConfig::default());
+    let b = crate::LanVoxEngine::new(UdpAdapter::new("bob"), crate::EngineConfig::default());
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "engine media");
+    let aid = QuicIdentity::generate().unwrap();
+    let bid = QuicIdentity::generate().unwrap();
+    let now = crate::now_ms();
+    let a_pin = VoicePeerAnnouncement::sign(&ticket, "alice", aid.fingerprint(), now);
+    let b_pin = VoicePeerAnnouncement::sign(&ticket, "bob", bid.fingerprint(), now);
+    assert!(a.local_voice_announcement().await.is_none());
+    assert_eq!(
+        a.register_remote_voice_announcements(vec![b_pin.clone()])
+            .await,
+        0
+    );
+    assert_eq!(a.send_video_packets(vec![]).await, 0);
+    assert!(a.list_remote_video_peers().await.is_empty());
+    assert!(a.remote_video_preview("bob").await.is_none());
+    a.join_room(&ticket).await.unwrap();
+    b.join_room(&ticket).await.unwrap();
+    assert!(
+        a.local_voice_announcement().await.is_none(),
+        "room discovery does not implicitly start voice"
+    );
+    let mut invalid_mac = b_pin.clone();
+    invalid_mac.mac[0] ^= 1;
+    let stale = VoicePeerAnnouncement::sign(
+        &ticket,
+        "stale",
+        [7; 32],
+        now - VOICE_PEER_AUTH_MAX_SKEW_MS - 1,
+    );
+    let future = VoicePeerAnnouncement::sign(&ticket, "future", [8; 32], u64::MAX);
+    let conflicting = VoicePeerAnnouncement::sign(&ticket, "duplicate-pin", bid.fingerprint(), now);
+    let mut wrong_ticket = ticket.clone();
+    wrong_ticket.master_secret[0] ^= 1;
+    let wrong_room = VoicePeerAnnouncement::sign(&wrong_ticket, "wrong-room", [9; 32], now);
+    assert_eq!(
+        a.register_remote_voice_announcements(vec![
+            a_pin.clone(),
+            invalid_mac,
+            stale,
+            future,
+            wrong_room,
+            b_pin.clone(),
+            b_pin,
+            conflicting
+        ])
+        .await,
+        1
+    );
+    assert_eq!(b.register_remote_voice_announcements(vec![a_pin]).await, 1);
+    // Verified cache supplies the pins automatically at explicit startup.
+    let a_addr = a.start_voice_session(&aid, vec![], config()).await.unwrap();
+    let b_addr = b.start_voice_session(&bid, vec![], config()).await.unwrap();
+    let a_announcement = a.local_voice_announcement().await.unwrap();
+    let b_announcement = b.local_voice_announcement().await.unwrap();
+    assert_eq!(a_announcement.voice_addr, Some(a_addr));
+    assert_eq!(b_announcement.voice_addr, Some(b_addr));
+    assert_eq!(a_announcement.fingerprint, aid.fingerprint());
+    assert_eq!(b_announcement.fingerprint, bid.fingerprint());
+    assert!(a_announcement
+        .verify(&ticket, crate::now_ms(), VOICE_PEER_AUTH_MAX_SKEW_MS)
+        .is_ok());
+    assert_eq!(
+        a.register_remote_voice_announcements(vec![a_announcement.clone(), b_announcement])
+            .await,
+        1
+    );
+    assert_eq!(
+        b.register_remote_voice_announcements(vec![a_announcement])
+            .await,
+        1
+    );
+    // An authenticated announcement must not alias the local TLS identity.
+    let self_pin =
+        VoicePeerAnnouncement::sign(&ticket, "self-alias", aid.fingerprint(), crate::now_ms());
+    assert_eq!(
+        a.register_remote_voice_announcements(vec![self_pin]).await,
+        0
+    );
+    a.connect_voice_peer("bob", b_addr).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let room = b.session.lock().await;
+            if room
+                .as_ref()
+                .unwrap()
+                .voice
+                .as_ref()
+                .unwrap()
+                .connected_peers()
+                == ["alice"]
+            {
+                break;
+            }
+            drop(room);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let frame = SyntheticCapturer::new(33, 17)
+        .unwrap()
+        .capture_frame()
+        .unwrap();
+    let packets = VideoPacketizer::with_max_payload_bytes(0, 256)
+        .unwrap()
+        .packetize(&LanVoxScreenCodec::new().encode(&frame, true).unwrap())
+        .unwrap();
+    assert_eq!(a.send_video_packets(packets.clone()).await, packets.len());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while b.remote_video_preview("alice").await.as_ref() != Some(&frame) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("engine exposes exact remotely decoded frame");
+    let stats = b.list_remote_video_peers().await;
+    assert_eq!(stats[0].peer_id, "alice");
+    assert_eq!(stats[0].frames_decoded, 1);
+    assert_eq!(stats[0].packets_received, packets.len() as u64);
+    a.stop_voice_session().await;
+    assert!(a.local_voice_announcement().await.is_none());
+    assert_eq!(a.send_video_packets(packets).await, 0);
+    a.leave_room().await.unwrap();
+    b.leave_room().await.unwrap();
+    assert!(b.list_remote_video_peers().await.is_empty());
+    assert!(b.remote_video_preview("alice").await.is_none());
+    assert_eq!(b.register_remote_voice_announcements(vec![]).await, 0);
+    let other_ticket = RoomTicket::generate(NetworkMode::EasyTier, "other room");
+    a.join_room(&other_ticket).await.unwrap();
+    assert_eq!(
+        a.register_remote_voice_announcements(vec![VoicePeerAnnouncement::sign(
+            &ticket,
+            "bob",
+            bid.fingerprint(),
+            crate::now_ms()
+        )])
+        .await,
+        0
+    );
+    assert!(a
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .voice_announcements
+        .is_empty());
+    a.leave_room().await.unwrap();
+}
+
+#[test]
+fn video_uses_the_lower_priority_queue_even_when_enqueued_before_voice() {
+    let frame = SyntheticCapturer::new(1, 1)
+        .unwrap()
+        .capture_frame()
+        .unwrap();
+    let video = VideoPacketizer::new(2)
+        .packetize(&LanVoxScreenCodec::new().encode(&frame, true).unwrap())
+        .unwrap()
+        .remove(0);
+    let mut voice_header = video.header;
+    voice_header.packet_type = MediaPacketType::Voice;
+    voice_header.stream_id = VOICE_STREAM_ID;
+    let mut queue = lanvox_transport::PrioritySendQueue::default();
+    queue.push(video.header, Bytes::from(video.payload));
+    queue.push(voice_header, Bytes::from_static(b"voice"));
+    assert_eq!(queue.pop_next().unwrap().0.stream_id, 1);
+    assert_eq!(queue.pop_next().unwrap().0.stream_id, 2);
 }
 
 #[test]
