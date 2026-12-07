@@ -1,4 +1,4 @@
-//! Live, bounded screen capture, lossless screen coding, and media packetization.
+//! Live, bounded screen capture, screen coding, and media packetization.
 //! Hardware encoders can replace the software codec through the codec traits.
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -6,6 +6,7 @@
 pub mod capture;
 pub mod codec;
 pub mod frame_capture;
+pub mod h264;
 pub mod pacing;
 pub mod packetizer;
 pub mod probe;
@@ -57,7 +58,7 @@ pub enum VideoCodec {
     Av1,
     Hevc,
     H264,
-    /// LanVox's versioned, lossless RGBA tile codec; never H.264/HEVC/AV1 bytes.
+    /// Versioned LVSC lossless tiles or LVH4 H.264 with capture metadata.
     LanVoxScreen,
 }
 
@@ -72,9 +73,9 @@ pub enum HardwareEncoderBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureSource {
-    /// Native HWND; the baseline capturer uses GDI (future backends may use WGC).
+    /// Native HWND; visible single-output windows prefer DXGI, with GDI fallback.
     Window { hwnd: u64, title: String },
-    /// DXGI adapter/output identity, resolved to desktop bounds for GDI capture.
+    /// DXGI adapter/output identity; desktop duplication with GDI fallback.
     Monitor {
         adapter_index: u32,
         output_index: u32,

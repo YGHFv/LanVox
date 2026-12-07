@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,9 +40,15 @@ export function patchGradle(source) {
 
 export function patchManifest(source) {
   if (!source.includes('android.permission.INTERNET')) throw new Error('Unexpected Android manifest template.');
-  if (!source.includes('android.permission.ACCESS_NETWORK_STATE')) {
-    source = source.replace(/(<uses-permission android:name="android.permission.INTERNET"\s*\/?>)/,
-      '$1\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />');
+  for (const permission of ['ACCESS_NETWORK_STATE', 'RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MICROPHONE']) {
+    if (!source.includes(`android.permission.${permission}`)) {
+      source = source.replace(/(<uses-permission android:name="android.permission.INTERNET"\s*\/?>)/,
+        `$1\n    <uses-permission android:name="android.permission.${permission}" />`);
+    }
+  }
+  if (!source.includes('android:name=".LanVoxAudioService"')) {
+    source = source.replace(/<application\b[^>]*\/>/, (tag) => tag.replace(/\/>$/, '></application>'));
+    source = source.replace('</application>', '    <service android:name=".LanVoxAudioService" android:exported="false" android:stopWithTask="true" android:foregroundServiceType="microphone" />\n    </application>');
   }
   return source;
 }
@@ -61,5 +67,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const file = resolve(root, path);
     writeFileSync(file, patch(readFileSync(file, 'utf8')), 'utf8');
   }
+  // android init copies launcher resources only once. Replay the checked-in
+  // desktop-derived icons on every build, including existing generated projects.
+  cpSync(fileURLToPath(new URL('../apps/desktop/src-tauri/icons/android/', import.meta.url)),
+    resolve(root, 'app/src/main/res'), { recursive: true });
+  cpSync(fileURLToPath(new URL('../apps/desktop/src-tauri/android/', import.meta.url)),
+    resolve(root, 'app/src/main/java/com/ygvlive/lanvox'), { recursive: true });
   console.log('Applied Android SDK 36 / NDK 28.2 / environment-only release signing configuration.');
 }

@@ -828,7 +828,7 @@ async fn room_creation_embeds_public_ipv6_listeners_only_when_assistance_is_enab
     assert!(created
         .logs
         .iter()
-        .any(|entry| entry.message.contains("Embedded public IPv6 assist URLs")));
+        .any(|entry| entry.message.contains("Embedded host listener addresses")));
     assert_eq!(
         engine.ipv6_assist_status().await.local_assist_urls,
         ["tcp://[240e::1234]:45678"]

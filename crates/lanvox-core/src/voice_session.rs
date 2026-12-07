@@ -98,6 +98,7 @@ struct PeerMedia {
     channels: AudioChannels,
     video: Arc<Mutex<RemoteVideoRegistry>>,
     video_tx: mpsc::Sender<InboundVideo>,
+    keyframe_requested: Arc<AtomicBool>,
 }
 
 pub struct VoiceSession {
@@ -221,6 +222,7 @@ impl VoiceSession {
             channels: channels.clone(),
             video: remote_video.clone(),
             video_tx,
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
         };
         let video_decoder = {
             let registry = remote_video.clone();
@@ -321,6 +323,32 @@ impl VoiceSession {
                 }
             })
         };
+        let recovery = {
+            let registry = remote_video.clone();
+            let connections = connections.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                loop {
+                    tick.tick().await;
+                    let ids = registry.lock().unwrap().take_keyframe_requests();
+                    let requests: Vec<_> = {
+                        let peers = connections.lock().unwrap();
+                        ids.iter()
+                            .filter_map(|id| peers.get(id).map(|p| p.transport.clone()))
+                            .collect()
+                    };
+                    for peer in requests {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(100),
+                            peer.send_control(SignalingMessage::RequestKeyFrame {
+                                stream_id: VIDEO_MEDIA_STREAM_ID as u8,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            })
+        };
         Ok(Self {
             endpoint: Some(endpoint),
             local_addr,
@@ -333,7 +361,7 @@ impl VoiceSession {
             remote_video,
             channels,
             runtime: Some(Mutex::new(runtime)),
-            tasks: vec![acceptor, sender, video_decoder],
+            tasks: vec![acceptor, sender, video_decoder, recovery],
             stopped,
         })
     }
@@ -341,6 +369,11 @@ impl VoiceSession {
     /// The original bound address remains available for diagnostics after stop.
     pub fn local_addr(&self) -> Result<SocketAddr, VoiceSessionError> {
         Ok(self.local_addr)
+    }
+    pub fn take_video_keyframe_request(&self) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|m| m.keyframe_requested.swap(false, Ordering::AcqRel))
     }
     pub fn local_fingerprint(&self) -> CertificateFingerprint {
         self.local_fingerprint
@@ -365,23 +398,22 @@ impl VoiceSession {
                 .map(|peer| peer.transport.clone())
                 .collect()
         };
-        let mut sent = 0;
-        for packet in packets {
-            if packet.header.packet_type != MediaPacketType::Video {
-                continue;
-            }
-            let mut header = packet.header;
-            header.stream_id = VIDEO_MEDIA_STREAM_ID as u8;
-            let payload = Bytes::copy_from_slice(&packet.payload);
-            for peer in &peers {
-                // MediaPacketType::Video selects QosPriority::Video; audio on
-                // stream 1 retains strict priority in this SAME transport queue.
-                if peer.enqueue_media(header, payload.clone()).is_ok() {
-                    sent += 1;
-                }
-            }
-        }
-        sent
+        let batch: Vec<_> = packets
+            .iter()
+            .filter(|p| p.header.packet_type == MediaPacketType::Video)
+            .map(|packet| {
+                let mut header = packet.header;
+                header.stream_id = VIDEO_MEDIA_STREAM_ID as u8;
+                (header, Bytes::copy_from_slice(&packet.payload))
+            })
+            .collect();
+        // Admission is atomic per frame/peer. A full queue cannot transmit half
+        // a frame and poison the receiver's next inter-frame reference.
+        peers
+            .iter()
+            .filter(|peer| peer.enqueue_media_batch(batch.clone()).is_ok())
+            .count()
+            * batch.len()
     }
 
     pub fn list_remote_video_peers(&self) -> Vec<RemotePeerVideoStats> {
@@ -580,6 +612,9 @@ fn register_peer(
                     control = transport.recv_control() => match control {
                         // Pin bindings, not a self-asserted Hello, are identity.
                         Ok(SignalingMessage::Hello { peer_id, protocol_version, .. }) if peer_id != id || protocol_version != 1 => break,
+                        Ok(SignalingMessage::RequestKeyFrame { stream_id }) if stream_id == VIDEO_MEDIA_STREAM_ID as u8 => {
+                            media.keyframe_requested.store(true, Ordering::Release);
+                        },
                         Ok(_) => {},
                         Err(_) => break,
                     }

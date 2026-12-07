@@ -78,6 +78,12 @@ impl VideoPacketizer {
         self.max_payload_bytes
     }
 
+    pub fn set_max_payload_bytes(&mut self, limit: usize) -> Result<(), VideoError> {
+        validate_payload_limit(limit)?;
+        self.max_payload_bytes = limit;
+        Ok(())
+    }
+
     /// `frame.codec` must match the codec negotiated for this stream; it is not
     /// encoded into the media header. Failed calls do not consume sequence IDs.
     pub fn packetize(&mut self, frame: &EncodedVideoFrame) -> Result<Vec<VideoPacket>, VideoError> {

@@ -1,3 +1,4 @@
+mod room_voice;
 pub mod topology;
 pub mod voice_auth;
 pub mod voice_session;
@@ -359,6 +360,8 @@ struct RoomSession {
     adapter: Option<Arc<dyn NetworkAdapter>>,
     listener: Option<JoinHandle<()>>,
     voice: Option<VoiceSession>,
+    voice_discovery: Option<JoinHandle<()>>,
+    voice_config: Option<tokio::sync::watch::Sender<Option<VoiceSessionConfig>>>,
     // Transport allowlists are immutable; retain verified room bindings for the
     // next explicit voice startup rather than weakening live TLS authentication.
     voice_announcements: BTreeMap<String, VoicePeerAnnouncement>,
@@ -366,6 +369,10 @@ struct RoomSession {
 
 impl RoomSession {
     async fn shutdown(mut self) -> Result<(), NetError> {
+        if let Some(task) = self.voice_discovery.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(mut voice) = self.voice.take() {
             voice.stop().await;
         }
@@ -382,6 +389,9 @@ impl RoomSession {
 
 impl Drop for RoomSession {
     fn drop(&mut self) {
+        if let Some(task) = self.voice_discovery.take() {
+            task.abort();
+        }
         // Release hardware, workers and QUIC sockets before the overlay backend.
         self.voice.take();
         if let Some(listener) = self.listener.take() {
@@ -544,6 +554,8 @@ impl LanVoxEngine {
             adapter: Some(adapter.clone()),
             listener: None,
             voice: None,
+            voice_discovery: None,
+            voice_config: None,
             voice_announcements: BTreeMap::new(),
         });
         {
@@ -572,11 +584,17 @@ impl LanVoxEngine {
         };
         if embed_local_ipv6 {
             self.probe_ipv6_capabilities().await;
-            let urls = self.state.read().unwrap().local_ipv6_assist_urls(&endpoint);
+            let mut urls = if ticket.mode == NetworkMode::EasyTier {
+                lanvox_net::local_lan_bootstrap_urls(&endpoint.listen_urls)
+            } else {
+                Vec::new()
+            };
+            // LAN hints are independent of the optional public IPv6 assistance.
+            urls.extend(self.state.read().unwrap().local_ipv6_assist_urls(&endpoint));
             if !urls.is_empty() {
                 let merged = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(
-                    &ticket.bootstrap_peers,
-                    &urls,
+                    &[ticket.bootstrap_peers.clone(), urls].concat(),
+                    &[],
                 );
                 if merged != ticket.bootstrap_peers {
                     ticket.bootstrap_peers = merged;
@@ -589,7 +607,7 @@ impl LanVoxEngine {
                     };
                     self.state.write().unwrap().log(
                         "info",
-                        "Embedded public IPv6 assist URLs into the invite ticket",
+                        "Embedded host listener addresses into the invite ticket",
                     );
                 }
             }
@@ -883,6 +901,15 @@ impl LanVoxEngine {
             .map_or(0, |voice| voice.send_video_packets(&packets))
     }
 
+    pub async fn take_video_keyframe_request(&self) -> bool {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .is_some_and(VoiceSession::take_video_keyframe_request)
+    }
+
     pub async fn list_remote_video_peers(&self) -> Vec<RemotePeerVideoStats> {
         self.session
             .lock()
@@ -1000,6 +1027,10 @@ impl LanVoxEngine {
 
     pub async fn stop_voice_session(&self) {
         let mut room = self.session.lock().await;
+        if let Some(task) = room.as_mut().and_then(|room| room.voice_discovery.take()) {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(mut voice) = room.as_mut().and_then(|room| room.voice.take()) {
             voice.stop().await;
         }

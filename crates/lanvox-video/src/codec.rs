@@ -54,6 +54,7 @@ struct Reference {
 /// used for loopback. Failed calls never modify either reference or frame IDs.
 #[derive(Debug, Default)]
 pub struct LanVoxScreenCodec {
+    h264: crate::h264::H264ScreenDecoder,
     next_frame_id: u32,
     encoded_reference: Option<Reference>,
     decoded_reference: Option<Reference>,
@@ -274,6 +275,9 @@ impl VideoDecoder for LanVoxScreenCodec {
     fn decode(&mut self, encoded: &EncodedVideoFrame) -> Result<CapturedFrame, VideoError> {
         if encoded.codec != VideoCodec::LanVoxScreen {
             return Err(VideoError::InvalidEncodedFrame("wrong negotiated codec"));
+        }
+        if encoded.payload.starts_with(b"LVH4") {
+            return self.h264.decode(encoded);
         }
         if !(HEADER_LEN..=MAX_SCREEN_CODEC_PAYLOAD_BYTES).contains(&encoded.payload.len()) {
             return Err(VideoError::InvalidEncodedFrame(

@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 
 struct UdpAdapter {
     id: String,
+    ip: std::net::Ipv4Addr,
     events: broadcast::Sender<PeerTopologyEvent>,
     binds: AtomicUsize,
     disconnects: AtomicUsize,
@@ -24,6 +25,7 @@ impl UdpAdapter {
     fn new(id: &str) -> Arc<Self> {
         Arc::new(Self {
             id: id.into(),
+            ip: std::net::Ipv4Addr::LOCALHOST,
             events: broadcast::channel(16).0,
             binds: AtomicUsize::new(0),
             disconnects: AtomicUsize::new(0),
@@ -39,7 +41,7 @@ impl NetworkAdapter for UdpAdapter {
     async fn connect(&self, _: &RoomTicket) -> Result<LocalEndpoint, NetError> {
         Ok(LocalEndpoint {
             peer_id: self.id.clone(),
-            virtual_addr: "127.0.0.1:0".parse().unwrap(),
+            virtual_addr: SocketAddr::from((self.ip, 19443)),
             mode: self.mode(),
             privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
             listen_urls: vec![],
@@ -58,7 +60,7 @@ impl NetworkAdapter for UdpAdapter {
     ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
         self.binds.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(
-            StdUdpDatagramSocket::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?,
+            StdUdpDatagramSocket::bind(SocketAddr::from((self.ip, port))).await?,
         ))
     }
 }
@@ -123,6 +125,160 @@ fn last_mean(levels: &[f32]) -> f32 {
     let mut tail: Vec<f32> = levels[levels.len() - 3..].to_vec();
     tail.sort_by(|a, b| a.total_cmp(b));
     tail[1]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automatically() {
+    let mut aa = UdpAdapter::new("auto-alice");
+    let mut ba = UdpAdapter::new("auto-bob");
+    Arc::get_mut(&mut aa).unwrap().ip = "127.0.0.2".parse().unwrap();
+    Arc::get_mut(&mut ba).unwrap().ip = "127.0.0.3".parse().unwrap();
+    let a = Arc::new(crate::LanVoxEngine::new(
+        aa.clone(),
+        crate::EngineConfig::default(),
+    ));
+    let b = Arc::new(crate::LanVoxEngine::new(
+        ba.clone(),
+        crate::EngineConfig::default(),
+    ));
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "automatic voice");
+    let uri = ticket.to_uri().unwrap();
+    a.join_room_uri(&uri, "电脑 Alice".into()).await.unwrap();
+    b.join_room_uri(&uri, "手机 Bob".into()).await.unwrap();
+    for (adapter, id, ip) in [(&aa, "auto-bob", ba.ip), (&ba, "auto-alice", aa.ip)] {
+        adapter
+            .events
+            .send(PeerTopologyEvent::PeerJoined(lanvox_net::PeerNodeInfo {
+                peer_id: id.into(),
+                virtual_addr: SocketAddr::from((ip, 19443)),
+                is_direct_p2p: true,
+                rtt_ms: 1.0,
+                route_cost: 1,
+                next_hop_peer_id: None,
+            }))
+            .unwrap();
+    }
+    a.start_room_presence().await.unwrap();
+    b.start_room_presence().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while a
+            .snapshot()
+            .room_state
+            .members
+            .get("auto-bob")
+            .map(|m| m.display_name.as_str())
+            != Some("手机 Bob")
+            || b.snapshot()
+                .room_state
+                .members
+                .get("auto-alice")
+                .map(|m| m.display_name.as_str())
+                != Some("电脑 Alice")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("names synchronize without opening microphones");
+    assert!(!a.audio_telemetry().running && !b.audio_telemetry().running);
+    for engine in [&a, &b] {
+        engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+        engine.set_audio_dsp_options(false, false);
+        engine
+            .start_room_voice(VoiceSessionConfig {
+                local_port: 19443,
+                ..config()
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let ac = a
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|r| r.voice.as_ref())
+                .is_some_and(|v| !v.connected_peers().is_empty());
+            let bc = b
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|r| r.voice.as_ref())
+                .is_some_and(|v| !v.connected_peers().is_empty());
+            if ac && bc {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "automatic QUIC: {e}; A={:?}; B={:?}; audio A={:?}, B={:?}",
+            a.snapshot().logs,
+            b.snapshot().logs,
+            a.audio_telemetry().last_device_error,
+            b.audio_telemetry().last_device_error
+        )
+    });
+    let ac = a.voice_audio_channels().await.unwrap();
+    let bc = b.voice_audio_channels().await.unwrap();
+    assert!(last_mean(&pump(&ac, &bc, 18, 0.2).await) > 0.1);
+    assert!(last_mean(&pump(&bc, &ac, 18, 0.2).await) > 0.1);
+    let mut encoder = lanvox_video::h264::H264ScreenEncoder::new(&Default::default()).unwrap();
+    let frame = SyntheticCapturer::new(320, 180)
+        .unwrap()
+        .capture_frame()
+        .unwrap();
+    let mut packetizer =
+        VideoPacketizer::with_max_payload_bytes(VIDEO_MEDIA_STREAM_ID as u8, 1100).unwrap();
+    let key = encoder.encode(&frame, true).unwrap();
+    assert!(
+        a.send_video_packets(packetizer.packetize(&key).unwrap())
+            .await
+            > 0
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while b.remote_video_preview("auto-alice").await.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let _lost = encoder.encode(&frame, false).unwrap();
+    let next = encoder.encode(&frame, false).unwrap();
+    a.send_video_packets(packetizer.packetize(&next).unwrap())
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !a.take_video_keyframe_request().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("receiver requests H.264 recovery over authenticated QUIC");
+    let recovered = encoder.encode(&frame, true).unwrap();
+    a.send_video_packets(packetizer.packetize(&recovered).unwrap())
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while b.list_remote_video_peers().await[0].frames_decoded < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("video recovers after a lost reference frame");
+    a.leave_room().await.unwrap();
+    b.leave_room().await.unwrap();
+    assert!(!a.audio_telemetry().running && !b.audio_telemetry().running);
+    for ip in [aa.ip, ba.ip] {
+        for port in [19443, 19444] {
+            let _socket = tokio::net::UdpSocket::bind(SocketAddr::from((ip, port)))
+                .await
+                .unwrap();
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

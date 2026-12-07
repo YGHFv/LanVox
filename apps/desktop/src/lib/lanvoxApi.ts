@@ -121,6 +121,7 @@ export class DockerApiError extends Error {
 }
 
 export interface PeerNodeInfo {
+  display_name?: string | null;
   peer_id: string;
   virtual_addr: string;
   is_direct_p2p: boolean;
@@ -225,6 +226,7 @@ export interface VideoTelemetry {
 }
 
 export interface VideoPreviewFrame {
+  jpeg_base64?: string | null;
   width: number;
   height: number;
   timestamp_us: number;
@@ -891,6 +893,14 @@ export const lanvoxApi = {
 
   createRoom(options: CreateRoomOptions): Promise<RoomSnapshot> {
     return isTauri ? invoke<RoomSnapshot>("create_room", { ...options }) : createDemoRoom(options);
+  },
+
+  startRoomVoice(): Promise<void> {
+    return isTauri ? invoke<void>("start_room_voice", {}) : Promise.resolve();
+  },
+
+  setMobileTheme(dark: boolean): Promise<void> {
+    return isTauri ? invoke<void>("set_mobile_theme", { dark }) : Promise.resolve();
   },
 
   joinRoom(options: JoinRoomOptions): Promise<RoomSnapshot> {

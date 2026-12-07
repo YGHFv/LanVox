@@ -21,6 +21,8 @@ pub const VOICE_PEER_AUTH_MAX_SKEW_MS: u64 = 30_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePeerAnnouncement {
     pub peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub fingerprint: CertificateFingerprint,
     /// Authenticated media address. Absent on legacy pin-only announcements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +32,11 @@ pub struct VoicePeerAnnouncement {
 }
 
 impl VoicePeerAnnouncement {
+    pub fn with_display_name(mut self, ticket: &RoomTicket, name: String) -> Self {
+        self.display_name = Some(name);
+        self.mac = self.authenticator(ticket).finalize().into_bytes().into();
+        self
+    }
     pub fn sign(
         ticket: &RoomTicket,
         peer_id: impl Into<String>,
@@ -64,6 +71,7 @@ impl VoicePeerAnnouncement {
     ) -> Self {
         let mut announcement = Self {
             peer_id,
+            display_name: None,
             fingerprint,
             voice_addr,
             issued_at_ms,
@@ -85,6 +93,11 @@ impl VoicePeerAnnouncement {
     ) -> Result<TrustedVoicePeer, VoiceSessionError> {
         if self.peer_id.is_empty() || self.peer_id.len() > 256 {
             return Err(VoiceSessionError::Trust("invalid announced peer ID"));
+        }
+        if self.display_name.as_ref().is_some_and(|name| {
+            name.is_empty() || name.len() > 256 || name.chars().any(char::is_control)
+        }) {
+            return Err(VoiceSessionError::Trust("invalid display name"));
         }
         if self.voice_addr.is_some_and(|addr| {
             addr.port() == 0
@@ -146,6 +159,11 @@ impl VoicePeerAnnouncement {
                     mac.update(&addr.scope_id().to_be_bytes());
                 }
             }
+        }
+        if let Some(name) = &self.display_name {
+            mac.update(b"\0display-name-v1");
+            mac.update(&(name.len() as u64).to_be_bytes());
+            mac.update(name.as_bytes());
         }
         mac
     }

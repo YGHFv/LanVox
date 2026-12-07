@@ -42,7 +42,7 @@ export interface Preferences {
   overlay: boolean;
   resolution: "1080p" | "1440p";
   fps: "60" | "120";
-  codec: "AV1" | "HEVC" | "H.264";
+  codec: "H.264";
   loopback: "process" | "exclude";
   ipv6AssistEnabled: boolean;
 }
@@ -75,7 +75,7 @@ const defaultPreferences: Preferences = {
   overlay: false,
   resolution: "1080p",
   fps: "60",
-  codec: "AV1",
+  codec: "H.264",
   loopback: "process",
   ipv6AssistEnabled: true,
 };
@@ -102,6 +102,7 @@ function applyTheme(theme: ThemePreset) {
   document.documentElement.classList.toggle("dark", theme === "dark");
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", theme === "light" ? "#f3f4f7" : "#111214");
+  void lanvoxApi.setMobileTheme(theme === "dark").catch(() => {});
 }
 
 function normalizeLobbyRoom(raw: Partial<DockerLobbyRoom>): DockerLobbyRoom {
@@ -171,7 +172,7 @@ function savedProfile(): { displayName: string; preferences: Preferences } {
     const theme: ThemePreset = profile.preferences?.theme === "light" ? "light" : "dark";
     return {
       displayName: typeof profile.displayName === "string" ? profile.displayName.slice(0, 32) : "Player One",
-      preferences: { ...defaultPreferences, ...profile.preferences, theme },
+      preferences: { ...defaultPreferences, ...profile.preferences, theme, codec: "H.264" },
     };
   } catch {
     return { displayName: "Player One", preferences: defaultPreferences };
@@ -504,6 +505,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       const snapshot = await action();
       accept(snapshot);
       if (snapshot.connected && get().pttEnabled) await get().setAudio({ muted: true });
+      if (snapshot.connected && busy !== "leave") await lanvoxApi.startRoomVoice();
     } catch (error) {
       set({ error: describeError(error) });
     } finally {

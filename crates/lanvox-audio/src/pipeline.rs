@@ -119,6 +119,9 @@ impl AudioControls {
     pub fn record_device_error(&self, error: String) {
         self.telemetry.write().unwrap().last_device_error = Some(error);
     }
+    pub fn clear_device_error(&self) {
+        self.telemetry.write().unwrap().last_device_error = None;
+    }
 }
 
 #[derive(Clone)]

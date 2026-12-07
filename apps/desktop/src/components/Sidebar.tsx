@@ -20,7 +20,7 @@ function MemberRow({ peer, speaking }: { peer: PeerNodeInfo; speaking: boolean }
   const [expanded, setExpanded] = useState(false);
   const volume = useLanVoxStore((state) => state.volumes[peer.peer_id] ?? 100);
   const setVolume = useLanVoxStore((state) => state.setVolume);
-  const name = peerName(peer.peer_id);
+  const name = peer.display_name || peerName(peer.peer_id);
 
   return (
     <div className="member-item">

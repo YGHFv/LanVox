@@ -10,7 +10,7 @@ LanVox 的 Tauri v2 外壳采用标准的桌面 / 移动端共用入口：
 - `get_platform_info` 是无参数、无副作用的 Tauri command，返回 `os`、`arch`、`is_mobile`、`supports_tun_mode`。Android ARM64 示例为 `{"os":"android","arch":"aarch64","is_mobile":true,"supports_tun_mode":false}`。当前网络内核仅支持 No-TUN，因此桌面端也返回 `supports_tun_mode: false`；这不是操作系统理论能力或授权状态查询。
 - 所有既有命令及 `RoomSnapshotDto` 字段保持原样。桌面窗口保留默认 `1480 × 940`，最小值调整为 `380 × 600`，可拖窄预览响应式界面；这不等于已经实现移动端 UI。
 
-`lanvox-audio` 已接入 cpal 0.15.3，Android 使用 Oboe，ARM64 跨编译检查通过。当前尚未实现原生麦克风运行时授权或 Android 前台 Service，本指南第 5 节列出上线前必须补齐的原生集成。打包发布脚本、正式包名 `com.ygvlive.lanvox`、复用签名密钥及 GitHub Actions 配置以 [RELEASING.md](RELEASING.md) 为准；构建成功不能替代真机音频验收。
+`lanvox-audio` 已接入 cpal 0.15.3，Android 使用 Oboe，ARM64 跨编译检查通过。0.1.2 已通过受版本控制的 Kotlin 插件实现录音授权、同进程麦克风前台服务和通信音频路由；第 5 节说明实现与真机验收边界。打包发布脚本、正式包名 `com.ygvlive.lanvox`、复用签名密钥及 GitHub Actions 配置以 [RELEASING.md](RELEASING.md) 为准；构建成功不能替代真机音频验收。
 
 ## 2. 为什么默认免 Root、免 VpnService
 
@@ -18,7 +18,7 @@ LanVox 只为自身的房间与媒体交换数据，不接管其他 App 的网�
 
 1. **EasyTier Userspace No-TUN**：当前适配器设置 `flags.no_tun = true`，通过用户态 datagram bridge 收发 overlay 数据，不创建系统虚拟网卡、不修改 Android 路由、不申请 VPN 授权。依赖启用的 EasyTier `tun` 编译 feature 是当前锁定版本的编译兼容要求，不代表运行时启用了 TUN。
 2. **quinn QUIC**：媒体传输建立在应用自己的用户态 socket 抽象之上，不需要内核驱动或抓取全机流量。操作系统的 `INTERNET` 权限、实际 UDP 连通性仍然必需；QUIC 的加密传输不替代账户认证与房票校验。
-3. **cpal / Oboe / AAudio（待接入）**：Android 的麦克风和播放设备可通过普通 App 的原生音频 API 使用，无需 Root 或 VPN。cpal 0.15.x 使用 Oboe；0.16.0 已改为直接使用 AAudio，不能假定所有版本都走 Oboe。接入时按选定版本检查 Android 后端、最低 API 与 NDK 要求，完成初始化、音频路由和实时线程处理，并按系统规则申请 `RECORD_AUDIO`。
+3. **cpal / Oboe**：Android 的麦克风和播放设备可通过普通 App 的原生音频 API 使用，无需 Root 或 VPN。cpal 0.15.x 使用 Oboe；0.16.0 已改为直接使用 AAudio，不能假定所有版本都走 Oboe。接入时按选定版本检查 Android 后端、最低 API 与 NDK 要求，完成初始化、音频路由和实时线程处理，并按系统规则申请 `RECORD_AUDIO`。
 
 因此默认语音路径不需要 `VpnService`、`BIND_VPN_SERVICE` 或 `su`。这不赋予 Android 系统内录、跨 App 抓包、游戏局域网代理或无限后台运行能力；这些是独立功能及授权议题。前台 Service 也不是 VPN。
 
@@ -62,7 +62,7 @@ pnpm --dir apps/desktop install --frozen-lockfile
 pnpm --dir apps/desktop tauri android init
 ```
 
-生成的 Android Studio 工程位于 `apps/desktop/src-tauri/gen/android/`。本仓库默认忽略 `src-tauri/gen/`；裸初始化仅生成本地工程；正式构建请使用 scripts/build-android.ps1 自动应用签名与 SDK/NDK 配置。麦克风运行时授权和前台 Service 仍需独立实现。团队需要将后续 Kotlin、Manifest 和 Gradle 定制保存在受版本控制的移动插件 / 模板或可重放补丁中，并在 CI 初始化后应用，不能只改一个开发者的被忽略目录。
+生成的 Android Studio 工程位于 `apps/desktop/src-tauri/gen/android/`。本仓库默认忽略 `src-tauri/gen/`；裸初始化仅生成本地工程；正式构建请使用 scripts/build-android.ps1 自动应用签名与 SDK/NDK 配置。`scripts/prepare-android.mjs` 每次构建都会重放 `src-tauri/android/` 中的 Kotlin 插件、Activity 与服务、权限声明以及由桌面图标生成的 Android 图标。
 
 不要删除或覆盖已经定制的 `gen/android` 再随意重新初始化。修改 `identifier` 或库名后，需要同步原生工程中的包名 / native library 引用并重新验证。
 
@@ -106,11 +106,11 @@ CLI 会执行配置中的 `pnpm build`，把前端静态产物打包进 App；re
 
 脚本默认复用 `E:\MTool\Work\reamicro\signing` 的 keystore，包名固定为 `com.ygvlive.lanvox`，生成 ARM64 APK 与 AAB 并验证包名、签名和证书。两类包还会检查原生库依赖、强符号导入与 16 KB ELF 对齐。Oboe 的 C++ 运行时使用 `cpal/oboe-shared-stdcxx`，必须随包携带 `libc++_shared.so`；漏打包会导致启动时 `UnsatisfiedLinkError`。CI 使用四项 `ANDROID_*` repository secrets。密码只经环境变量传递，生成工程不保存口令。完整依赖、产物目录和发布工作流见 [RELEASING.md](RELEASING.md)。
 
-## 5. 生产上线必补的原生权限与前台 Service
+## 5. 原生权限与前台 Service
 
 ### 5.1 Manifest 声明
 
-初始化后检查最终合并的 Manifest，而不只是模板文件。通常修改入口是 `apps/desktop/src-tauri/gen/android/app/src/main/AndroidManifest.xml`；以下是**必须实现并合并的示意**，不表示当前仓库已有 `LanVoxAudioService` 类。
+初始化后检查最终合并的 Manifest，而不只是模板文件。通常修改入口是 `apps/desktop/src-tauri/gen/android/app/src/main/AndroidManifest.xml`；以下列出所需声明；当前仓库的类位于 `src-tauri/android/LanVoxAudioService.kt`，由构建脚本合并。
 
 ```xml
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -144,7 +144,7 @@ Android 13+ 应在合适时机请求 `POST_NOTIFICATIONS`，提供明确的房�
 
 ### 5.2 接入方案与生命周期
 
-建议新增受版本管理的 Tauri Android 移动插件，由 Rust 移动模块调用 Kotlin 原生接口，不改动既有房间命令的参数 / 返回值：
+当前通过 `lanvox-native` 移动插件桥接 Rust 与 Kotlin。已实现可见 Activity 入房时授权、通信音频焦点、默认扬声器路由（保留已连接耳机）、退出与初始化错误清理。以下仍是设备验收要求，不能仅凭构建通过认定全部设备行为已验证：
 
 1. Kotlin 插件继承 `app.tauri.plugin.Plugin`，使用 `@TauriPlugin` 注册麦克风 permission alias，通过 Tauri 的权限接口完成 check / request；原生业务入口使用 `@Command`。仅添加 Rust command 或 capability 不会自动弹出 Android 系统录音授权框。
 2. 用户在**可见 Activity 内主动加入语音房间**时请求 `RECORD_AUDIO`。确认授权后，通过 `ContextCompat.startForegroundService()` 启动同进程 `LanVoxAudioService`。Service 创建通知 channel，并立即在系统规定时限内调用 `ServiceCompat.startForeground()`，传入合适的 microphone 类型与持续通知，再启动原生音频流。网络入房或录音启动失败也要撤销 Service，避免挂空通知。
@@ -198,3 +198,11 @@ iOS 共用本次库入口，但仍需 **macOS + Xcode** 执行 `tauri ios init` 
 - Tauri Android 移动插件与权限：`https://v2.tauri.app/develop/plugins/develop-mobile/`
 - Android 前台服务类型与权限：`https://developer.android.com/develop/background-work/services/fgs/service-types`
 - cpal Android 后端版本说明：`https://docs.rs/crate/cpal/0.15.3`、`https://docs.rs/crate/cpal/0.16.0`
+
+## 0.1.2 联通与显示修复
+
+应用入房后启动 UDP 19444 房间通告，每 750 ms 重发昵称及可用的 QUIC 指纹与 UDP 19443 媒体地址。通告通过房间 PSK 的 HMAC 校验，匹配当前组网 peer ID 和源 IP，允许的时钟误差为 30 秒。没有录音权限仍同步昵称。证书信任列表变化时重建媒体端点，不信任未经认证的节点指纹。双方需要更新。
+
+创建房间的邀请码补充真实监听端口对应的私有 LAN IPv4 地址；Android IPv6 探测改为接口枚举，避开普通应用不能读取的 proc 文件。曾观察到的六分钟发现延迟未确定单一根因，LAN 提示增加同网段直连机会。
+
+Activity 使用透明系统栏与原生 WindowInsets，WebView 将安全边距传到 CSS，抽屉背景延伸到系统栏下；深浅主题同步系统栏图标颜色。构建检查不替代小米 Android 17 的视觉验证。本轮用户仅允许读取手机日志，未安装或操作手机。

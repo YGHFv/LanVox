@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["easytier-core"]
-easytier-core = ["dep:easytier", "dep:socket2", "dep:boringtun", "dep:pnet_packet"]
+easytier-core = ["dep:easytier", "dep:boringtun", "dep:pnet_packet"]
 
 [dependencies]
 async-trait.workspace = true
@@ -19,8 +19,9 @@ easytier = { version = "=2.0.3", optional = true, default-features = false, feat
 lanvox-proto.workspace = true
 serde.workspace = true
 serde_json = "1"
+network-interface = "=2.0.5"
 # EasyTier's Windows ICMP proxy references Type::RAW, gated by socket2/all.
-socket2 = { version = "0.5", optional = true, features = ["all"] }
+socket2 = { version = "0.5", features = ["all"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

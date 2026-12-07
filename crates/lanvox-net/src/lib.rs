@@ -4,6 +4,8 @@ mod easytier;
 #[cfg(feature = "easytier-core")]
 mod easytier_datagram;
 pub mod ipv6_assist;
+mod lan_bootstrap;
+pub use lan_bootstrap::local_lan_bootstrap_urls;
 pub mod tailscale;
 #[cfg(feature = "easytier-core")]
 pub use easytier_datagram::OVERLAY_DATAGRAM_MTU;

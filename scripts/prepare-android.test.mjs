@@ -28,7 +28,11 @@ test('network permission patch preserves other manifest declarations and is repe
   const source = '<manifest><uses-permission android:name="android.permission.INTERNET" /><application /></manifest>';
   const result = patchManifest(source);
   assert.equal(patchManifest(result), result);
-  assert.ok(result.includes('<application />'));
+  assert.match(result, /<application\s*>/);
+  assert.match(result, /android:name="\.LanVoxAudioService"/);
+  assert.match(result, /android:foregroundServiceType="microphone"/);
+  assert.match(result, /android.permission.RECORD_AUDIO/);
+  assert.match(result, /android.permission.FOREGROUND_SERVICE_MICROPHONE/);
   assert.match(result, /android.permission.ACCESS_NETWORK_STATE/);
 });
 test('signing credentials cannot be serialized into Gradle configuration cache', () => {

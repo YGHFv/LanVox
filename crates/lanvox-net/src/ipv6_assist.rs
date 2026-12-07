@@ -73,7 +73,23 @@ pub fn probe_local_ipv6() -> Ipv6Capabilities {
     {
         windows::probe()
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
+    {
+        // Android apps cannot read /proc/net/if_inet6. Bionic getifaddrs is
+        // available from our minSdk 24 and enumerates addresses via the OS API.
+        use network_interface::NetworkInterfaceConfig;
+        let addresses = network_interface::NetworkInterface::show()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|interface| !interface.internal)
+            .flat_map(|interface| interface.addr)
+            .filter_map(|address| match address.ip() {
+                std::net::IpAddr::V6(ip) => Some(ip),
+                _ => None,
+            });
+        Ipv6Capabilities::from_addrs(addresses)
+    }
+    #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/proc/net/if_inet6")
             .map(|contents| parse_proc_net_if_inet6(&contents))
@@ -196,7 +212,7 @@ fn parse_ipv6_transport_url(url: &str) -> Option<(&'static str, Ipv6Addr, u16)> 
     (port != 0).then_some((scheme, host.parse().ok()?, port))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_net_if_inet6(contents: &str) -> Ipv6Capabilities {
     Ipv6Capabilities::from_addrs(contents.lines().filter_map(|line| {
         // /proc/net/if_inet6: address, index, prefix length, scope, flags, name.

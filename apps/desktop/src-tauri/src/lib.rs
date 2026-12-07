@@ -21,6 +21,7 @@ use tauri::{Emitter, Manager, State};
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerNodeDto {
     pub peer_id: String,
+    pub display_name: Option<String>,
     pub virtual_addr: String,
     pub is_direct_p2p: bool,
     pub rtt_ms: f32,
@@ -98,6 +99,12 @@ impl From<RoomSnapshot> for RoomSnapshotDto {
                 .peers
                 .into_iter()
                 .map(|p| PeerNodeDto {
+                    display_name: s
+                        .room_state
+                        .members
+                        .get(&p.peer_id)
+                        .map(|m| m.display_name.clone())
+                        .filter(|name| name != &p.peer_id),
                     peer_id: p.peer_id,
                     virtual_addr: p.virtual_addr.to_string(),
                     is_direct_p2p: p.is_direct_p2p,
@@ -146,18 +153,42 @@ struct VideoPreviewFrameDto {
     height: u32,
     timestamp_us: u64,
     rgba_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jpeg_base64: Option<String>,
 }
 
 impl VideoPreviewFrameDto {
+    #[cfg(test)]
     fn from_frame(frame: &CapturedFrame) -> Self {
         Self {
             width: frame.width,
             height: frame.height,
             timestamp_us: frame.timestamp_us,
             rgba_base64: encode_base64(&frame.rgba),
+            jpeg_base64: None,
         }
     }
 
+    fn compressed(frame: &CapturedFrame) -> Option<Self> {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 75)
+            .encode(
+                &frame.rgba,
+                frame.width.try_into().ok()?,
+                frame.height.try_into().ok()?,
+                jpeg_encoder::ColorType::Rgba,
+            )
+            .ok()?;
+        Some(Self {
+            width: frame.width,
+            height: frame.height,
+            timestamp_us: frame.timestamp_us,
+            rgba_base64: String::new(),
+            jpeg_base64: Some(encode_base64(&jpeg)),
+        })
+    }
+
+    #[cfg(test)]
     fn fitted(frame: &CapturedFrame) -> Option<Self> {
         let frame = resize_rgba_to_fit(frame, 640, 360).ok()?;
         Some(Self::from_frame(&frame))
@@ -196,10 +227,10 @@ fn screen_share_encoder_config(
     target_fps: u8,
 ) -> VideoEncoderConfig {
     VideoEncoderConfig {
-        preferred_codecs: vec![VideoCodec::LanVoxScreen],
-        width: max_width.clamp(160, 1920),
-        height: max_height.clamp(90, 1080),
-        target_fps: target_fps.clamp(1, 60),
+        preferred_codecs: vec![VideoCodec::H264, VideoCodec::LanVoxScreen],
+        width: max_width.clamp(160, 2560),
+        height: max_height.clamp(90, 1440),
+        target_fps: target_fps.clamp(1, 120),
         max_bitrate_kbps: 8_000,
         max_b_frames: 0,
         intra_refresh: true,
@@ -226,10 +257,22 @@ impl VideoPacketForwarder {
         let keyframe_requested = Arc::new(AtomicBool::new(false));
         let request = Arc::clone(&keyframe_requested);
         let worker = runtime.spawn(async move {
-            while let Some(packets) = receiver.recv().await {
-                if engine.send_video_packets(packets).await == 0 {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let mut last_recovery = None::<Instant>;
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if engine.take_video_keyframe_request().await { request.store(true, Ordering::Relaxed); }
+                    }
+                    packets = receiver.recv() => {
+                        let Some(packets) = packets else { break };
+                        if engine.send_video_packets(packets).await == 0
+                            && last_recovery.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                     // No live transport must not strand a later peer on deltas.
-                    request.store(true, Ordering::Relaxed);
+                            request.store(true, Ordering::Relaxed);
+                            last_recovery = Some(Instant::now());
+                        }
+                    }
                 }
             }
         });
@@ -414,6 +457,7 @@ impl Drop for ScreenShareSession {
 #[derive(Default)]
 struct ScreenShareManager {
     session: Option<ScreenShareSession>,
+    frame_counter: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl ScreenShareManager {
@@ -426,9 +470,24 @@ impl ScreenShareManager {
         forwarder: Option<VideoPacketForwarder>,
     ) -> Result<VideoTelemetry, String> {
         self.stop();
-        let mut pipeline =
+        let mut pipeline = if config.preferred_codecs.contains(&VideoCodec::H264) {
+            let encoder = lanvox_video::h264::H264ScreenEncoder::new(&config)
+                .map_err(|e| e.to_string())?
+                .with_frame_counter(self.frame_counter.clone());
+            ScreenSharePipeline::with_components(
+                capturer,
+                Box::new(encoder),
+                Box::new(lanvox_video::LanVoxScreenCodec::new()),
+                config,
+                lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+            )
+        } else {
             ScreenSharePipeline::new(capturer, config, lanvox_core::VIDEO_MEDIA_STREAM_ID as u8)
-                .map_err(|e| e.to_string())?;
+        }
+        .map_err(|e| e.to_string())?;
+        pipeline
+            .set_max_payload_bytes(QUIC_VIDEO_MAX_PAYLOAD_BYTES)
+            .map_err(|e| e.to_string())?;
         pipeline.set_source(descriptor);
         pipeline.start();
         let (session, telemetry) = ScreenShareSession::start(pipeline, forwarder)?;
@@ -459,6 +518,8 @@ impl ScreenShareManager {
 struct AppState {
     engine: Arc<LanVoxEngine>,
     screen_share: Mutex<ScreenShareManager>,
+    #[cfg(target_os = "android")]
+    voice_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 fn normalize_audio_device_id(device_id: Option<String>) -> Option<String> {
@@ -537,7 +598,8 @@ impl AppState {
         let engine = Arc::clone(&self.engine);
         async move {
             let frame = engine.remote_video_preview(&peer_id).await?;
-            VideoPreviewFrameDto::fitted(&frame)
+            let fitted = resize_rgba_to_fit(&frame, 640, 360).ok()?;
+            VideoPreviewFrameDto::compressed(&fitted)
         }
     }
 
@@ -591,7 +653,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .preview()?;
-        Some(VideoPreviewFrameDto::from_frame(&frame))
+        VideoPreviewFrameDto::compressed(&frame)
     }
 
     fn set_audio_dsp_options(&self, agc_enabled: bool, dtx_enabled: bool) {
@@ -711,9 +773,63 @@ fn get_remote_video_preview(
 }
 
 #[tauri::command]
-async fn leave_room(state: State<'_, AppState>) -> Result<RoomSnapshotDto, String> {
+async fn leave_room(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RoomSnapshotDto, String> {
+    #[cfg(target_os = "android")]
+    if let Some(task) = state.voice_monitor.lock().unwrap().take() {
+        task.abort();
+    }
     state.engine.leave_room().await.map_err(|e| e.to_string())?;
+    mobile::stop_voice(&app).await;
     Ok(RoomSnapshotDto::from(state.engine.snapshot()))
+}
+
+#[tauri::command]
+async fn start_room_voice(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .start_room_presence()
+        .await
+        .map_err(|e| e.to_string())?;
+    mobile::prepare_voice(&app).await?;
+    let result = state
+        .engine
+        .start_room_voice(lanvox_core::VoiceSessionConfig {
+            devices: Some(Default::default()),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string());
+    if result.is_err() {
+        mobile::stop_voice(&app).await;
+    }
+    #[cfg(target_os = "android")]
+    if result.is_ok() {
+        let engine = state.engine.clone();
+        let mut slot = state.voice_monitor.lock().unwrap();
+        if let Some(task) = slot.take() {
+            task.abort();
+        }
+        *slot = Some(tokio::spawn(async move {
+            let room_id = engine.snapshot().ticket.map(|ticket| ticket.room_id);
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let snapshot = engine.snapshot();
+                if snapshot.ticket.as_ref().map(|ticket| ticket.room_id) != room_id {
+                    break;
+                }
+                if engine.audio_telemetry().last_device_error.is_some() {
+                    engine.stop_voice_session().await;
+                    let _ = engine.start_room_presence().await;
+                    mobile::stop_voice(&app).await;
+                    break;
+                }
+            }
+        }));
+    }
+    result
 }
 
 #[tauri::command]
@@ -811,9 +927,12 @@ pub fn run() {
     let engine = Arc::new(LanVoxEngine::default());
 
     tauri::Builder::default()
+        .plugin(mobile::init())
         .manage(AppState {
             engine: engine.clone(),
             screen_share: Mutex::default(),
+            #[cfg(target_os = "android")]
+            voice_monitor: Mutex::default(),
         })
         .setup(move |app| {
             let handle = app.app_handle().clone();
@@ -834,6 +953,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             create_room,
+            start_room_voice,
+            mobile::set_mobile_theme,
             join_room,
             leave_room,
             get_room_snapshot,
@@ -1361,15 +1482,18 @@ mod tests {
     fn screen_share_config_clamps_limits_and_uses_screen_codec() {
         for (width, height, fps, expected) in [
             (0, 0, 0, (160, 90, 1)),
-            (159, 89, u8::MAX, (160, 90, 60)),
+            (159, 89, u8::MAX, (160, 90, 120)),
             (160, 90, 1, (160, 90, 1)),
             (800, 450, 30, (800, 450, 30)),
             (1920, 1080, 60, (1920, 1080, 60)),
-            (u16::MAX, u16::MAX, u8::MAX, (1920, 1080, 60)),
+            (u16::MAX, u16::MAX, u8::MAX, (2560, 1440, 120)),
         ] {
             let config = screen_share_encoder_config(width, height, fps);
             assert_eq!((config.width, config.height, config.target_fps), expected);
-            assert_eq!(config.preferred_codecs, [VideoCodec::LanVoxScreen]);
+            assert_eq!(
+                config.preferred_codecs,
+                [VideoCodec::H264, VideoCodec::LanVoxScreen]
+            );
             assert_eq!(config.max_bitrate_kbps, 8_000);
             assert_eq!(config.max_b_frames, 0);
             assert!(config.intra_refresh);
@@ -1384,6 +1508,7 @@ mod tests {
             height: 1,
             timestamp_us: 123,
             rgba_base64: encode_base64(&[0, 1, 2, 255]),
+            jpeg_base64: None,
         };
         let expected = serde_json::json!({
             "width": 1,
@@ -1424,9 +1549,9 @@ mod tests {
         assert!(telemetry.last_error.is_none());
         let preview = state.get_video_preview_frame().expect("captured preview");
         assert_eq!((preview.width, preview.height), (640, 360));
-        let rgba = decode_test_base64(&preview.rgba_base64);
-        assert_eq!(rgba.len(), (preview.width * preview.height * 4) as usize);
-        assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        let jpeg = decode_test_base64(preview.jpeg_base64.as_ref().unwrap());
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        assert!(jpeg.len() < (preview.width * preview.height) as usize);
 
         let stopped = state.stop_screen_share();
         assert!(!stopped.active);
@@ -1454,7 +1579,9 @@ mod tests {
         );
         let preview = state.get_video_preview_frame().unwrap();
         assert_eq!((preview.width, preview.height), (160, 90));
-        assert_eq!(decode_test_base64(&preview.rgba_base64).len(), 160 * 90 * 4);
+        assert!(
+            decode_test_base64(preview.jpeg_base64.as_ref().unwrap()).starts_with(&[0xff, 0xd8])
+        );
         state.stop_screen_share();
         second.assert_dropped();
     }
@@ -1861,3 +1988,4 @@ mod tests {
         assert!(json["logs"].is_array());
     }
 }
+mod mobile;

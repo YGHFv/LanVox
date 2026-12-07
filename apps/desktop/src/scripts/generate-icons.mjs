@@ -1,5 +1,7 @@
 // Dependency-free RGBA PNG / Windows ICO generator. Run with `pnpm icons`.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 
@@ -77,3 +79,18 @@ for (let index = 0; index < sizes.length; index++) {
 }
 writeFileSync(`${directory}/icon.ico`, Buffer.concat([header, ...images]));
 console.log(`Generated 32 / 128 / 256px RGBA PNGs and a 3-image ICO in ${directory}`);
+
+// Use Tauri's platform sizing so Android always derives from the same source.
+const packaging = fileURLToPath(new URL("../../../../.packaging/", import.meta.url));
+mkdirSync(packaging, { recursive: true });
+const scratch = mkdtempSync(resolve(packaging, "icons-"));
+try {
+  const cli = fileURLToPath(new URL("../../node_modules/@tauri-apps/cli/tauri.js", import.meta.url));
+  const result = spawnSync(process.execPath, [cli, "icon", resolve(directory, "icon.png"), "--output", scratch], { stdio: "inherit" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Tauri icon generation failed (${result.status})`);
+  cpSync(resolve(scratch, "android"), resolve(directory, "android"), { recursive: true });
+} finally {
+  if (!resolve(scratch).startsWith(resolve(packaging) + sep)) throw new Error("Unsafe icon scratch directory");
+  rmSync(scratch, { recursive: true, force: true });
+}

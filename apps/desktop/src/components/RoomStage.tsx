@@ -56,7 +56,16 @@ function mapNativeSource(src: CaptureSourceDescriptor): PreviewCaptureSource {
   };
 }
 
-function drawRgbaPreview(canvas: HTMLCanvasElement, frame: VideoPreviewFrame) {
+async function drawRgbaPreview(canvas: HTMLCanvasElement, frame: VideoPreviewFrame) {
+  if (frame.jpeg_base64) {
+    const image = new Image();
+    image.src = `data:image/jpeg;base64,${frame.jpeg_base64}`;
+    await image.decode();
+    if (canvas.width !== frame.width) canvas.width = frame.width;
+    if (canvas.height !== frame.height) canvas.height = frame.height;
+    canvas.getContext("2d")?.drawImage(image, 0, 0);
+    return;
+  }
   if (!frame.width || !frame.height || !frame.rgba_base64) return;
   const binary = atob(frame.rgba_base64);
   const expected = frame.width * frame.height * 4;
@@ -108,7 +117,7 @@ function ScreenStage() {
       try {
         const frame = await lanvoxApi.getRemoteVideoPreview(watchPeerId);
         if (!disposed && frame && remoteCanvasRef.current) {
-          drawRgbaPreview(remoteCanvasRef.current, frame);
+          await drawRgbaPreview(remoteCanvasRef.current, frame);
           setHasRemoteFrame(true);
         }
       } catch {
@@ -118,7 +127,7 @@ function ScreenStage() {
       }
     };
     void pollRemote();
-    const timer = setInterval(() => void pollRemote(), 120);
+    const timer = setInterval(() => void pollRemote(), 33);
     return () => {
       disposed = true;
       clearInterval(timer);
@@ -151,7 +160,7 @@ function ScreenStage() {
         if (disposed) return;
         setVideoTelemetry(telemetry);
         if (frame && canvasRef.current) {
-          drawRgbaPreview(canvasRef.current, frame);
+          await drawRgbaPreview(canvasRef.current, frame);
           setHasPreviewFrame(true);
         }
       } catch {
@@ -161,19 +170,19 @@ function ScreenStage() {
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 120);
+    const timer = setInterval(() => void poll(), 33);
     return () => {
       disposed = true;
       clearInterval(timer);
     };
   }, [sharing, preferences.fps]);
 
-  async function beginShare(source: PreviewCaptureSource) {
+  async function beginShare(source: PreviewCaptureSource, settings = preferences) {
     if (shareBusy) return;
     setShareBusy(true);
     try {
-      const [maxWidth, maxHeight] = preferences.resolution === "1440p" ? [1280, 720] : [960, 540];
-      const targetFps = preferences.fps === "120" ? 60 : 30;
+      const [maxWidth, maxHeight] = settings.resolution === "1440p" ? [2560, 1440] : [1920, 1080];
+      const targetFps = Number(settings.fps);
       const telemetry = await lanvoxApi.startScreenShare(source.id, maxWidth, maxHeight, targetFps);
       setVideoTelemetry(telemetry);
       setHasPreviewFrame(false);
@@ -535,7 +544,10 @@ function ScreenStage() {
               { value: "1080p", label: "1080p" },
               { value: "1440p", label: "1440p" },
             ]}
-            onChange={(resolution) => setPreferences({ resolution: resolution as Preferences["resolution"] })}
+            onChange={(resolution) => {
+              const settings = { ...preferences, resolution: resolution as Preferences["resolution"] };
+              setPreferences(settings); if (sharing && selectedSource) void beginShare(selectedSource, settings);
+            }}
           />
         </div>
         <div className="toolbar-field">
@@ -548,7 +560,10 @@ function ScreenStage() {
               { value: "60", label: "60 FPS" },
               { value: "120", label: "120 FPS" },
             ]}
-            onChange={(fps) => setPreferences({ fps: fps as Preferences["fps"] })}
+            onChange={(fps) => {
+              const settings = { ...preferences, fps: fps as Preferences["fps"] };
+              setPreferences(settings); if (sharing && selectedSource) void beginShare(selectedSource, settings);
+            }}
           />
         </div>
         <div className="toolbar-field">
@@ -558,9 +573,7 @@ function ScreenStage() {
             ariaLabel="编码"
             value={preferences.codec}
             options={[
-              { value: "AV1", label: "AV1" },
-              { value: "HEVC", label: "HEVC" },
-              { value: "H.264", label: "H.264" },
+              { value: "H.264", label: "H.264（软件）" },
             ]}
             onChange={(codec) => setPreferences({ codec: codec as Preferences["codec"] })}
           />
@@ -601,6 +614,8 @@ export function RoomStage() {
   const [inviteInput, setInviteInput] = useState("");
   const [inviteError, setInviteError] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voiceError, setVoiceError] = useState("");
   const [volPeerId, setVolPeerId] = useState<string | null>(null);
 
   const activeDockerRoom = dockerServer.connected
@@ -611,7 +626,7 @@ export function RoomStage() {
     { id: snapshot.local_peer_id ?? "self", name: displayName, self: true, rtt: null as number | null, direct: true },
     ...snapshot.peers.map((peer) => ({
       id: peer.peer_id,
-      name: peerName(peer.peer_id),
+      name: peer.display_name || peerName(peer.peer_id),
       self: false,
       rtt: Math.round(peer.rtt_ms),
       direct: peer.is_direct_p2p,
@@ -639,6 +654,22 @@ export function RoomStage() {
     <div className={`room-grid ${netGraphOpen ? "has-inspector" : ""}`}>
       <main className="room-main">
         {isBrowserDemo && <div className="demo-strip">当前为浏览器演示环境，节点与延迟为模拟数据。</div>}
+        {snapshot.peers.length === 0 && (
+          <div className="alert-bar" role="status">
+            <Radio size={15} />
+            <span>房间已在本机启动，尚未连接到队友。若双方都只看到自己，请让电脑重新复制最新邀请码，并确认引导节点或房主地址可达。</span>
+          </div>
+        )}
+        {(audioTelemetry.last_device_error || voiceError || !audioTelemetry.running) && !isBrowserDemo && (
+          <div className="alert-bar" role="status">
+            <MicOff size={15} />
+            <span>{voiceError || audioTelemetry.last_device_error || "语音正在启动或等待连接，请确认双方均已更新到最新版本。"}</span>
+            <button className="btn btn-subtle btn-sm" disabled={voiceBusy} onClick={() => {
+              setVoiceBusy(true); setVoiceError("");
+              void lanvoxApi.startRoomVoice().catch((e: unknown) => setVoiceError(String(e))).finally(() => setVoiceBusy(false));
+            }}>{voiceBusy ? "启动中…" : "重试语音"}</button>
+          </div>
+        )}
         <ScreenStage />
 
         <section className="panel participants-panel" aria-label="语音频道成员">

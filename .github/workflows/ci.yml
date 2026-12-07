@@ -45,6 +45,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
           components: rustfmt, clippy
+      - name: Install OpenH264 x64 assembler
+        run: |
+          choco install nasm --no-progress -y
+          'C:\Program Files\NASM' >> $env:GITHUB_PATH
       - uses: arduino/setup-protoc@v3
         with:
           version: '29.3'
@@ -54,7 +58,7 @@ jobs:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
-          key: windows-checks
+          key: windows-checks-h264-asm
       - run: pnpm --dir apps/desktop install --frozen-lockfile
       - name: Check release versions and packaging contracts
         run: |

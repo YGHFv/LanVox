@@ -180,10 +180,13 @@ impl FrameCapturer for SyntheticCapturer {
 }
 
 #[cfg(windows)]
+#[path = "frame_capture_dxgi.rs"]
+mod dxgi;
+#[cfg(windows)]
 #[path = "frame_capture_windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub use windows::WindowsFrameCapturer;
+pub use dxgi::WindowsFrameCapturer;
 
 #[cfg(not(windows))]
 #[derive(Debug)]

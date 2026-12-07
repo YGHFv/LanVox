@@ -88,6 +88,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@1.92.0
+      - name: Install OpenH264 x64 assembler
+        run: |
+          choco install nasm --no-progress -y
+          'C:\Program Files\NASM' >> $env:GITHUB_PATH
       - uses: arduino/setup-protoc@v3
         with:
           version: '29.3'
@@ -95,7 +99,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri -> target
-          key: windows-release
+          key: windows-release-h264-asm
       - run: pnpm --dir apps/desktop install --frozen-lockfile
       - name: Fetch locked Rust dependencies and bundled Windows runtime DLL
         run: cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml

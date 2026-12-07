@@ -90,18 +90,28 @@ impl DatagramIo {
             tokio::spawn(async move {
                 // Oversized input must not be truncated into a valid QUIC packet.
                 let mut buf = vec![0u8; 65536];
+                let mut burst = 0;
                 loop {
                     match socket.recv_from(&mut buf).await {
                         Ok((n, address)) if n <= UDP_MTU => {
-                            let mut queues = queues.lock().unwrap();
-                            if queues.incoming.len() < CAPACITY {
-                                queues.incoming.push_back(Datagram {
-                                    data: Bytes::copy_from_slice(&buf[..n]),
-                                    address,
-                                });
-                                if let Some(waker) = queues.read_waker.take() {
-                                    waker.wake();
+                            {
+                                let mut queues = queues.lock().unwrap();
+                                if queues.incoming.len() < CAPACITY {
+                                    queues.incoming.push_back(Datagram {
+                                        data: Bytes::copy_from_slice(&buf[..n]),
+                                        address,
+                                    });
+                                    if let Some(waker) = queues.read_waker.take() {
+                                        waker.wake();
+                                    }
                                 }
+                            }
+                            burst += 1;
+                            if burst == 16 {
+                                // Let Quinn drain the bounded ingress queue
+                                // while UDP remains continuously readable.
+                                tokio::task::yield_now().await;
+                                burst = 0;
                             }
                         }
                         Ok(_) => {} // Unreliable datagrams can be dropped.

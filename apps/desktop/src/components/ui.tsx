@@ -301,6 +301,8 @@ export function topologyLabel(mode: string): string {
 }
 
 export function peerName(peerId: string): string {
+  const remote = useLanVoxStore.getState().snapshot.peers.find((peer) => peer.peer_id === peerId);
+  if (remote?.display_name) return remote.display_name;
   const demoNames: Record<string, string> = { "demo-echo": "Echo", "demo-nova": "Nova", "demo-orbit": "Orbit" };
   return demoNames[peerId] ?? (peerId.length > 14 ? `${peerId.slice(0, 7)}…${peerId.slice(-4)}` : peerId);
 }

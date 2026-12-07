@@ -24,7 +24,17 @@ pub struct StdUdpDatagramSocket {
 impl StdUdpDatagramSocket {
     pub async fn bind(addr: SocketAddr) -> Result<Self, NetError> {
         let inner = UdpSocket::bind(addr).await?;
+        configure_media_receive_buffer(&inner);
         Ok(Self { inner })
+    }
+}
+
+/// A packetizable video frame can arrive as a burst of 255 MTU-sized packets.
+/// Some Windows UDP defaults cannot hold even one such frame while the receive
+/// task waits for a CPU slot. Keep a bounded 1 MiB request; OS caps may apply.
+pub(crate) fn configure_media_receive_buffer(socket: &UdpSocket) {
+    if let Err(error) = socket2::SockRef::from(socket).set_recv_buffer_size(1024 * 1024) {
+        tracing::warn!(%error, "Could not enlarge media UDP receive buffer");
     }
 }
 

@@ -186,6 +186,10 @@ impl ScreenSharePipeline {
         self.telemetry.source_title = Some(source.title.clone());
     }
 
+    pub fn set_max_payload_bytes(&mut self, limit: usize) -> Result<(), VideoError> {
+        self.packetizer.set_max_payload_bytes(limit)
+    }
+
     pub fn start(&mut self) {
         if !self.telemetry.active {
             self.telemetry.active = true;
@@ -372,7 +376,10 @@ impl ScreenSharePipeline {
             {
                 break encoded;
             }
-            if codec != VideoCodec::LanVoxScreen || (frame.width == 1 && frame.height == 1) {
+            if !encoded.payload.starts_with(b"LVSC")
+                || codec != VideoCodec::LanVoxScreen
+                || (frame.width == 1 && frame.height == 1)
+            {
                 self.drop_outbound();
                 return Ok(None);
             }

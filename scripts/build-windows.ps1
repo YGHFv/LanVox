@@ -3,9 +3,15 @@ param([switch]$CheckOnly)
 . (Join-Path $PSScriptRoot 'release-common.ps1')
 $repo = Split-Path $PSScriptRoot -Parent
 $previous = Get-Location
+$previousPath = $env:PATH
 $scratch = Join-Path $repo ('.packaging/windows-' + [guid]::NewGuid().ToString('N'))
 try {
     Set-Location -LiteralPath $repo
+    $localNasm = Join-Path $repo '.packaging/tools/nasm-2.16.03'
+    if (-not (Get-Command nasm -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $localNasm 'nasm.exe'))) {
+        $env:PATH = "$localNasm;$env:PATH"
+    }
+    if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { throw 'Install NASM and add it to PATH before building: OpenH264 otherwise silently disables x64 SIMD.' }
     if (-not $IsWindows) { throw 'Windows packaging requires a Windows MSVC host.' }
     $windowsTarget = ((& rustc -vV | Select-String '^host: (.+)$').Matches.Groups[1].Value)
     if (-not $windowsTarget.StartsWith('x86_64-') -or -not $windowsTarget.EndsWith('-windows-msvc')) { throw 'Use an x64 Windows MSVC Rust host.' }
@@ -36,6 +42,7 @@ try {
     Write-ReleaseChecksums $output 'windows'
     Write-Host "Windows packages: $output"
 } finally {
+    $env:PATH = $previousPath
     $scratchFull = [IO.Path]::GetFullPath($scratch)
     $packagingRoot = [IO.Path]::GetFullPath((Join-Path $repo '.packaging')) + [IO.Path]::DirectorySeparatorChar
     if (-not $scratchFull.StartsWith($packagingRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe temporary directory.' }

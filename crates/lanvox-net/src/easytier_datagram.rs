@@ -91,6 +91,7 @@ impl DatagramBridge {
             None,
         );
         let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
+        crate::adapters::configure_media_receive_buffer(&socket);
         socket.connect(portal.wireguard_listen).await?;
         let bridge = Arc::new(Self {
             address: portal.client_cidr.first_address(),
