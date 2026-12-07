@@ -1,0 +1,16 @@
+[package]
+name = "lanvox-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lanvox-audio.workspace = true
+lanvox-net.workspace = true
+lanvox-proto.workspace = true
+lanvox-transport.workspace = true
+lanvox-video.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

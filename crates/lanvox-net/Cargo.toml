@@ -1,0 +1,17 @@
+[package]
+name = "lanvox-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Phase 1 启用真实 EasyTier 内嵌核心时打开此 feature
+easytier-core = []
+
+[dependencies]
+async-trait.workspace = true
+lanvox-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

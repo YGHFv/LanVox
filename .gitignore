@@ -1,0 +1,29 @@
+# Rust
+/target
+**/target
+Cargo.lock
+
+# Node / Frontend / Tauri
+node_modules/
+dist/
+*.local
+.vite/
+apps/desktop/src-tauri/gen/
+
+# Go Sidecar binaries
+sidecars/tsnet-helper/lanvox-tsnet
+sidecars/tsnet-helper/lanvox-tsnet.exe
+
+# Runtime data & secrets
+deploy/data/
+*.pem
+*.key
+.env
+.env.*
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

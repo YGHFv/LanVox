@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lanvox-proto",
+    "crates/lanvox-net",
+    "crates/lanvox-transport",
+    "crates/lanvox-audio",
+    "crates/lanvox-video",
+    "crates/lanvox-core",
+    "crates/lanvox-server",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["LanVox Contributors"]
+
+[workspace.dependencies]
+async-trait = "0.1"
+bs58 = "0.5"
+bytes = "1"
+ciborium = "0.2"
+clap = { version = "4", features = ["derive", "env"] }
+hkdf = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+lanvox-proto = { path = "crates/lanvox-proto" }
+lanvox-net = { path = "crates/lanvox-net" }
+lanvox-transport = { path = "crates/lanvox-transport" }
+lanvox-audio = { path = "crates/lanvox-audio" }
+lanvox-video = { path = "crates/lanvox-video" }
+lanvox-core = { path = "crates/lanvox-core" }

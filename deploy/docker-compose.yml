@@ -1,0 +1,30 @@
+services:
+  lanvox-node:
+    image: ghcr.io/yourorg/lanvox-server:latest
+    container_name: lanvox-node
+    restart: unless-stopped
+    # 推荐 host 模式避免 Docker NAT 转发带来的 UDP 性能损耗
+    network_mode: host
+    environment:
+      - LANVOX_BIND_ADDR=0.0.0.0:19443
+      - LANVOX_ADMIN_TOKEN=change_me_strong
+      - LANVOX_ALLOW_PUBLIC_ROOMS=false
+      - LANVOX_ENABLE_EASYTIER_RELAY=true
+      - LANVOX_EASYTIER_PORT=11010
+      - LANVOX_ENABLE_MEDIA_SFU=true
+      - LANVOX_MAX_STREAM_BITRATE_KBPS=15000
+      - LANVOX_MAX_ROOMS=20
+      - LANVOX_METRICS_ADDR=127.0.0.1:9090
+      - RUST_LOG=info
+    volumes:
+      - ./data:/var/lib/lanvox
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lanvox-server", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

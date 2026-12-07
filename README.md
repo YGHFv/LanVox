@@ -1,0 +1,54 @@
+# LanVox
+
+去中心化 / 混合组网游戏语音与超低延迟屏幕共享软件。
+
+完整技术架构与落地执行方案见：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 核心特性规划
+- **默认无 TUN 用户态组网**：零管理员权限、零系统路由污染、零宿主机端口暴露（可选开启带 WFP 白名单的游戏局域网联机 TUN 模式）。
+- **三模网络内核切换**：EasyTier（国内主力 P2P）、Tailscale `tsnet`（海外/复杂 NAT Sidecar）、自建 Docker SFU/中继。
+- **超低延迟屏幕共享（< 50ms）**：Windows WGC/DXGI 显存零拷贝采集 + HDR→SDR Tone-Mapping + NVENC/AMF/QSV 硬件编码 + 原生子窗口零拷贝渲染。
+- **防回声游戏音频内录**：基于 Windows 10 20H1+ `PROCESS_LOOPBACK` 按进程树采集或排除自身进程，彻底杜绝回声闭环。
+- **动态媒体拓扑**：2~4 人纯 Mesh 直连，5 人以上自动选举 SuperNode 转发或切换 Docker SFU。
+
+## 工程目录结构
+
+```text
+LanVox/
+├── Cargo.toml                 # Rust Workspace 根配置
+├── docs/
+│   └── ARCHITECTURE.md        # 完整技术架构与路线图文档
+├── crates/
+│   ├── lanvox-proto/          # RoomTicket、信令消息、16B 媒体包头、HKDF 密钥派生
+│   ├── lanvox-net/            # NetworkAdapter Trait 与三模网络适配器
+│   ├── lanvox-transport/      # QUIC 控制/Datagram 媒体传输、QoS 队列、NACK/GCC
+│   ├── lanvox-audio/          # WASAPI 进程内录、3A 降噪、Opus、混音管线接口
+│   ├── lanvox-video/          # WGC/DXGI 采集、硬编解码、原生子窗渲染接口
+│   ├── lanvox-core/           # 房间状态机、SuperNode 选举调度器、核心引擎入口
+│   └── lanvox-server/         # Docker 自建服务端（信令 + SFU + 邀请码 CLI）
+├── sidecars/
+│   └── tsnet-helper/          # Tailscale tsnet Go 轻量 Sidecar 骨架
+├── apps/
+│   └── desktop/               # Tauri v2 + React + TypeScript 桌面端骨架
+└── deploy/
+    ├── Dockerfile             # 多阶段极简镜像构建
+    └── docker-compose.yml     # 开箱即用自建服务端编排
+```
+
+## 快速开始
+
+### 环境要求
+- Rust `1.85+`（已验证 `1.92.0`）
+- Node.js `20+` 与 `pnpm`（桌面前端开发）
+- Go `1.22+`（仅编译 `sidecars/tsnet-helper` 时需要）
+
+### 编译与测试核心 Rust Workspace
+```powershell
+cargo check --workspace
+cargo test --workspace
+```
+
+### 使用自建服务端 CLI 生成房间邀请码
+```powershell
+cargo run -p lanvox-server -- invite --name "周五开黑房" --mode easytier
+```
