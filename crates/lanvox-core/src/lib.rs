@@ -1,10 +1,11 @@
 pub mod topology;
+pub mod voice_session;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lanvox_audio::AudioPipelineConfig;
+use lanvox_audio::{AudioChannels, AudioControls, AudioPipelineConfig};
 use lanvox_net::{LocalEndpoint, NetError, NetworkAdapter, PeerNodeInfo, PeerTopologyEvent};
 use lanvox_proto::{NetworkMode, PeerLinkMetrics, PeerMemberState, ProtoError, RoomTicket};
 use lanvox_transport::TransportConfig;
@@ -14,9 +15,12 @@ use thiserror::Error;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
-pub use lanvox_audio::{NoiseSuppressionMode, SystemAudioCaptureMode};
+pub use lanvox_audio::{
+    AudioDeviceInfo, AudioTelemetry, NoiseSuppressionMode, SystemAudioCaptureMode,
+};
 pub use lanvox_net::adapters::create_adapter;
 pub use topology::{MediaTopology, TopologyDecision, TopologyPlanner};
+pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
 
 const MAX_LOG_ENTRIES: usize = 100;
 type AdapterFactory =
@@ -30,6 +34,8 @@ pub enum CoreError {
     Ticket(#[from] ProtoError),
     #[error("not currently in a room")]
     NotInRoom,
+    #[error("voice session error: {0}")]
+    Voice(#[from] VoiceSessionError),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -264,10 +270,14 @@ impl EngineState {
 struct RoomSession {
     adapter: Option<Arc<dyn NetworkAdapter>>,
     listener: Option<JoinHandle<()>>,
+    voice: Option<VoiceSession>,
 }
 
 impl RoomSession {
     async fn shutdown(mut self) -> Result<(), NetError> {
+        if let Some(mut voice) = self.voice.take() {
+            voice.stop().await;
+        }
         if let Some(listener) = self.listener.take() {
             listener.abort();
             let _ = listener.await;
@@ -281,6 +291,8 @@ impl RoomSession {
 
 impl Drop for RoomSession {
     fn drop(&mut self) {
+        // Release hardware, workers and QUIC sockets before the overlay backend.
+        self.voice.take();
         if let Some(listener) = self.listener.take() {
             listener.abort();
         }
@@ -303,6 +315,7 @@ pub struct LanVoxEngine {
     create_adapter: Arc<AdapterFactory>,
     config: EngineConfig,
     state: Arc<RwLock<EngineState>>,
+    audio_controls: AudioControls,
     session: Mutex<Option<RoomSession>>,
     snapshots_tx: broadcast::Sender<RoomSnapshot>,
 }
@@ -339,6 +352,7 @@ impl LanVoxEngine {
         state.log("info", "LanVox engine ready");
         Self {
             create_adapter: Arc::new(create_adapter),
+            audio_controls: AudioControls::new(&config.audio),
             config,
             state: Arc::new(RwLock::new(state)),
             session: Mutex::new(None),
@@ -398,6 +412,7 @@ impl LanVoxEngine {
         *session = Some(RoomSession {
             adapter: Some(adapter.clone()),
             listener: None,
+            voice: None,
         });
         {
             let mut state = self.state.write().unwrap();
@@ -489,6 +504,8 @@ impl LanVoxEngine {
         noise_suppression: NoiseSuppressionMode,
     ) -> RoomSnapshot {
         let mut state = self.state.write().unwrap();
+        self.audio_controls
+            .set_audio_state(muted, deafened, noise_suppression);
         if state.audio.muted == muted
             && state.audio.deafened == deafened
             && state.audio.noise_suppression == noise_suppression
@@ -507,6 +524,91 @@ impl LanVoxEngine {
         }
         state.log("info", format!("Audio updated: muted={muted}, deafened={deafened}, suppression={noise_suppression:?}"));
         state.publish(&self.snapshots_tx)
+    }
+
+    pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
+        lanvox_audio::list_audio_devices()
+    }
+
+    pub fn set_peer_volume(&self, peer_id: &str, volume_percent: u16) {
+        self.audio_controls.set_peer_volume(peer_id, volume_percent);
+    }
+
+    pub fn set_input_gain(&self, gain_percent: u16) {
+        self.audio_controls.set_input_gain(gain_percent);
+    }
+
+    pub fn audio_telemetry(&self) -> AudioTelemetry {
+        self.audio_controls.telemetry()
+    }
+
+    /// Nonbreaking, explicit voice startup. Pins must be obtained from an
+    /// authenticated room channel. Existing room-only callers remain valid and
+    /// do not unexpectedly open microphone hardware or trust discovery data.
+    pub async fn start_voice_session(
+        &self,
+        identity: &lanvox_transport::QuicIdentity,
+        trusted_peers: Vec<TrustedVoicePeer>,
+        config: VoiceSessionConfig,
+    ) -> Result<std::net::SocketAddr, CoreError> {
+        let mut room = self.session.lock().await;
+        let room = room.as_mut().ok_or(CoreError::NotInRoom)?;
+        if let Some(mut voice) = room.voice.take() {
+            voice.stop().await;
+        }
+        let id = self
+            .state
+            .read()
+            .unwrap()
+            .endpoint
+            .as_ref()
+            .ok_or(CoreError::NotInRoom)?
+            .peer_id
+            .clone();
+        let voice = VoiceSession::start_with_controls(
+            room.adapter.as_ref().ok_or(CoreError::NotInRoom)?.clone(),
+            id,
+            identity,
+            trusted_peers,
+            config,
+            self.audio_controls.clone(),
+        )
+        .await?;
+        let address = voice.local_addr()?;
+        room.voice = Some(voice);
+        Ok(address)
+    }
+
+    pub async fn connect_voice_peer(
+        &self,
+        peer_id: &str,
+        address: std::net::SocketAddr,
+    ) -> Result<(), CoreError> {
+        let room = self.session.lock().await;
+        let voice = room
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .ok_or(VoiceSessionError::Stopped)?;
+        voice.connect_peer(peer_id, address).await?;
+        Ok(())
+    }
+
+    /// Virtual input/output for embedders and no-soundcard hosts. Consumers must
+    /// not compete with CPAL on these queues when device I/O is enabled.
+    pub async fn voice_audio_channels(&self) -> Option<AudioChannels> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .map(VoiceSession::channels)
+    }
+
+    pub async fn stop_voice_session(&self) {
+        let mut room = self.session.lock().await;
+        if let Some(mut voice) = room.as_mut().and_then(|room| room.voice.take()) {
+            voice.stop().await;
+        }
     }
 
     pub fn subscribe_snapshots(&self) -> broadcast::Receiver<RoomSnapshot> {

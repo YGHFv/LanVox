@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { useLanVoxStore, describeError, type SettingsTab, type ThemePreset } from "../store/useLanVoxStore";
-import { IconButton, Spinner, Tag } from "./ui";
+import { IconButton, Select, Spinner, Tag, type SelectOption } from "./ui";
 
 function SwitchRow({
   label,
@@ -196,14 +196,18 @@ function AudioTab() {
     }
   }
 
-  const options = (kind: MediaDeviceKind) =>
-    devices
+  const buildDeviceOptions = (kind: MediaDeviceKind, defaultLabel: string): SelectOption[] => [
+    { value: "default", label: defaultLabel },
+    ...devices
       .filter((d) => d.kind === kind && d.deviceId && d.deviceId !== "default")
-      .map((d, i) => (
-        <option key={d.deviceId} value={d.deviceId}>
-          {d.label || `${kind === "audioinput" ? "麦克风" : "扬声器"} ${i + 1}`}
-        </option>
-      ));
+      .map((d, i) => ({
+        value: d.deviceId,
+        label: d.label || `${kind === "audioinput" ? "麦克风" : "扬声器"} ${i + 1}`,
+      })),
+  ];
+
+  const inputOptions = buildDeviceOptions("audioinput", "系统默认麦克风");
+  const outputOptions = buildDeviceOptions("audiooutput", "系统默认扬声器");
 
   return (
     <div className="settings-stack">
@@ -215,26 +219,24 @@ function AudioTab() {
           </button>
         </div>
         <div className="field-row-2">
-          <label className="field">
+          <div className="field">
             <span>输入设备</span>
-            <select
+            <Select
+              ariaLabel="输入设备"
               value={preferences.inputDevice}
-              onChange={(e) => setPreferences({ inputDevice: e.target.value })}
-            >
-              <option value="default">系统默认麦克风</option>
-              {options("audioinput")}
-            </select>
-          </label>
-          <label className="field">
+              options={inputOptions}
+              onChange={(inputDevice) => setPreferences({ inputDevice })}
+            />
+          </div>
+          <div className="field">
             <span>输出设备</span>
-            <select
+            <Select
+              ariaLabel="输出设备"
               value={preferences.outputDevice}
-              onChange={(e) => setPreferences({ outputDevice: e.target.value })}
-            >
-              <option value="default">系统默认扬声器</option>
-              {options("audiooutput")}
-            </select>
-          </label>
+              options={outputOptions}
+              onChange={(outputDevice) => setPreferences({ outputDevice })}
+            />
+          </div>
         </div>
         {deviceError && <p className="field-error">{deviceError}</p>}
         <label className="range-row">

@@ -14,7 +14,7 @@ import {
 import { isBrowserDemo } from "../lib/lanvoxApi";
 import { useLanVoxStore, type Preferences } from "../store/useLanVoxStore";
 import { NetworkPanel } from "./NetworkPanel";
-import { CopyInvite, IconButton, Tag, peerName } from "./ui";
+import { CopyInvite, IconButton, Select, Tag, peerName } from "./ui";
 
 function ScreenStage() {
   const { preferences, setPreferences, notify } = useLanVoxStore();
@@ -62,47 +62,59 @@ function ScreenStage() {
       </div>
 
       <div className="stage-toolbar">
-        <label className="toolbar-field">
+        <div className="toolbar-field">
           <span>分辨率</span>
-          <select
+          <Select
+            compact
+            ariaLabel="分辨率"
             value={preferences.resolution}
-            onChange={(event) => setPreferences({ resolution: event.target.value as Preferences["resolution"] })}
-          >
-            <option>1080p</option>
-            <option>1440p</option>
-          </select>
-        </label>
-        <label className="toolbar-field">
+            options={[
+              { value: "1080p", label: "1080p" },
+              { value: "1440p", label: "1440p" },
+            ]}
+            onChange={(resolution) => setPreferences({ resolution: resolution as Preferences["resolution"] })}
+          />
+        </div>
+        <div className="toolbar-field">
           <span>帧率</span>
-          <select
+          <Select
+            compact
+            ariaLabel="帧率"
             value={preferences.fps}
-            onChange={(event) => setPreferences({ fps: event.target.value as Preferences["fps"] })}
-          >
-            <option value="60">60 FPS</option>
-            <option value="120">120 FPS</option>
-          </select>
-        </label>
-        <label className="toolbar-field">
+            options={[
+              { value: "60", label: "60 FPS" },
+              { value: "120", label: "120 FPS" },
+            ]}
+            onChange={(fps) => setPreferences({ fps: fps as Preferences["fps"] })}
+          />
+        </div>
+        <div className="toolbar-field">
           <span>编码</span>
-          <select
+          <Select
+            compact
+            ariaLabel="编码"
             value={preferences.codec}
-            onChange={(event) => setPreferences({ codec: event.target.value as Preferences["codec"] })}
-          >
-            <option>AV1</option>
-            <option>HEVC</option>
-            <option>H.264</option>
-          </select>
-        </label>
-        <label className="toolbar-field toolbar-grow">
+            options={[
+              { value: "AV1", label: "AV1" },
+              { value: "HEVC", label: "HEVC" },
+              { value: "H.264", label: "H.264" },
+            ]}
+            onChange={(codec) => setPreferences({ codec: codec as Preferences["codec"] })}
+          />
+        </div>
+        <div className="toolbar-field toolbar-grow">
           <span>进程内录</span>
-          <select
+          <Select
+            compact
+            ariaLabel="进程内录"
             value={preferences.loopback}
-            onChange={(event) => setPreferences({ loopback: event.target.value as Preferences["loopback"] })}
-          >
-            <option value="process">仅游戏进程</option>
-            <option value="exclude">排除 LanVox 防回声</option>
-          </select>
-        </label>
+            options={[
+              { value: "process", label: "仅游戏进程" },
+              { value: "exclude", label: "排除 LanVox 防回声" },
+            ]}
+            onChange={(loopback) => setPreferences({ loopback: loopback as Preferences["loopback"] })}
+          />
+        </div>
       </div>
     </section>
   );

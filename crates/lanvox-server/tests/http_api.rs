@@ -1,0 +1,1203 @@
+use std::{fs, path::Path, process::Command, time::Duration};
+
+use lanvox_proto::{NetworkMode, RoomTicket};
+use lanvox_server::{router, ServerConfig, ServerState};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use serde_json::{json, Value};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+
+const PASSWORD: &str = "a-real-test-password";
+
+struct HttpServer {
+    url: String,
+    client: Client,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl HttpServer {
+    async fn start(directory: &Path, config: ServerConfig) -> Self {
+        let state = ServerState::open(directory, config)
+            .await
+            .expect("open state");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router(state))
+                .with_graceful_shutdown(async {
+                    let _ = receiver.await;
+                })
+                .await
+                .unwrap();
+        });
+        Self {
+            url,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap(),
+            shutdown: Some(shutdown),
+            task: Some(task),
+        }
+    }
+
+    fn request(&self, method: Method, path: &str, token: Option<&str>) -> RequestBuilder {
+        let request = self.client.request(method, format!("{}{path}", self.url));
+        match token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+
+    async fn register(&self, username: &str) -> Value {
+        body(self.request(Method::POST, "/api/v1/auth/register", None)
+            .json(&json!({"username": username, "password": PASSWORD, "displayName": format!("Display {username}"), "role": "owner"}))
+            .send().await.unwrap(), StatusCode::CREATED).await
+    }
+
+    async fn login(&self, username: &str) -> Value {
+        body(
+            self.request(Method::POST, "/api/v1/auth/login", None)
+                .json(&json!({"username": username, "password": PASSWORD}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn create_room(&self, token: &str, name: &str, mode: &str) -> Value {
+        body(
+            self.request(Method::POST, "/api/v1/rooms", Some(token))
+                .json(&json!({"roomName": name, "mode": mode, "maxMembers": 6}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await
+    }
+
+    async fn rooms(&self, token: &str) -> Vec<Value> {
+        body(
+            self.request(Method::GET, "/api/v1/rooms", Some(token))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+        .as_array()
+        .unwrap()
+        .clone()
+    }
+
+    async fn presence(&self, token: &str, room_id: &str, online: bool) -> Value {
+        body(
+            self.request(
+                Method::POST,
+                &format!("/api/v1/rooms/{room_id}/presence"),
+                Some(token),
+            )
+            .json(&json!({"online": online}))
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn invite(&self, token: &str, room_id: &str, username: &str) -> Value {
+        body(
+            self.request(
+                Method::POST,
+                &format!("/api/v1/rooms/{room_id}/invite"),
+                Some(token),
+            )
+            .json(&json!({"username": username}))
+            .send()
+            .await
+            .unwrap(),
+            StatusCode::OK,
+        )
+        .await
+    }
+
+    async fn stop(mut self) {
+        self.shutdown.take().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), self.task.take().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn body(response: Response, expected: StatusCode) -> Value {
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, expected, "Unexpected HTTP response: {text}");
+    serde_json::from_str(&text).expect("JSON response")
+}
+
+fn token(session: &Value) -> &str {
+    session["token"].as_str().unwrap()
+}
+fn room_id(room: &Value) -> &str {
+    room["roomId"].as_str().unwrap()
+}
+fn member<'a>(room: &'a Value, username: &str) -> &'a Value {
+    room["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["username"] == username)
+        .expect("remembered member")
+}
+
+#[tokio::test]
+async fn registration_login_and_me_match_the_frontend_contract() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("Alice").await;
+    assert_eq!(alice["account"]["username"], "alice");
+    assert_eq!(alice["account"]["displayName"], "Display Alice");
+    assert_eq!(alice["account"]["role"], "owner");
+    assert!(alice["account"]["userId"]
+        .as_str()
+        .unwrap()
+        .starts_with("usr-"));
+    assert!(alice["account"]["loggedInAt"].as_u64().unwrap() > 1_700_000_000_000);
+    assert_eq!(
+        alice["expiresAt"].as_u64().unwrap() - alice["account"]["loggedInAt"].as_u64().unwrap(),
+        3_600_000
+    );
+    assert_eq!(token(&alice).len(), 64);
+    assert_eq!(alice["tokenType"], "Bearer");
+    assert_eq!(alice["simulated"], false);
+    assert_eq!(alice["lobbyRooms"], json!([]));
+    assert_eq!(alice["assistEasyTierRelay"], "");
+    assert_eq!(alice["assistTailscaleControlUrl"], "");
+    assert_eq!(alice["sfuEndpoint"], "");
+    let bob = server.register("bob").await;
+    assert_eq!(
+        bob["account"]["role"], "member",
+        "Client-supplied role must be ignored"
+    );
+    let me_response = server
+        .request(Method::GET, "/api/v1/auth/me", Some(token(&alice)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_response.headers()["cache-control"], "no-store");
+    let me = body(me_response, StatusCode::OK).await;
+    assert_eq!(me["account"], alice["account"]);
+    assert!(
+        me.get("token").is_none(),
+        "/me must not issue or renew tokens"
+    );
+    assert_eq!(me["expiresAt"], alice["expiresAt"]);
+    let duplicate = body(
+        server
+            .request(Method::POST, "/api/v1/auth/register", None)
+            .json(&json!({"username": " ALICE ", "password": PASSWORD}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(duplicate["error"], "conflict");
+    for (username, password) in [
+        ("alice", "wrong-password"),
+        ("alice", "no"),
+        ("unknown", PASSWORD),
+    ] {
+        let response = server
+            .request(Method::POST, "/api/v1/auth/login", None)
+            .json(&json!({"username": username, "password": password}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        body(response, StatusCode::UNAUTHORIZED).await;
+    }
+    let login = server.login("@ALICE").await;
+    assert_eq!(login["account"]["userId"], alice["account"]["userId"]);
+    assert_ne!(token(&login), token(&alice));
+    let stored = fs::read_to_string(directory.path().join("state.json")).unwrap();
+    assert!(!stored.contains(PASSWORD));
+    assert!(!stored.contains(token(&alice)));
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    let hashes: Vec<_> = stored["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["passwordHash"].as_str().unwrap())
+        .collect();
+    assert!(hashes
+        .iter()
+        .all(|hash| hash.starts_with("$argon2id$v=19$")));
+    assert_ne!(
+        hashes[0], hashes[1],
+        "Identical passwords must have unique salts"
+    );
+    assert!(alice["account"].get("passwordHash").is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn multiple_rooms_accounts_tickets_and_members_survive_a_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let mut originals = Vec::new();
+    for mode in ["easytier", "tailscale", "docker"] {
+        let room = server
+            .create_room(token(&alice), &format!("常驻 · {mode}"), mode)
+            .await;
+        let ticket = RoomTicket::from_uri(room["ticketUri"].as_str().unwrap()).unwrap();
+        assert_eq!(ticket.room_id_hex(), room_id(&room));
+        assert_eq!(ticket.room_name, room["roomName"]);
+        assert_eq!(room["persistent"], true);
+        assert_eq!(room["hostName"], "Display alice");
+        assert_eq!(member(&room, "alice")["role"], "owner");
+        assert_eq!(member(&room, "alice")["invitedBy"], Value::Null);
+        assert!(member(&room, "alice")["joinedAt"].as_u64().unwrap() > 0);
+        originals.push(room);
+    }
+    assert_ne!(room_id(&originals[0]), room_id(&originals[1]));
+    server
+        .invite(token(&alice), room_id(&originals[0]), "@bob")
+        .await;
+    let before = server
+        .presence(token(&bob), room_id(&originals[0]), true)
+        .await;
+    assert_eq!(member(&before, "bob")["online"], true);
+    server.stop().await;
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    body(
+        server
+            .request(Method::GET, "/api/v1/auth/me", Some(token(&alice)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let login = server.login("alice").await;
+    assert_eq!(login["account"]["userId"], alice["account"]["userId"]);
+    assert_eq!(login["account"]["role"], "owner");
+    assert_eq!(
+        server.login("bob").await["account"]["userId"],
+        bob["account"]["userId"]
+    );
+    let rooms = server.rooms(token(&login)).await;
+    assert_eq!(rooms.len(), 3);
+    assert_eq!(login["lobbyRooms"], json!(rooms));
+    for (index, room) in rooms.iter().enumerate() {
+        assert_eq!(room["roomId"], originals[index]["roomId"]);
+        assert_eq!(room["ticketUri"], originals[index]["ticketUri"]);
+        assert_eq!(room["mode"], originals[index]["mode"]);
+        assert_eq!(member(room, "alice"), member(&originals[index], "alice"));
+        assert!(room["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["online"] == false));
+    }
+    assert_eq!(member(&rooms[0], "bob")["invitedBy"], "alice");
+    assert_eq!(
+        member(&rooms[0], "bob")["joinedAt"],
+        member(&before, "bob")["joinedAt"]
+    );
+    assert_eq!(member(&rooms[0], "bob")["role"], "member");
+    let disk: Value =
+        serde_json::from_slice(&fs::read(directory.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(disk["rooms"][0]["members"][1]["online"], false);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn presence_remembers_new_members_and_never_destroys_an_empty_room() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let room = server
+        .create_room(token(&alice), "Remember us", "easytier")
+        .await;
+    let owner_online = server.presence(token(&alice), room_id(&room), true).await;
+    assert_eq!(member(&owner_online, "alice")["online"], true);
+    let joined = server.presence(token(&bob), room_id(&room), true).await;
+    assert_eq!(joined["members"].as_array().unwrap().len(), 2);
+    assert_eq!(member(&joined, "bob")["role"], "member");
+    assert_eq!(member(&joined, "bob")["online"], true);
+    assert_eq!(member(&joined, "bob")["invitedBy"], Value::Null);
+    let left = server.presence(token(&bob), room_id(&room), false).await;
+    assert_eq!(member(&left, "bob")["online"], false);
+    assert_eq!(
+        member(&left, "bob")["joinedAt"],
+        member(&joined, "bob")["joinedAt"]
+    );
+    let repeated = server.presence(token(&bob), room_id(&room), false).await;
+    assert_eq!(repeated, left);
+    let all_offline = server.presence(token(&alice), room_id(&room), false).await;
+    assert_eq!(all_offline["members"].as_array().unwrap().len(), 2);
+    let rooms = server.rooms(token(&bob)).await;
+    assert_eq!(rooms, vec![all_offline]);
+    let rejoined = server.presence(token(&bob), room_id(&room), true).await;
+    assert_eq!(rejoined["members"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        member(&rejoined, "bob")["joinedAt"],
+        member(&joined, "bob")["joinedAt"]
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn remembered_members_can_invite_by_username_with_stable_provenance() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    server.register("carol").await;
+    let outsider = server.register("outsider").await;
+    let room = server
+        .create_room(token(&alice), "Invites", "tailscale")
+        .await;
+    server.invite(token(&alice), room_id(&room), "bob").await;
+    let invited = server.invite(token(&bob), room_id(&room), " @CAROL ").await;
+    assert_eq!(member(&invited, "carol")["displayName"], "Display carol");
+    assert_eq!(member(&invited, "carol")["invitedBy"], "bob");
+    assert_eq!(member(&invited, "carol")["online"], false);
+    assert_eq!(member(&invited, "carol")["role"], "member");
+    assert!(member(&invited, "carol")["joinedAt"].as_u64().unwrap() > 0);
+    let again = server.invite(token(&alice), room_id(&room), "carol").await;
+    assert_eq!(
+        again, invited,
+        "Reinviting must not duplicate members or change provenance"
+    );
+    for (who, username, expected) in [
+        (token(&outsider), "carol", StatusCode::FORBIDDEN),
+        (token(&bob), "missing", StatusCode::NOT_FOUND),
+    ] {
+        body(
+            server
+                .request(
+                    Method::POST,
+                    &format!("/api/v1/rooms/{}/invite", room_id(&room)),
+                    Some(who),
+                )
+                .json(&json!({"username": username}))
+                .send()
+                .await
+                .unwrap(),
+            expected,
+        )
+        .await;
+    }
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let bob = restarted.login("bob").await;
+    assert_eq!(restarted.rooms(token(&bob)).await[0], invited);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn room_deletion_enforces_ownership_and_is_durable() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let admin = server.register("admin").await;
+    let bob = server.register("bob").await;
+    let carol = server.register("carol").await;
+    let admin_room = server
+        .create_room(token(&admin), "Admin's", "easytier")
+        .await;
+    let bob_room = server.create_room(token(&bob), "Bob's", "docker").await;
+    server
+        .invite(token(&bob), room_id(&bob_room), "carol")
+        .await;
+    for (who, room) in [(token(&carol), &bob_room), (token(&bob), &admin_room)] {
+        body(
+            server
+                .request(
+                    Method::DELETE,
+                    &format!("/api/v1/rooms/{}", room_id(room)),
+                    Some(who),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    let response = server
+        .request(
+            Method::DELETE,
+            &format!("/api/v1/rooms/{}", room_id(&bob_room)),
+            Some(token(&bob)),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(response.bytes().await.unwrap().is_empty());
+    let other = server
+        .create_room(token(&bob), "Admin can remove", "docker")
+        .await;
+    assert_eq!(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{}", room_id(&other)),
+                Some(token(&admin))
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    body(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{}", room_id(&other)),
+                Some(token(&admin)),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let login = restarted.login("admin").await;
+    assert_eq!(restarted.rooms(token(&login)).await, vec![admin_room]);
+    restarted.stop().await;
+}
+
+fn assisted_config() -> ServerConfig {
+    ServerConfig {
+        server_url: "https://guild.example/".into(),
+        assist_easytier_relay: "tcp://relay.guild.example:11010".into(),
+        assist_tailscale_control_url: "https://headscale.guild.example".into(),
+        sfu_endpoint: "media.guild.example:5000".into(),
+        token_ttl: Duration::from_secs(900),
+        allowed_origins: vec!["https://guild-ui.example".into()],
+    }
+}
+
+#[tokio::test]
+async fn assistance_configuration_is_real_and_is_embedded_in_room_tickets() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = assisted_config();
+    let server = HttpServer::start(directory.path(), config.clone()).await;
+    let health = body(
+        server
+            .request(Method::GET, "/healthz", None)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["roomCount"], 0);
+    assert_eq!(health["accountCount"], 0);
+    let session = server.register("alice").await;
+    assert_eq!(session["serverUrl"], "https://guild.example");
+    assert_eq!(
+        session["expiresAt"].as_u64().unwrap() - session["account"]["loggedInAt"].as_u64().unwrap(),
+        900_000
+    );
+    for key in [
+        "assistEasyTierRelay",
+        "assistTailscaleControlUrl",
+        "sfuEndpoint",
+    ] {
+        assert_eq!(session[key], health[key]);
+    }
+    assert_eq!(session["assistEasyTierRelay"], config.assist_easytier_relay);
+    assert_eq!(
+        session["assistTailscaleControlUrl"],
+        config.assist_tailscale_control_url
+    );
+    assert_eq!(session["sfuEndpoint"], config.sfu_endpoint);
+    for mode in ["easytier", "tailscale", "docker"] {
+        let room = server.create_room(token(&session), mode, mode).await;
+        assert_eq!(room["assistedRelay"], true);
+        let ticket = RoomTicket::from_uri(room["ticketUri"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ticket.sfu_addr.as_deref(),
+            Some(config.sfu_endpoint.as_str())
+        );
+        if ticket.mode == NetworkMode::EasyTier {
+            assert_eq!(
+                ticket.bootstrap_peers,
+                vec![config.assist_easytier_relay.clone()]
+            );
+        } else {
+            assert!(ticket.bootstrap_peers.is_empty());
+        }
+    }
+    let me = body(
+        server
+            .request(Method::GET, "/api/v1/auth/me", Some(token(&session)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(me["lobbyRooms"].as_array().unwrap().len(), 3);
+    let health = body(
+        server
+            .request(Method::GET, "/healthz", None)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(health["roomCount"], 3);
+    assert_eq!(health["accountCount"], 1);
+    assert!(health.get("accounts").is_none());
+    assert!(health.get("rooms").is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn cors_supports_tauri_loopback_and_configured_origins_without_cookies() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), assisted_config()).await;
+    for origin in [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "http://localhost:5173",
+        "http://127.0.0.1:1420",
+        "http://[::1]:5173",
+        "https://guild-ui.example",
+    ] {
+        let response = server
+            .request(Method::OPTIONS, "/api/v1/rooms", None)
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["access-control-allow-origin"], origin);
+        assert!(response.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .contains("authorization"));
+        assert!(response
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none());
+    }
+    let blocked = server
+        .request(Method::OPTIONS, "/api/v1/rooms", None)
+        .header("origin", "https://untrusted.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert!(blocked
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn all_account_and_room_routes_require_a_valid_bearer_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    for (method, path, payload) in [
+        (Method::GET, "/api/v1/auth/me", json!(null)),
+        (Method::GET, "/api/v1/rooms", json!(null)),
+        (
+            Method::POST,
+            "/api/v1/rooms",
+            json!({"roomName": "private"}),
+        ),
+        (Method::DELETE, "/api/v1/rooms/fake", json!(null)),
+        (
+            Method::POST,
+            "/api/v1/rooms/fake/presence",
+            json!({"online": true}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/rooms/fake/invite",
+            json!({"username": "alice"}),
+        ),
+    ] {
+        let error = body(
+            server
+                .request(method, path, None)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        assert_eq!(error["error"], "unauthorized");
+    }
+    let session = server.register("alice").await;
+    for authorization in [
+        "Basic invalid".to_owned(),
+        "Bearer invalid".to_owned(),
+        format!("Bearer {}", "f".repeat(64)),
+        format!("Bearer  {}", token(&session)),
+    ] {
+        body(
+            server
+                .request(Method::GET, "/api/v1/auth/me", None)
+                .header("authorization", authorization)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    body(
+        server
+            .request(Method::GET, "/api/v1/auth/me", None)
+            .header("authorization", format!("Bearer {}", token(&session)))
+            .header("authorization", "Bearer duplicate")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_inputs_return_structured_errors_and_do_not_create_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    for request in [
+        json!({"username": "bad name", "password": PASSWORD}),
+        json!({"username": "alice", "password": "123"}),
+        json!({"username": "alice", "password": PASSWORD, "displayName": "   "}),
+    ] {
+        body(
+            server
+                .request(Method::POST, "/api/v1/auth/register", None)
+                .json(&request)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    body(
+        server
+            .request(Method::POST, "/api/v1/auth/register", None)
+            .header("content-type", "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    body(
+        server
+            .request(Method::POST, "/api/v1/auth/register", None)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    body(
+        server
+            .request(Method::POST, "/api/v1/auth/register", None)
+            .body("{}")
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    let alice = server.register("alice").await;
+    for request in [
+        json!({"roomName": " "}),
+        json!({"roomName": "Room", "maxMembers": 0}),
+        json!({"roomName": "Room", "maxMembers": 51}),
+    ] {
+        body(
+            server
+                .request(Method::POST, "/api/v1/rooms", Some(token(&alice)))
+                .json(&request)
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    body(
+        server
+            .request(Method::POST, "/api/v1/rooms", Some(token(&alice)))
+            .json(&json!({"roomName": "Room", "mode": "invalid"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    body(
+        server
+            .request(
+                Method::POST,
+                "/api/v1/rooms/fake/presence",
+                Some(token(&alice)),
+            )
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    body(
+        server
+            .request(
+                Method::POST,
+                "/api/v1/rooms/fake/presence",
+                Some(token(&alice)),
+            )
+            .json(&json!({"online": true}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    body(
+        server
+            .request(Method::POST, "/api/v1/auth/register", None)
+            .json(&json!({"username": "oversized", "password": "x".repeat(20_000)}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+    )
+    .await;
+    body(
+        server
+            .request(Method::GET, "/not-a-route", None)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    body(
+        server
+            .request(Method::PUT, "/api/v1/rooms", Some(token(&alice)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::METHOD_NOT_ALLOWED,
+    )
+    .await;
+    assert!(server.rooms(token(&alice)).await.is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn online_capacity_does_not_limit_remembered_offline_members() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let carol = server.register("carol").await;
+    let room = body(
+        server
+            .request(Method::POST, "/api/v1/rooms", Some(token(&alice)))
+            .json(&json!({"roomName": "One seat", "maxMembers": 1}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    server.invite(token(&alice), room_id(&room), "bob").await;
+    let invited = server.invite(token(&bob), room_id(&room), "carol").await;
+    assert_eq!(invited["members"].as_array().unwrap().len(), 3);
+    server.presence(token(&alice), room_id(&room), true).await;
+    server.presence(token(&alice), room_id(&room), true).await;
+    body(
+        server
+            .request(
+                Method::POST,
+                &format!("/api/v1/rooms/{}/presence", room_id(&room)),
+                Some(token(&bob)),
+            )
+            .json(&json!({"online": true}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    server.presence(token(&alice), room_id(&room), false).await;
+    let online = server.presence(token(&carol), room_id(&room), true).await;
+    assert_eq!(member(&online, "carol")["online"], true);
+    assert_eq!(online["members"].as_array().unwrap().len(), 3);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_registrations_room_creation_and_invites_do_not_lose_updates() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let registration = || {
+        server
+            .request(Method::POST, "/api/v1/auth/register", None)
+            .json(&json!({"username": "alice", "password": PASSWORD}))
+            .send()
+    };
+    let (first, second) = tokio::join!(registration(), registration());
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let alice = if first.status() == StatusCode::CREATED {
+        body(second, StatusCode::CONFLICT).await;
+        body(first, StatusCode::CREATED).await
+    } else {
+        body(first, StatusCode::CONFLICT).await;
+        body(second, StatusCode::CREATED).await
+    };
+    assert_eq!(alice["account"]["role"], "owner");
+    server.register("bob").await;
+    server.register("carol").await;
+    let (a, b, c) = tokio::join!(
+        server.create_room(token(&alice), "A", "easytier"),
+        server.create_room(token(&alice), "B", "tailscale"),
+        server.create_room(token(&alice), "C", "docker")
+    );
+    assert_ne!(room_id(&a), room_id(&b));
+    assert_ne!(room_id(&b), room_id(&c));
+    tokio::join!(
+        server.invite(token(&alice), room_id(&a), "bob"),
+        server.invite(token(&alice), room_id(&a), "carol")
+    );
+    let rooms = server.rooms(token(&alice)).await;
+    assert_eq!(rooms.len(), 3);
+    let updated = rooms
+        .iter()
+        .find(|room| room_id(room) == room_id(&a))
+        .unwrap();
+    assert_eq!(updated["members"].as_array().unwrap().len(), 3);
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let login = restarted.login("alice").await;
+    assert_eq!(restarted.rooms(token(&login)).await, rooms);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn persistence_failures_leave_live_state_unchanged_and_can_be_retried() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let original = server
+        .create_room(token(&alice), "Committed", "easytier")
+        .await;
+    let state_path = directory.path().join("state.json");
+    let backup = directory.path().join("state.backup");
+    fs::rename(&state_path, &backup).unwrap();
+    fs::create_dir(&state_path).unwrap(); // Force an atomic replacement error on every platform.
+    for request in [
+        server
+            .request(Method::POST, "/api/v1/rooms", Some(token(&alice)))
+            .json(&json!({"roomName": "Must not appear"})),
+        server.request(
+            Method::DELETE,
+            &format!("/api/v1/rooms/{}", room_id(&original)),
+            Some(token(&alice)),
+        ),
+        server
+            .request(Method::POST, "/api/v1/auth/register", None)
+            .json(&json!({"username": "bob", "password": PASSWORD})),
+    ] {
+        let error = body(
+            request.send().await.unwrap(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        assert!(!error
+            .to_string()
+            .contains(directory.path().to_str().unwrap()));
+    }
+    assert_eq!(server.rooms(token(&alice)).await, vec![original.clone()]);
+    let health = body(
+        server
+            .request(Method::GET, "/healthz", None)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(health["accountCount"], 1);
+    fs::remove_dir(&state_path).unwrap();
+    fs::rename(&backup, &state_path).unwrap();
+    let retried = server
+        .create_room(token(&alice), "Retried", "easytier")
+        .await;
+    assert_eq!(
+        fs::read_dir(directory.path()).unwrap().count(),
+        1,
+        "Failed temporary files must be cleaned up"
+    );
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let login = restarted.login("alice").await;
+    assert_eq!(
+        restarted.rooms(token(&login)).await,
+        vec![original, retried]
+    );
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn corrupted_or_unsupported_storage_is_not_silently_overwritten() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.json");
+    for bytes in [
+        b"not JSON".as_slice(),
+        br#"{"schemaVersion":999,"accounts":[],"rooms":[]}"#.as_slice(),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let error = ServerState::open(directory.path(), ServerConfig::default())
+            .await
+            .err()
+            .expect("must reject bad storage");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::remove_file(&path).unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let session = server.register("alice").await;
+    server
+        .create_room(token(&session), "Tamper check", "docker")
+        .await;
+    server.stop().await;
+    let mut stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stored["rooms"][0]["roomId"] = json!("mismatched-ticket-id");
+    let bytes = serde_json::to_vec(&stored).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    assert!(ServerState::open(directory.path(), ServerConfig::default())
+        .await
+        .is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+struct ServerProcess(std::process::Child);
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn start_process(directory: &Path) -> (ServerProcess, Client, String) {
+    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap().to_string();
+    drop(reservation);
+    let url = format!("http://{address}");
+    let mut process = ServerProcess(
+        Command::new(env!("CARGO_BIN_EXE_lanvox-server"))
+            .arg("serve")
+            .env("LANVOX_BIND_ADDR", address)
+            .env("LANVOX_DATA_DIR", directory)
+            .env("LANVOX_SERVER_URL", &url)
+            .env("LANVOX_ASSIST_EASYTIER_RELAY", "tcp://relay.example:11010")
+            .env(
+                "LANVOX_ASSIST_TAILSCALE_CONTROL_URL",
+                "https://headscale.example",
+            )
+            .env("LANVOX_SFU_ENDPOINT", "media.example:5000")
+            .env("LANVOX_ENABLE_EASYTIER_RELAY", "true")
+            .env("LANVOX_ENABLE_MEDIA_SFU", "true")
+            .env("LANVOX_TOKEN_TTL_SECONDS", "600")
+            .env("LANVOX_CORS_ALLOWED_ORIGINS", "https://ui.example")
+            .env("RUST_LOG", "off")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            panic!("Server exited before listening: {status}");
+        }
+        if let Ok(response) = client.get(format!("{url}/healthz")).send().await {
+            if response.status() == StatusCode::OK {
+                break;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "Server did not become healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (process, client, url)
+}
+
+#[tokio::test]
+async fn serve_binary_reads_environment_and_persists_across_process_restarts() {
+    let directory = tempfile::tempdir().unwrap();
+    let (process, client, url) = start_process(directory.path()).await;
+    let session = body(
+        client
+            .post(format!("{url}/api/v1/auth/register"))
+            .json(&json!({"username": "alice", "password": PASSWORD}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(session["serverUrl"], url);
+    assert_eq!(session["assistEasyTierRelay"], "tcp://relay.example:11010");
+    assert_eq!(
+        session["assistTailscaleControlUrl"],
+        "https://headscale.example"
+    );
+    assert_eq!(session["sfuEndpoint"], "media.example:5000");
+    assert_eq!(
+        session["expiresAt"].as_u64().unwrap() - session["account"]["loggedInAt"].as_u64().unwrap(),
+        600_000
+    );
+    let room = body(
+        client
+            .post(format!("{url}/api/v1/rooms"))
+            .bearer_auth(token(&session))
+            .json(&json!({"roomName": "Process-persistent room"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert!(directory.path().join("state.json").is_file());
+    drop(process); // Abrupt termination must not lose an acknowledged transaction.
+    let (process, client, url) = start_process(directory.path()).await;
+    let login = body(
+        client
+            .post(format!("{url}/api/v1/auth/login"))
+            .json(&json!({"username": "alice", "password": PASSWORD}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(login["account"]["userId"], session["account"]["userId"]);
+    assert_eq!(login["lobbyRooms"], json!([room]));
+    drop(process);
+}
+
+#[tokio::test]
+async fn cli_invite_and_healthcheck_use_the_real_protocol_and_http_server() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let address = server.url.trim_start_matches("http://").to_owned();
+    let healthy_address = address.clone();
+    let healthy = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_lanvox-server"))
+            .args(["healthcheck", "--bind-addr", &healthy_address])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        healthy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&healthy.stdout).trim(), "ok");
+    let invitation = tokio::task::spawn_blocking(|| {
+        Command::new(env!("CARGO_BIN_EXE_lanvox-server"))
+            .args([
+                "invite",
+                "--name",
+                "CLI Room",
+                "--mode",
+                "easytier",
+                "--peer",
+                "tcp://relay.example:11010",
+                "--sfu-addr",
+                "media.example:5000",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(invitation.status.success());
+    let ticket = RoomTicket::from_uri(String::from_utf8_lossy(&invitation.stdout).trim()).unwrap();
+    assert_eq!(ticket.mode, NetworkMode::EasyTier);
+    assert_eq!(ticket.room_name, "CLI Room");
+    assert_eq!(ticket.bootstrap_peers, vec!["tcp://relay.example:11010"]);
+    assert_eq!(ticket.sfu_addr.as_deref(), Some("media.example:5000"));
+    server.stop().await;
+    let unhealthy = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_lanvox-server"))
+            .args(["healthcheck", "--bind-addr", &address])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        !unhealthy.status.success(),
+        "An unavailable server must fail the Docker probe"
+    );
+}

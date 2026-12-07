@@ -108,6 +108,26 @@ impl From<RoomSnapshot> for RoomSnapshotDto {
     }
 }
 
+/// Read-only capabilities of this build, rather than device permissions.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformInfoDto {
+    pub os: &'static str,
+    pub arch: &'static str,
+    pub is_mobile: bool,
+    pub supports_tun_mode: bool,
+}
+
+#[tauri::command]
+fn get_platform_info() -> PlatformInfoDto {
+    PlatformInfoDto {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        is_mobile: cfg!(mobile),
+        // The current EasyTier adapter rejects TUN/firewall mode on every OS.
+        supports_tun_mode: false,
+    }
+}
+
 struct AppState {
     engine: Arc<LanVoxEngine>,
 }
@@ -145,11 +165,7 @@ async fn join_room(
 
 #[tauri::command]
 async fn leave_room(state: State<'_, AppState>) -> Result<RoomSnapshotDto, String> {
-    state
-        .engine
-        .leave_room()
-        .await
-        .map_err(|e| e.to_string())?;
+    state.engine.leave_room().await.map_err(|e| e.to_string())?;
     Ok(RoomSnapshotDto::from(state.engine.snapshot()))
 }
 
@@ -173,6 +189,7 @@ fn update_audio_state(
     ))
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(LanVoxEngine::default());
 
@@ -203,6 +220,7 @@ pub fn run() {
             leave_room,
             get_room_snapshot,
             update_audio_state,
+            get_platform_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LanVox desktop application");
@@ -213,10 +231,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn platform_info_matches_compilation_target() {
+        let info = get_platform_info();
+        assert_eq!(info.os, std::env::consts::OS);
+        assert_eq!(info.arch, std::env::consts::ARCH);
+        assert_eq!(
+            info.is_mobile,
+            cfg!(any(target_os = "android", target_os = "ios"))
+        );
+        assert!(!info.supports_tun_mode);
+    }
+
+    #[test]
+    fn platform_info_serializes_frontend_contract() {
+        let json = serde_json::to_value(get_platform_info()).expect("serialize platform info");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "is_mobile": cfg!(mobile),
+                "supports_tun_mode": false,
+            })
+        );
+    }
+
+    #[test]
+    fn config_allows_narrow_windows_and_self_hosted_servers() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse Tauri config");
+        let window = &config["app"]["windows"][0];
+        assert_eq!(window["minWidth"], 380);
+        assert_eq!(window["minHeight"], 600);
+        assert!(window["width"].as_u64().unwrap() >= 380);
+        assert!(window["height"].as_u64().unwrap() >= 600);
+
+        let csp = config["app"]["security"]["csp"].as_str().unwrap();
+        let connect_src = csp
+            .split(';')
+            .find_map(|directive| directive.trim().strip_prefix("connect-src "))
+            .expect("connect-src directive");
+        let sources: Vec<_> = connect_src.split_whitespace().collect();
+        for source in [
+            "'self'",
+            "ipc:",
+            "http://ipc.localhost",
+            "http:",
+            "https:",
+            "ws:",
+            "wss:",
+        ] {
+            assert!(
+                sources.contains(&source),
+                "missing connect source: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn snapshot_dto_matches_frontend_contract() {
         let engine = LanVoxEngine::default();
         let dto = RoomSnapshotDto::from(engine.snapshot());
         let json = serde_json::to_value(&dto).expect("serialize dto");
+        let mut fields: Vec<_> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            [
+                "connected",
+                "deafened",
+                "listen_urls",
+                "local_peer_id",
+                "local_virtual_addr",
+                "logs",
+                "mode",
+                "muted",
+                "noise_suppression",
+                "peers",
+                "privilege_mode",
+                "room_name",
+                "ticket_uri",
+                "topology_mode",
+                "topology_reason",
+            ]
+        );
         assert_eq!(json["connected"], false);
         assert_eq!(json["mode"], "easytier");
         assert_eq!(json["privilege_mode"], "UserspaceNoTun");

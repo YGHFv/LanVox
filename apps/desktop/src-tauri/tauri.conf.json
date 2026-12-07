@@ -16,13 +16,13 @@
         "title": "LanVox — 你的队友，近在局域网",
         "width": 1480,
         "height": 940,
-        "minWidth": 960,
-        "minHeight": 680,
+        "minWidth": 380,
+        "minHeight": 600,
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-src 'none'",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-src 'none'",
       "capabilities": ["default"]
     }
   },

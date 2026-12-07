@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { type DockerLobbyRoom, type NetworkMode } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
-import { IconButton, Spinner, Tag, modeLabels } from "./ui";
+import { IconButton, Select, Spinner, Tag, modeLabels } from "./ui";
 
 const modes = [
   { id: "easytier", name: "EasyTier", hint: "P2P 主力", icon: Waypoints },
@@ -261,15 +261,17 @@ function DockerServerBar() {
               maxLength={64}
               required
             />
-            <select
+            <Select
+              compact
+              ariaLabel="常驻房间组网模式"
               value={newRoomMode}
-              onChange={(e) => setNewRoomMode(e.target.value as NetworkMode)}
-              aria-label="常驻房间组网模式"
-            >
-              <option value="easytier">EasyTier + 辅助</option>
-              <option value="tailscale">Tailscale + 辅助</option>
-              <option value="docker">Docker SFU</option>
-            </select>
+              options={[
+                { value: "easytier", label: "EasyTier + 辅助" },
+                { value: "tailscale", label: "Tailscale + 辅助" },
+                { value: "docker", label: "Docker SFU" },
+              ]}
+              onChange={(value) => setNewRoomMode(value as NetworkMode)}
+            />
             <button type="submit" className="btn btn-primary btn-sm">
               保存房间
             </button>

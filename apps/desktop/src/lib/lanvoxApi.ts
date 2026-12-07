@@ -63,6 +63,13 @@ export interface EngineLogEntry {
   message: string;
 }
 
+export interface PlatformInfo {
+  os: string;
+  arch: string;
+  is_mobile: boolean;
+  supports_tun_mode: boolean;
+}
+
 /** The IPC snapshot is backend-owned; presentation-only state stays in Zustand. */
 export interface RoomSnapshot {
   connected: boolean;
@@ -330,6 +337,19 @@ export const lanvoxApi = {
 
   async getRoomSnapshot(): Promise<RoomSnapshot> {
     return isTauri ? invoke<RoomSnapshot>("get_room_snapshot", {}) : clone(demoSnapshot);
+  },
+
+  async getPlatformInfo(): Promise<PlatformInfo> {
+    if (isTauri) return invoke<PlatformInfo>("get_platform_info", {});
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent.toLowerCase() : "";
+    const isAndroid = ua.includes("android");
+    const isMobile = isAndroid || ua.includes("iphone") || ua.includes("ipad") || ua.includes("mobile");
+    return {
+      os: isAndroid ? "android" : ua.includes("windows") ? "windows" : "web",
+      arch: "browser",
+      is_mobile: isMobile,
+      supports_tun_mode: false,
+    };
   },
 
   async updateAudioState(state: AudioState): Promise<RoomSnapshot> {

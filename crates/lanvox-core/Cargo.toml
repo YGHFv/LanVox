@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes.workspace = true
 lanvox-audio.workspace = true
 lanvox-net.workspace = true
 lanvox-proto.workspace = true

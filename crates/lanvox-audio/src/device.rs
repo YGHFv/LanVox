@@ -1,0 +1,449 @@
+//! CPAL I/O. Windows uses CPAL's default WASAPI host, without the ASIO SDK.
+//! Stream ownership stays on one dedicated OS thread (CPAL Stream is !Send on
+//! some platforms). Callbacks only convert/resample samples and touch queues.
+
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use serde::{Deserialize, Serialize};
+
+use crate::{AudioChannels, AudioError, AudioFrame, FRAME_SAMPLES, SAMPLE_RATE_HZ};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    /// Direction + enumeration index + device name. Valid for the current host
+    /// device list; rediscover after hotplug (CPAL 0.15 has no portable stable ID).
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_input: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AudioDeviceSelection {
+    pub input_device_id: Option<String>,
+    pub output_device_id: Option<String>,
+}
+
+fn device_id(index: usize, name: &str, input: bool) -> String {
+    format!("{}:{index}:{name}", if input { "input" } else { "output" })
+}
+
+pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    let mut result = Vec::new();
+    for input in [true, false] {
+        let default_name = (if input {
+            host.default_input_device()
+        } else {
+            host.default_output_device()
+        })
+        .and_then(|device| device.name().ok());
+        let devices = if input {
+            host.input_devices()
+        } else {
+            host.output_devices()
+        };
+        let Ok(devices) = devices else {
+            continue;
+        };
+        let mut marked_default = false;
+        for (index, device) in devices.enumerate() {
+            let name = device
+                .name()
+                .unwrap_or_else(|_| format!("Audio device {index}"));
+            let is_default = !marked_default && default_name.as_deref() == Some(&name);
+            marked_default |= is_default;
+            result.push(AudioDeviceInfo {
+                id: device_id(index, &name, input),
+                name,
+                is_default,
+                is_input: input,
+            });
+        }
+    }
+    result
+}
+
+fn select_device(
+    host: &cpal::Host,
+    id: Option<&str>,
+    input: bool,
+) -> Result<cpal::Device, AudioError> {
+    if let Some(id) = id {
+        let devices = if input {
+            host.input_devices()
+        } else {
+            host.output_devices()
+        }
+        .map_err(device_error)?;
+        for (index, device) in devices.enumerate() {
+            let name = device
+                .name()
+                .unwrap_or_else(|_| format!("Audio device {index}"));
+            if device_id(index, &name, input) == id {
+                return Ok(device);
+            }
+        }
+        Err(AudioError::Device(format!(
+            "selected device no longer exists: {id}"
+        )))
+    } else {
+        (if input {
+            host.default_input_device()
+        } else {
+            host.default_output_device()
+        })
+        .ok_or_else(|| {
+            AudioError::Device(format!(
+                "no default {} device",
+                if input { "input" } else { "output" }
+            ))
+        })
+    }
+}
+
+fn device_error(error: impl std::fmt::Display) -> AudioError {
+    AudioError::Device(error.to_string())
+}
+
+fn stream_config(
+    device: &cpal::Device,
+    input: bool,
+) -> Result<cpal::SupportedStreamConfig, AudioError> {
+    // Prefer native 48 kHz. Fall back to the device default with an explicit
+    // streaming linear resampler (never reinterpret 44.1 kHz as 48 kHz).
+    let configs: Box<dyn Iterator<Item = cpal::SupportedStreamConfigRange>> = if input {
+        Box::new(device.supported_input_configs().map_err(device_error)?)
+    } else {
+        Box::new(device.supported_output_configs().map_err(device_error)?)
+    };
+    let mut best = None;
+    let mut score = 0;
+    for range in configs {
+        if range.min_sample_rate().0 <= SAMPLE_RATE_HZ
+            && range.max_sample_rate().0 >= SAMPLE_RATE_HZ
+        {
+            let format_score = match range.sample_format() {
+                SampleFormat::F32 => 3,
+                SampleFormat::I16 => 2,
+                _ => 1,
+            };
+            let candidate_score = format_score * 10
+                + if range.channels() == 1 {
+                    2
+                } else if range.channels() == 2 {
+                    1
+                } else {
+                    0
+                };
+            if candidate_score > score {
+                score = candidate_score;
+                best = Some(range.with_sample_rate(cpal::SampleRate(SAMPLE_RATE_HZ)));
+            }
+        }
+    }
+    best.map(Ok).unwrap_or_else(|| {
+        if input {
+            device.default_input_config()
+        } else {
+            device.default_output_config()
+        }
+        .map_err(device_error)
+    })
+}
+
+struct InputFramer {
+    frame: AudioFrame,
+    cursor: usize,
+    previous: f32,
+    index: u64,
+    next_output: f64,
+    step: f64,
+}
+
+impl InputFramer {
+    fn new(rate: u32) -> Self {
+        Self {
+            frame: AudioFrame::default(),
+            cursor: 0,
+            previous: 0.0,
+            index: 0,
+            next_output: 0.0,
+            step: f64::from(rate) / f64::from(SAMPLE_RATE_HZ),
+        }
+    }
+    fn push(&mut self, sample: f32, channels: &AudioChannels) {
+        let sample = if sample.is_finite() { sample } else { 0.0 };
+        if self.index == 0 {
+            self.previous = sample;
+        }
+        while self.next_output <= self.index as f64 {
+            let fraction = (self.next_output - (self.index as f64 - 1.0)).clamp(0.0, 1.0) as f32;
+            self.frame.samples[self.cursor] = self.previous + fraction * (sample - self.previous);
+            self.cursor += 1;
+            if self.cursor == FRAME_SAMPLES {
+                channels.push_capture(std::mem::take(&mut self.frame));
+                self.cursor = 0;
+            }
+            self.next_output += self.step;
+        }
+        self.previous = sample;
+        self.index += 1;
+    }
+}
+
+struct OutputCursor {
+    frame: AudioFrame,
+    cursor: usize,
+    phase: f64,
+    a: f32,
+    b: f32,
+    primed: bool,
+}
+
+impl Default for OutputCursor {
+    fn default() -> Self {
+        Self {
+            frame: AudioFrame::default(),
+            cursor: FRAME_SAMPLES,
+            phase: 0.0,
+            a: 0.0,
+            b: 0.0,
+            primed: false,
+        }
+    }
+}
+
+impl OutputCursor {
+    fn source(&mut self, channels: &AudioChannels) -> f32 {
+        if self.cursor >= FRAME_SAMPLES {
+            let Some(frame) = channels.try_playback() else {
+                return 0.0;
+            };
+            self.frame = frame;
+            self.cursor = 0;
+        }
+        let value = self.frame.samples[self.cursor];
+        self.cursor += 1;
+        value
+    }
+    fn next(&mut self, channels: &AudioChannels, step: f64) -> f32 {
+        if !self.primed {
+            self.a = self.source(channels);
+            self.b = self.source(channels);
+            self.primed = true;
+        }
+        let value = self.a + self.phase as f32 * (self.b - self.a);
+        self.phase += step;
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            self.a = self.b;
+            self.b = self.source(channels);
+        }
+        value
+    }
+}
+
+fn input_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: AudioChannels,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let count = usize::from(config.channels);
+    let mut framer = InputFramer::new(config.sample_rate.0);
+    let errors = channels.controls().clone();
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _| {
+                for frame in data.chunks_exact(count) {
+                    let sample =
+                        frame.iter().map(|&x| f32::from_sample(x)).sum::<f32>() / count as f32;
+                    framer.push(sample, &channels);
+                }
+            },
+            move |error| errors.record_device_error(error.to_string()),
+            None,
+        )
+        .map_err(device_error)
+}
+
+fn output_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: AudioChannels,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let count = usize::from(config.channels);
+    let step = f64::from(SAMPLE_RATE_HZ) / f64::from(config.sample_rate.0);
+    let mut cursor = OutputCursor::default();
+    let errors = channels.controls().clone();
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _| {
+                if channels.controls().is_deafened() {
+                    while channels.try_playback().is_some() {}
+                    cursor = OutputCursor::default();
+                    data.fill(T::from_sample(0.0));
+                    return;
+                }
+                for frame in data.chunks_exact_mut(count) {
+                    let value = cursor.next(&channels, step);
+                    frame.fill(T::from_sample(value));
+                }
+            },
+            move |error| errors.record_device_error(error.to_string()),
+            None,
+        )
+        .map_err(device_error)
+}
+
+fn build_stream(
+    device: &cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    channels: AudioChannels,
+    input: bool,
+) -> Result<cpal::Stream, AudioError> {
+    let format = config.sample_format();
+    let config = config.config();
+    if config.channels == 0 || config.sample_rate.0 == 0 {
+        return Err(AudioError::Device(
+            "invalid device stream configuration".into(),
+        ));
+    }
+    macro_rules! build {
+        ($ty:ty) => {
+            if input {
+                input_stream::<$ty>(device, &config, channels)
+            } else {
+                output_stream::<$ty>(device, &config, channels)
+            }
+        };
+    }
+    match format {
+        SampleFormat::F32 => build!(f32),
+        SampleFormat::F64 => build!(f64),
+        SampleFormat::I8 => build!(i8),
+        SampleFormat::I16 => build!(i16),
+        SampleFormat::I32 => build!(i32),
+        SampleFormat::I64 => build!(i64),
+        SampleFormat::U8 => build!(u8),
+        SampleFormat::U16 => build!(u16),
+        SampleFormat::U32 => build!(u32),
+        SampleFormat::U64 => build!(u64),
+        _ => Err(AudioError::Device(format!(
+            "unsupported sample format {format:?}"
+        ))),
+    }
+}
+
+pub struct DeviceAudioStream {
+    stop: Option<mpsc::Sender<()>>,
+    owner: Option<JoinHandle<()>>,
+}
+
+impl DeviceAudioStream {
+    pub fn start(
+        channels: AudioChannels,
+        selection: AudioDeviceSelection,
+    ) -> Result<Self, AudioError> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (stop, stopped) = mpsc::channel();
+        let owner = thread::Builder::new()
+            .name("lanvox-devices".into())
+            .spawn(move || {
+                let open = || -> Result<(cpal::Stream, cpal::Stream), AudioError> {
+                    let host = cpal::default_host();
+                    let input = select_device(&host, selection.input_device_id.as_deref(), true)?;
+                    let output =
+                        select_device(&host, selection.output_device_id.as_deref(), false)?;
+                    let input_config = stream_config(&input, true)?;
+                    let output_config = stream_config(&output, false)?;
+                    let capture = build_stream(&input, input_config, channels.clone(), true)?;
+                    let playback = build_stream(&output, output_config, channels, false)?;
+                    capture.play().map_err(device_error)?;
+                    playback.play().map_err(device_error)?;
+                    Ok((capture, playback))
+                };
+                match open() {
+                    Ok(streams) => {
+                        let _ = ready_tx.send(Ok(()));
+                        let _ = stopped.recv();
+                        drop(streams);
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                }
+            })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop: Some(stop),
+                owner: Some(owner),
+            }),
+            Ok(Err(error)) => {
+                let _ = owner.join();
+                Err(error)
+            }
+            Err(error) => {
+                let _ = owner.join();
+                Err(AudioError::Device(error.to_string()))
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+    }
+}
+
+impl Drop for DeviceAudioStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AudioPipelineConfig, LoopbackAudioHarness};
+
+    #[test]
+    fn device_enumeration_is_safe_without_hardware() {
+        let devices = list_audio_devices();
+        let mut ids = std::collections::BTreeSet::new();
+        for device in devices {
+            assert!(!device.name.is_empty());
+            assert!(ids.insert(device.id));
+        }
+    }
+
+    #[test]
+    fn resamples_44100_capture_to_twenty_ms_48000_frames() {
+        let harness = LoopbackAudioHarness::new(AudioPipelineConfig::default()).unwrap();
+        let mut framer = InputFramer::new(44_100);
+        for _ in 0..883 {
+            framer.push(0.25, &harness.channels);
+        }
+        // A full frame was queued, while the partial next frame stays local.
+        assert!(framer.cursor <= 2);
+        assert!(framer.frame.samples[..framer.cursor]
+            .iter()
+            .all(|x| (*x - 0.25).abs() < 1e-6));
+    }
+}

@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  ChevronDown,
   Hash,
   Headphones,
   LogOut,
@@ -11,10 +10,11 @@ import {
   Settings,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { isBrowserDemo, type PeerNodeInfo } from "../lib/lanvoxApi";
 import { useLanVoxStore } from "../store/useLanVoxStore";
-import { CopyInvite, IconButton, Logo, Spinner, Tag, modeLabels, peerName, virtualIp } from "./ui";
+import { CopyInvite, IconButton, Logo, Select, Spinner, Tag, modeLabels, peerName, virtualIp } from "./ui";
 
 function MemberRow({ peer, speaking }: { peer: PeerNodeInfo; speaking: boolean }) {
   const [expanded, setExpanded] = useState(false);
@@ -60,7 +60,7 @@ function MemberRow({ peer, speaking }: { peer: PeerNodeInfo; speaking: boolean }
   );
 }
 
-function VoiceDock() {
+function VoiceDock({ onOpenSettings }: { onOpenSettings?: () => void }) {
   const {
     snapshot,
     displayName,
@@ -91,7 +91,13 @@ function VoiceDock() {
           <strong>{displayName || "Player One"}</strong>
           <small>{statusText}</small>
         </div>
-        <IconButton label="打开设置" onClick={() => setSettingsOpen(true)}>
+        <IconButton
+          label="打开设置"
+          onClick={() => {
+            onOpenSettings?.();
+            setSettingsOpen(true);
+          }}
+        >
           <Settings size={15} />
         </IconButton>
       </div>
@@ -129,29 +135,35 @@ function VoiceDock() {
         </button>
       </div>
 
-      <label className="dock-denoise" htmlFor="quick-denoise">
+      <div className="dock-denoise">
         <span>降噪</span>
-        <span className="inline-select">
-          <select
-            id="quick-denoise"
-            value={snapshot.noise_suppression}
-            disabled={audioPending > 0 || Boolean(busy)}
-            onChange={(event) =>
-              void setAudio({ noiseSuppression: event.target.value as typeof snapshot.noise_suppression })
-            }
-          >
-            <option value="Off">关闭</option>
-            <option value="RnNoise">RNNoise</option>
-            <option value="DeepFilterNet3">DeepFilterNet3</option>
-          </select>
-          <ChevronDown size={12} />
-        </span>
-      </label>
+        <Select
+          id="quick-denoise"
+          compact
+          ariaLabel="降噪模式"
+          value={snapshot.noise_suppression}
+          disabled={audioPending > 0 || Boolean(busy)}
+          options={[
+            { value: "Off", label: "关闭" },
+            { value: "RnNoise", label: "RNNoise" },
+            { value: "DeepFilterNet3", label: "DeepFilterNet3" },
+          ]}
+          onChange={(noiseSuppression) =>
+            void setAudio({ noiseSuppression: noiseSuppression as typeof snapshot.noise_suppression })
+          }
+        />
+      </div>
     </footer>
   );
 }
 
-export function Sidebar() {
+export function Sidebar({
+  mobileOpen = false,
+  onCloseMobile,
+}: {
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
+}) {
   const {
     snapshot,
     displayName,
@@ -171,20 +183,28 @@ export function Sidebar() {
   }, [snapshot.connected]);
 
   return (
-    <aside className="sidebar" aria-label="侧边栏">
+    <aside className={`sidebar ${mobileOpen ? "is-mobile-open" : ""}`} aria-label="侧边栏">
       <div className="sidebar-brand">
         <Logo />
         <strong>LanVox</strong>
         <Tag tone="green" className="ml-auto">
           No-TUN
         </Tag>
+        {onCloseMobile && (
+          <IconButton label="关闭侧边栏" className="mobile-close-btn" onClick={onCloseMobile}>
+            <X size={16} />
+          </IconButton>
+        )}
       </div>
 
       <div className="sidebar-body">
         <button
           type="button"
           className={`server-status-row ${dockerServer.connected ? "is-online" : ""}`}
-          onClick={() => setSettingsOpen(true, "server")}
+          onClick={() => {
+            onCloseMobile?.();
+            setSettingsOpen(true, "server");
+          }}
         >
           <Server size={14} />
           <span className="server-status-copy">
@@ -218,7 +238,10 @@ export function Sidebar() {
                     type="button"
                     className={`saved-room-item ${isActive ? "is-active" : ""}`}
                     disabled={Boolean(busy) || !initialized}
-                    onClick={() => void joinDockerRoom(room.roomId)}
+                    onClick={() => {
+                      onCloseMobile?.();
+                      void joinDockerRoom(room.roomId);
+                    }}
                     title={`${room.roomName}（${onlineCount} 在线 / ${room.members.length} 记忆成员）`}
                   >
                     <Hash size={13} className={isActive ? "text-green" : "muted-icon"} />
@@ -300,7 +323,7 @@ export function Sidebar() {
         </div>
       </div>
 
-      <VoiceDock />
+      <VoiceDock onOpenSettings={onCloseMobile} />
     </aside>
   );
 }

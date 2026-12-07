@@ -1,0 +1,527 @@
+//! Hardware-free runtime shared by CPAL, QUIC and the deterministic harness.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crossbeam_queue::ArrayQueue;
+use serde::{Deserialize, Serialize};
+
+use crate::dsp::{CaptureDsp, MicrophoneLevel};
+use crate::jitter::{JitterBuffer, JitterOutput, JitterStats};
+use crate::mixer::AudioMixer;
+use crate::{
+    AudioError, AudioFrame, AudioPipelineConfig, CodecKind, EncodedAudioFrame,
+    NoiseSuppressionMode, VoiceCodec, FRAME_DURATION_MS, FRAME_SAMPLES, SAMPLE_RATE_HZ,
+};
+
+const QUEUE_FRAMES: usize = 6;
+const MAX_PEERS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct ControlState {
+    muted: bool,
+    deafened: bool,
+    gain_percent: u16,
+    suppression: NoiseSuppressionMode,
+    volumes: BTreeMap<String, u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerAudioTelemetry {
+    pub jitter: JitterStats,
+    pub loss_ratio: f32,
+    pub volume_percent: u16,
+    pub decode_errors: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioTelemetry {
+    pub microphone: MicrophoneLevel,
+    pub peers: BTreeMap<String, PeerAudioTelemetry>,
+    pub encoded_frames: u64,
+    pub dropped_outgoing: u64,
+    pub running: bool,
+    pub last_device_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct AudioControls {
+    state: Arc<RwLock<ControlState>>,
+    telemetry: Arc<RwLock<AudioTelemetry>>,
+    /// Also checked at the last consumer boundary; do not play queued audio
+    /// after a user has deafened, or transmit queued frames after mute.
+    muted: Arc<AtomicBool>,
+    deafened: Arc<AtomicBool>,
+}
+
+impl AudioControls {
+    pub fn new(config: &AudioPipelineConfig) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(ControlState {
+                muted: false,
+                deafened: false,
+                gain_percent: 100,
+                suppression: config.noise_suppression,
+                volumes: BTreeMap::new(),
+            })),
+            telemetry: Arc::new(RwLock::new(AudioTelemetry::default())),
+            muted: Arc::new(AtomicBool::new(false)),
+            deafened: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_audio_state(&self, muted: bool, deafened: bool, suppression: NoiseSuppressionMode) {
+        let mut state = self.state.write().unwrap();
+        state.muted = muted;
+        state.deafened = deafened;
+        state.suppression = suppression;
+        self.muted.store(muted, Ordering::Release);
+        self.deafened.store(deafened, Ordering::Release);
+    }
+
+    pub fn set_peer_volume(&self, peer_id: &str, volume_percent: u16) {
+        self.state
+            .write()
+            .unwrap()
+            .volumes
+            .insert(peer_id.to_owned(), volume_percent.min(200));
+    }
+
+    pub fn set_input_gain(&self, gain_percent: u16) {
+        self.state.write().unwrap().gain_percent = gain_percent.min(200);
+    }
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+    pub fn is_deafened(&self) -> bool {
+        self.deafened.load(Ordering::Acquire)
+    }
+    pub fn telemetry(&self) -> AudioTelemetry {
+        self.telemetry.read().unwrap().clone()
+    }
+    pub fn record_device_error(&self, error: String) {
+        self.telemetry.write().unwrap().last_device_error = Some(error);
+    }
+}
+
+#[derive(Clone)]
+struct RemoteFrame {
+    peer_id: String,
+    frame: EncodedAudioFrame,
+    arrival: Instant,
+}
+
+enum Incoming {
+    Frame(RemoteFrame),
+    Remove(String),
+}
+
+/// All queues are bounded. Device callbacks never acquire the control/telemetry
+/// locks and never run codecs or neural inference. Each queue has one consumer.
+#[derive(Clone)]
+pub struct AudioChannels {
+    capture: Arc<ArrayQueue<AudioFrame>>,
+    playback: Arc<ArrayQueue<AudioFrame>>,
+    encoded: Arc<ArrayQueue<EncodedAudioFrame>>,
+    incoming: Arc<ArrayQueue<Incoming>>,
+    controls: AudioControls,
+}
+
+impl AudioChannels {
+    fn new(controls: AudioControls) -> Self {
+        Self {
+            capture: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
+            playback: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
+            encoded: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
+            incoming: Arc::new(ArrayQueue::new(MAX_PEERS * QUEUE_FRAMES)),
+            controls,
+        }
+    }
+
+    pub fn push_capture(&self, frame: AudioFrame) {
+        self.capture.force_push(frame);
+    }
+    pub fn try_playback(&self) -> Option<AudioFrame> {
+        if self.controls.is_deafened() {
+            while self.playback.pop().is_some() {}
+            return None;
+        }
+        self.playback.pop()
+    }
+    pub fn try_encoded(&self) -> Option<EncodedAudioFrame> {
+        if self.controls.is_muted() {
+            while self.encoded.pop().is_some() {}
+            return None;
+        }
+        self.encoded.pop()
+    }
+    pub fn push_remote(&self, peer_id: &str, frame: EncodedAudioFrame, arrival: Instant) -> bool {
+        if frame.payload.len() != frame.codec.payload_len() || peer_id.len() > 256 {
+            return false;
+        }
+        self.incoming
+            .push(Incoming::Frame(RemoteFrame {
+                peer_id: peer_id.to_owned(),
+                frame,
+                arrival,
+            }))
+            .is_ok()
+    }
+    pub fn remove_peer(&self, peer_id: &str) {
+        self.incoming
+            .force_push(Incoming::Remove(peer_id.to_owned()));
+    }
+    pub fn controls(&self) -> &AudioControls {
+        &self.controls
+    }
+}
+
+struct PeerDecoder {
+    jitter: JitterBuffer,
+    codec: Box<dyn VoiceCodec>,
+    errors: u64,
+}
+
+pub struct AudioProcessor {
+    controls: AudioControls,
+    channels: AudioChannels,
+    dsp: CaptureDsp,
+    encoder: Box<dyn VoiceCodec>,
+    peers: BTreeMap<String, PeerDecoder>,
+    mixer: AudioMixer,
+    sequence: u16,
+    timestamp: u32,
+    encoded_frames: u64,
+    dropped_outgoing: u64,
+}
+
+impl AudioProcessor {
+    pub fn new(config: &AudioPipelineConfig, controls: AudioControls) -> Result<Self, AudioError> {
+        if config.sample_rate_hz != SAMPLE_RATE_HZ || config.frame_duration_ms != FRAME_DURATION_MS
+        {
+            return Err(AudioError::UnsupportedConfiguration);
+        }
+        let channels = AudioChannels::new(controls.clone());
+        Ok(Self {
+            controls,
+            channels,
+            dsp: CaptureDsp::new(config.noise_suppression),
+            encoder: CodecKind::ImaAdpcm.create(),
+            peers: BTreeMap::new(),
+            mixer: AudioMixer::default(),
+            sequence: 0,
+            timestamp: 0,
+            encoded_frames: 0,
+            dropped_outgoing: 0,
+        })
+    }
+
+    pub fn channels(&self) -> AudioChannels {
+        self.channels.clone()
+    }
+
+    /// Exactly one call per 20 ms playout tick. Public for deterministic hosts.
+    pub fn process_tick(&mut self, now: Instant) {
+        let state = self.controls.state.read().unwrap().clone();
+        let mut microphone = None;
+        // Device callbacks/timers can deliver two blocks together. Keep that
+        // small burst for the next tick instead of dropping every other block.
+        // Trim only a genuine backlog, bounding capture latency to two blocks.
+        for _ in 0..QUEUE_FRAMES {
+            if self.channels.capture.len() <= 2 {
+                break;
+            }
+            self.channels.capture.pop();
+        }
+        if let Some(mut frame) = self.channels.capture.pop() {
+            microphone = Some(self.dsp.process(
+                &mut frame,
+                state.gain_percent,
+                state.suppression,
+                state.muted,
+            ));
+            if !state.muted {
+                if let Ok(payload) = self.encoder.encode(&frame) {
+                    let packet = EncodedAudioFrame {
+                        sequence: self.sequence,
+                        timestamp: self.timestamp,
+                        codec: self.encoder.kind(),
+                        payload,
+                    };
+                    if self.channels.encoded.force_push(packet).is_some() {
+                        self.dropped_outgoing += 1;
+                    }
+                    self.encoded_frames += 1;
+                }
+            }
+        }
+        // Keep the sample/sequence clock advancing through short mute and input
+        // gaps so the receiver's PLC cursor stays aligned on resume.
+        self.sequence = self.sequence.wrapping_add(1);
+        self.timestamp = self.timestamp.wrapping_add(FRAME_SAMPLES as u32);
+        // Bound work even when another producer floods the receive queue.
+        for _ in 0..MAX_PEERS * QUEUE_FRAMES {
+            let Some(incoming) = self.channels.incoming.pop() else {
+                break;
+            };
+            match incoming {
+                Incoming::Remove(id) => {
+                    self.peers.remove(&id);
+                    self.mixer.remove_peer(&id);
+                }
+                Incoming::Frame(remote) => {
+                    if !self.peers.contains_key(&remote.peer_id) && self.peers.len() >= MAX_PEERS {
+                        continue;
+                    }
+                    let peer = self
+                        .peers
+                        .entry(remote.peer_id)
+                        .or_insert_with(|| PeerDecoder {
+                            jitter: JitterBuffer::new(),
+                            codec: remote.frame.codec.create(),
+                            errors: 0,
+                        });
+                    peer.jitter.push(remote.frame, remote.arrival);
+                }
+            }
+        }
+        self.mixer.set_deafened(state.deafened);
+        let mut frames = Vec::with_capacity(self.peers.len());
+        let mut telemetry = BTreeMap::new();
+        for (id, peer) in &mut self.peers {
+            let volume = state.volumes.get(id).copied().unwrap_or(100);
+            self.mixer.set_peer_volume(id, f32::from(volume) / 100.0);
+            let frame = match peer.jitter.pop(now) {
+                JitterOutput::Packet(packet) => {
+                    if peer.codec.kind() != packet.codec {
+                        peer.codec = packet.codec.create();
+                    }
+                    match peer.codec.decode(&packet.payload) {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            peer.errors += 1;
+                            peer.codec.plc()
+                        }
+                    }
+                }
+                JitterOutput::Conceal => peer.codec.plc(),
+                JitterOutput::Waiting => AudioFrame::default(),
+            };
+            frames.push((id.as_str(), frame));
+            let jitter = peer.jitter.stats();
+            telemetry.insert(
+                id.clone(),
+                PeerAudioTelemetry {
+                    loss_ratio: jitter.loss_ratio(),
+                    jitter,
+                    volume_percent: volume,
+                    decode_errors: peer.errors,
+                },
+            );
+        }
+        let mixed = self
+            .mixer
+            .mix(frames.iter().map(|(id, frame)| (*id, frame)));
+        self.channels.playback.force_push(mixed);
+        let mut meter = self.controls.telemetry.write().unwrap();
+        // No input callback => clear stale speaking/meter state.
+        meter.microphone = microphone.unwrap_or_default();
+        meter.peers = telemetry;
+        meter.encoded_frames = self.encoded_frames;
+        meter.dropped_outgoing = self.dropped_outgoing;
+    }
+}
+
+pub struct AudioRuntime {
+    channels: AudioChannels,
+    stopped: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AudioRuntime {
+    pub fn start(
+        config: &AudioPipelineConfig,
+        controls: AudioControls,
+    ) -> Result<Self, AudioError> {
+        let mut processor = AudioProcessor::new(config, controls.clone())?;
+        let channels = processor.channels();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let worker = thread::Builder::new()
+            .name("lanvox-audio".into())
+            .spawn(move || {
+                controls.telemetry.write().unwrap().running = true;
+                let period = Duration::from_millis(u64::from(FRAME_DURATION_MS));
+                let mut deadline = Instant::now();
+                while !stop.load(Ordering::Acquire) {
+                    processor.process_tick(Instant::now());
+                    deadline += period;
+                    let now = Instant::now();
+                    if deadline > now {
+                        thread::park_timeout(deadline - now);
+                    } else {
+                        deadline = now;
+                    }
+                }
+                let mut telemetry = controls.telemetry.write().unwrap();
+                telemetry.running = false;
+                telemetry.microphone = MicrophoneLevel::default();
+                telemetry.peers.clear();
+            })?;
+        Ok(Self {
+            channels,
+            stopped,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn channels(&self) -> AudioChannels {
+        self.channels.clone()
+    }
+    pub fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for AudioRuntime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Deterministic no-device host: the exact DSP/codec/jitter/mixer used by CPAL.
+pub struct LoopbackAudioHarness {
+    pub controls: AudioControls,
+    pub channels: AudioChannels,
+    processor: AudioProcessor,
+}
+
+impl LoopbackAudioHarness {
+    pub fn new(config: AudioPipelineConfig) -> Result<Self, AudioError> {
+        let controls = AudioControls::new(&config);
+        let processor = AudioProcessor::new(&config, controls.clone())?;
+        let channels = processor.channels();
+        Ok(Self {
+            controls,
+            channels,
+            processor,
+        })
+    }
+    pub fn tick(&mut self, now: Instant) {
+        self.processor.process_tick(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_free_pipeline_preserves_controls_and_bounded_queues() {
+        let config = AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            ..Default::default()
+        };
+        let mut sender = LoopbackAudioHarness::new(config.clone()).unwrap();
+        let mut receiver = LoopbackAudioHarness::new(config).unwrap();
+        let start = Instant::now();
+        let frame = AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        };
+        sender.channels.push_capture(frame.clone());
+        sender.tick(start);
+        let encoded = sender.channels.try_encoded().unwrap();
+        assert!(receiver.channels.push_remote("sender", encoded, start));
+        receiver.tick(start + Duration::from_millis(40));
+        assert!(!receiver.channels.try_playback().unwrap().is_silent());
+        receiver
+            .controls
+            .set_audio_state(false, true, NoiseSuppressionMode::Off);
+        receiver.tick(start + Duration::from_millis(60));
+        assert!(receiver.channels.try_playback().is_none());
+        sender
+            .controls
+            .set_audio_state(true, false, NoiseSuppressionMode::Off);
+        sender.channels.push_capture(frame.clone());
+        sender.tick(start + Duration::from_millis(20));
+        assert!(sender.channels.try_encoded().is_none());
+        assert!(!sender.controls.telemetry().microphone.speaking);
+        for n in 0..100 {
+            sender
+                .controls
+                .set_audio_state(false, false, NoiseSuppressionMode::Off);
+            sender.channels.push_capture(frame.clone());
+            sender.tick(start + Duration::from_millis(40 + n * 20));
+        }
+        assert!(sender.controls.telemetry().dropped_outgoing > 0);
+        receiver.channels.remove_peer("sender");
+        receiver.tick(start + Duration::from_secs(3));
+        assert!(receiver.controls.telemetry().peers.is_empty());
+    }
+
+    #[test]
+    fn smooths_capture_bursts_and_keeps_clock_aligned_through_mute() {
+        let config = AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            ..Default::default()
+        };
+        let mut host = LoopbackAudioHarness::new(config).unwrap();
+        let start = Instant::now();
+        for level in [0.1, 0.2] {
+            host.channels.push_capture(AudioFrame {
+                samples: [level; FRAME_SAMPLES],
+            });
+        }
+        let mut decoder = CodecKind::ImaAdpcm.create();
+        for n in 0..2 {
+            host.tick(start + Duration::from_millis(n * 20));
+            let packet = host
+                .channels
+                .try_encoded()
+                .expect("ordinary capture bursts are retained");
+            assert_eq!(packet.sequence, n as u16);
+            assert_eq!(packet.timestamp, n as u32 * FRAME_SAMPLES as u32);
+            let decoded = decoder.decode(&packet.payload).unwrap();
+            assert!((decoded.samples[0] - (n + 1) as f32 * 0.1).abs() < 0.001);
+        }
+        host.controls
+            .set_audio_state(true, false, NoiseSuppressionMode::Off);
+        host.channels.push_capture(AudioFrame::default());
+        host.tick(start + Duration::from_millis(40));
+        assert!(host.channels.try_encoded().is_none());
+        host.controls
+            .set_audio_state(false, false, NoiseSuppressionMode::Off);
+        host.channels.push_capture(AudioFrame::default());
+        host.tick(start + Duration::from_millis(60));
+        let resumed = host.channels.try_encoded().unwrap();
+        assert_eq!(resumed.sequence, 3);
+        assert_eq!(resumed.timestamp, 3 * FRAME_SAMPLES as u32);
+        // A long stall must not replay a full six-frame hardware queue.
+        for n in 0..10 {
+            host.channels.push_capture(AudioFrame {
+                samples: [n as f32 * 0.05; FRAME_SAMPLES],
+            });
+        }
+        host.tick(start + Duration::from_millis(80));
+        let fresh = decoder
+            .decode(&host.channels.try_encoded().unwrap().payload)
+            .unwrap();
+        assert!((fresh.samples[0] - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn rejects_unsupported_legacy_configuration_instead_of_misinterpreting_samples() {
+        let config = AudioPipelineConfig {
+            sample_rate_hz: 44_100,
+            ..Default::default()
+        };
+        assert!(LoopbackAudioHarness::new(config).is_err());
+    }
+}
