@@ -1,0 +1,80 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, AudioLines, Check, ChevronRight, Fingerprint, Headphones, Info, LockKeyhole, Mic, Monitor, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Volume2, X } from "lucide-react";
+import { useLanVoxStore, describeError, type Preferences } from "../store/useLanVoxStore";
+import { Badge, IconButton, Spinner } from "./ui";
+
+function ToggleRow({ label, description, checked, onChange, disabled = false }: { label: string; description: string; checked: boolean; onChange: (value: boolean) => void; disabled?: boolean }) {
+  return <label className={`toggle-row ${disabled ? "is-disabled" : ""}`}><span><strong>{label}</strong><small>{description}</small></span><input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} /><span className="switch-track" aria-hidden="true"><span /></span></label>;
+}
+
+function SettingsSection({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
+  return <section className="settings-section"><h3>{icon}{title}</h3>{children}</section>;
+}
+
+function AudioSettings() {
+  const { snapshot, preferences, setPreferences, setAudio, audioPending } = useLanVoxStore();
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [deviceBusy, setDeviceBusy] = useState(false);
+  const [deviceError, setDeviceError] = useState("");
+  useEffect(() => {
+    const media = navigator.mediaDevices;
+    if (!media?.enumerateDevices) return;
+    let disposed = false;
+    const load = () => { void media.enumerateDevices().then((list) => { if (!disposed) setDevices(list); }).catch(() => { if (!disposed) setDeviceError("无法读取设备列表，请检查系统音频权限。"); }); };
+    load();
+    media.addEventListener("devicechange", load);
+    return () => { disposed = true; media.removeEventListener("devicechange", load); };
+  }, []);
+  async function authorize() {
+    if (!navigator.mediaDevices?.getUserMedia) { setDeviceError("此环境不支持浏览器设备枚举；桌面端音频 I/O 将由原生媒体管线提供。"); return; }
+    setDeviceBusy(true); setDeviceError("");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((track) => track.stop());
+      setDevices(await navigator.mediaDevices.enumerateDevices());
+    } catch (error) { setDeviceError(`设备访问失败：${describeError(error)}`); }
+    finally { setDeviceBusy(false); }
+  }
+  const deviceOptions = (kind: MediaDeviceKind) => devices.filter((device) => device.kind === kind && device.deviceId !== "default" && device.deviceId !== "").map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `${kind === "audioinput" ? "麦克风" : "扬声器"} ${index + 1}`}</option>);
+  const audioSwitches: { key: keyof Pick<Preferences, "aec" | "agc" | "fec" | "dtx">; label: string; description: string }[] = [
+    { key: "aec", label: "回声消除 · AEC", description: "减少扬声器声音被麦克风重新拾取" },
+    { key: "agc", label: "自动增益 · AGC", description: "让低语与激烈交流都保持舒适音量" },
+    { key: "fec", label: "Opus FEC · 前向纠错", description: "为不稳定的网络预留丢包恢复能力" },
+    { key: "dtx", label: "Opus DTX · 静音检测", description: "不说话时减少无效音频数据传输" },
+  ];
+  return <>
+    <SettingsSection icon={<Headphones size={17} />} title="音频输入与输出"><div className="settings-note"><Info size={14} /><p>设备、增益和 3A 为本地预设，原生媒体管线接入后生效。下方降噪、静音与耳聋状态已通过 IPC 同步。</p></div><div className="field-grid"><label className="field"><span><Mic size={12} /> 输入设备</span><select value={preferences.inputDevice} onChange={(event) => setPreferences({ inputDevice: event.target.value })}><option value="default">系统默认麦克风</option>{deviceOptions("audioinput")}</select></label><label className="field"><span><Volume2 size={12} /> 输出设备</span><select value={preferences.outputDevice} onChange={(event) => setPreferences({ outputDevice: event.target.value })}><option value="default">系统默认扬声器</option>{deviceOptions("audiooutput")}</select></label></div><div className="device-refresh"><button type="button" className="text-button" onClick={() => void authorize()} disabled={deviceBusy}>{deviceBusy ? <Spinner /> : <RefreshCw size={12} />} 授权并刷新设备</button><span>仅获取设备名称，不持续录音</span></div>{deviceError && <p className="field-error" role="alert">{deviceError}</p>}<label className="settings-range">麦克风输入增益 <span>{preferences.inputGain}%</span><input type="range" min="0" max="200" step="5" value={preferences.inputGain} onChange={(event) => setPreferences({ inputGain: Number(event.target.value) })} /></label></SettingsSection>
+    <SettingsSection icon={<Sparkles size={17} />} title="AI 降噪"><div className="noise-options" role="radiogroup" aria-label="AI 降噪算法">{([{ value: "Off", name: "关闭", text: "保留原始声音" }, { value: "RnNoise", name: "RNNoise", text: "轻量、均衡，适合日常开黑" }, { value: "DeepFilterNet3", name: "DeepFilterNet3", text: "更强噪声抑制，适合嘈杂环境" }] as const).map((option) => <button type="button" key={option.value} role="radio" aria-checked={snapshot.noise_suppression === option.value} disabled={audioPending > 0} className={`noise-option ${snapshot.noise_suppression === option.value ? "selected" : ""}`} onClick={() => void setAudio({ noiseSuppression: option.value })}><strong>{option.name}{snapshot.noise_suppression === option.value && <Check size={12} />}</strong><small>{option.text}</small></button>)}</div></SettingsSection>
+    <SettingsSection icon={<SlidersHorizontal size={17} />} title="语音处理 · 3A 与 Opus"><div className="settings-toggle-group">{audioSwitches.map((item) => <ToggleRow key={item.key} label={item.label} description={item.description} checked={preferences[item.key]} onChange={(value) => setPreferences({ [item.key]: value })} />)}</div><p className="settings-caption">ANR（噪声抑制）由上方 AI 降噪算法提供。以上 3A 与 Opus 选项当前仅保存为本地预设。</p></SettingsSection>
+  </>;
+}
+
+function SecuritySettings() {
+  const privilege = useLanVoxStore((state) => state.snapshot.privilege_mode);
+  const noTun = privilege.toLowerCase().includes("notun") || privilege.toLowerCase().includes("no_tun");
+  return <>
+    <SettingsSection icon={<ShieldCheck size={17} />} title="默认安全边界"><div className={`security-card ${noTun ? "safe" : "warning"}`}><span>{noTun ? <ShieldCheck size={26} /> : <AlertTriangle size={26} />}</span><div><h4>{noTun ? "No-TUN · 零权限用户态" : "当前为非默认网络权限模式"}</h4><p>{noTun ? "不创建虚拟网卡，不修改系统路由，不需要管理员权限。" : `引擎报告的权限模式：${privilege}`}</p></div><Badge tone={noTun ? "green" : "amber"}>{noTun ? "当前模式" : "请留意"}</Badge></div><ul className="security-checks"><li><Check size={13} /> 默认使用用户态组网，不接管系统流量</li><li><Check size={13} /> 邀请码包含房间凭证，请仅分享给受信任的队友</li><li><Check size={13} /> 真实节点与监听地址可在网络观察站核对</li></ul></SettingsSection>
+    <SettingsSection icon={<AlertTriangle size={17} />} title="Game-LAN · TUN 模式"><div className="settings-warning"><AlertTriangle size={18} /><div><strong>游戏局域网联机需要额外权限</strong><p>TUN 模式会创建虚拟网卡并影响路由，需要管理员授权与防火墙隔离。当前桌面端不提供启用入口，不能在此切换。</p><Badge tone="amber">默认关闭 · 未启用</Badge></div></div><div className="blocked-ports"><div><LockKeyhole size={13} /><strong>隔离策略预览</strong><span>非当前防火墙状态</span></div><p>启用 Game-LAN 时应阻断常见高风险服务端口。</p><div>{[{ port: "135", service: "RPC" }, { port: "139", service: "NetBIOS" }, { port: "445", service: "SMB" }, { port: "3389", service: "RDP" }].map((item) => <span key={item.port}><LockKeyhole size={11} /><strong>{item.port}</strong><small>{item.service}</small></span>)}</div></div></SettingsSection>
+  </>;
+}
+
+function OverlaySettings() {
+  const { preferences, setPreferences } = useLanVoxStore();
+  return <>
+    <SettingsSection icon={<Monitor size={17} />} title="游戏内 Overlay"><div className="overlay-preview" aria-hidden="true"><div className="overlay-game-lines" /><div className="overlay-widget"><AudioLines size={18} /><span>LanVox<strong>小队语音已连接</strong></span><i /><i /><i /></div><span>NON-INJECTING OVERLAY PREVIEW</span></div><ToggleRow label="记住 Overlay 偏好" description="透明无边框窗口方案 · 当前仅保存偏好，Phase 2 接入" checked={preferences.overlay} onChange={(overlay) => setPreferences({ overlay })} /><div className="settings-note"><Fingerprint size={18} /><p>采用独立透明、无边框窗口，不注入游戏进程、不 Hook 渲染 API，以降低与反作弊系统冲突的风险。不能保证所有游戏的反作弊兼容性；上线前仍需逐游戏验证。</p></div></SettingsSection><SettingsSection icon={<Info size={17} />} title="实现边界"><p className="settings-paragraph">当前版本未创建 Overlay 窗口，不会读取游戏进程或绘制到游戏画面中。屏幕采集、硬件编码、进程级内录与原生 HWND 视频渲染将在后续阶段接入。</p></SettingsSection>
+  </>;
+}
+
+export function SettingsModal() {
+  const setSettingsOpen = useLanVoxStore((state) => state.setSettingsOpen);
+  const [tab, setTab] = useState<"audio" | "security" | "overlay">("audio");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const lastFocus = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    lastFocus.current = document.activeElement as HTMLElement | null;
+    const element = dialog.current;
+    element?.showModal();
+    return () => { element?.close(); lastFocus.current?.focus(); };
+  }, []);
+  return <dialog className="settings-dialog" ref={dialog} aria-labelledby="settings-title" onCancel={() => setSettingsOpen(false)} onClick={(event) => { if (event.target === event.currentTarget) { const rect = event.currentTarget.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) setSettingsOpen(false); } }}><div className="settings-modal"><header className="settings-header"><span><span className="eyebrow">MAKE IT YOURS</span><h2 id="settings-title">设置你的游戏空间</h2></span><IconButton label="关闭设置" onClick={() => setSettingsOpen(false)}><X size={20} /></IconButton></header><div className="settings-body"><nav className="settings-nav" aria-label="设置分类">{([{ id: "audio", title: "音频与语音", icon: Headphones }, { id: "security", title: "网络与安全", icon: ShieldCheck }, { id: "overlay", title: "游戏 Overlay", icon: Monitor }] as const).map(({ id, title, icon: Icon }) => <button type="button" key={id} className={tab === id ? "active" : ""} onClick={() => setTab(id)} aria-current={tab === id ? "page" : undefined}><Icon size={15} />{title}<ChevronRight size={12} /></button>)}<div className="settings-nav-footer"><span>LANVOX DESKTOP</span><small>v0.1.0 · Tauri v2</small><Badge tone="green"><ShieldCheck size={10} /> NO INJECTION</Badge></div></nav><div className="settings-content">{tab === "audio" ? <AudioSettings /> : tab === "security" ? <SecuritySettings /> : <OverlaySettings />}</div></div><footer className="settings-footer"><span><Check size={12} /> 本地预设自动保存 · 降噪通过 IPC 同步</span><button type="button" className="button button-primary button-sm" onClick={() => setSettingsOpen(false)}>完成</button></footer></div></dialog>;
+}
