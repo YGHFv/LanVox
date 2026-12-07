@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "lanvox-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "crossbeam-queue",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "lanvox-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2187,7 +2187,7 @@ dependencies = [
 
 [[package]]
 name = "lanvox-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "boringtun-easytier",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "lanvox-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bs58",
  "ciborium",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "lanvox-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "lanvox-transport"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "ciborium",
@@ -2257,7 +2257,7 @@ dependencies = [
 
 [[package]]
 name = "lanvox-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lanvox-proto",
  "serde",

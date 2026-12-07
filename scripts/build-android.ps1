@@ -49,6 +49,7 @@ try {
     & $keytool -list -keystore $env:ANDROID_KEYSTORE_FILE -alias $env:ANDROID_KEY_ALIAS '-storepass:env' ANDROID_KEYSTORE_PASSWORD *> $null
     if ($LASTEXITCODE -ne 0) { throw 'Unable to open the signing keystore/alias; check signing input.' }
     if ($CheckOnly) { Write-Host 'Android SDK, NDK, signing keystore and version preflight passed.'; return }
+    & (Join-Path $PSScriptRoot 'test-android-native.ps1') -NdkDirectory $env:NDK_HOME
     $output = Join-Path $repo 'dist/releases/android'
     Assert-EmptyReleaseDirectory $output
     if (-not (Test-Path 'apps/desktop/src-tauri/gen/android/app/build.gradle.kts')) {
@@ -85,6 +86,7 @@ try {
         if ($LASTEXITCODE -ne 0 -or -not ($badgingText -match "package: name='com.ygvlive.lanvox'")) { throw 'APK package validation failed.' }
         if (-not $badgingText.Contains("versionName='$version'") -or -not ($badgingText -match "native-code: 'arm64-v8a'\s*(?:\r?\n|$)")) { throw 'APK release version or ABI validation failed.' }
         Invoke-Checked $zipalign @('-c', '-P', '16', '4', $apk.FullName)
+        & (Join-Path $PSScriptRoot 'verify-android-native.ps1') -Package $apk.FullName -NdkDirectory $env:NDK_HOME
         Copy-Item -LiteralPath $apk.FullName -Destination (Join-Path $output "LanVox-arm64-$($apk.Name)")
     }
     foreach ($aab in $aabs) {
@@ -92,6 +94,7 @@ try {
         if ($LASTEXITCODE -ne 0 -or -not (($verification -join "`n") -match 'jar verified')) { throw 'AAB signature validation failed.' }
         $bundleCert = & $keytool -printcert -jarfile $aab.FullName 2>&1
         if ($LASTEXITCODE -ne 0 -or -not (($bundleCert -join '').Replace(':', '').ToLowerInvariant().Contains($expectedCert))) { throw 'AAB signer does not match the configured release key.' }
+        & (Join-Path $PSScriptRoot 'verify-android-native.ps1') -Package $aab.FullName -NdkDirectory $env:NDK_HOME
         Copy-Item -LiteralPath $aab.FullName -Destination (Join-Path $output "LanVox-arm64-$($aab.Name)")
     }
     Write-ReleaseChecksums $output 'android'

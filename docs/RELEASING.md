@@ -8,7 +8,7 @@
 - `.github/workflows/release.yml`：推送 `v*` 标签后先执行相同质量检查，再构建 Windows 和 Android 包，校验 SHA-256，推送 GHCR 镜像并创建 GitHub Release **草稿**。草稿可审核后正式发布。
 - 手动运行 Release 工作流需要输入与清单一致的版本标签；默认只上传 Actions artifacts。选中 `publish` 后才推送镜像和创建草稿。已有标签必须指向本次运行的提交，工作流拒绝覆盖正式发布的 Release。
 
-打包 artifacts 保留 14 天。GitHub Release 草稿中附带安装包和两个平台各自的 `SHA256SUMS-*.txt`。Docker 地址为 `ghcr.io/yghfv/lanvox/server:0.1.0`；正式版本还生成主次版本及 `latest` 标签。当前工作流只支持数字形式的 `major.minor.patch`，以兼容 Android 与 MSI 版本规则。
+打包 artifacts 保留 14 天。GitHub Release 草稿中附带安装包和两个平台各自的 `SHA256SUMS-*.txt`。Docker 地址为 `ghcr.io/yghfv/lanvox/server:<version>`；正式版本还生成主次版本标签。当前工作流只支持数字形式的 `major.minor.patch`，以兼容 Android 与 MSI 版本规则。
 
 ## 固定依赖与版本
 
@@ -17,9 +17,9 @@
 发布前同步以下四处版本：根 `Cargo.toml` 的 `[workspace.package]`、`apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json`。修改 Rust 清单后更新两个锁文件并完成检查。
 
 ```powershell
-node scripts/check-release.mjs v0.1.0
-git tag v0.1.0
-git push origin v0.1.0
+node scripts/check-release.mjs v0.1.1
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 `check-release.mjs` 校验四处版本、标签与应用 ID。Android versionCode 由 Tauri 根据版本生成；版本必须持续递增，Play Console 已使用过的 versionCode 不可复用。
@@ -60,6 +60,18 @@ pnpm --dir apps/desktop install --frozen-lockfile
 脚本在未初始化时生成 `gen/android`，随后运行 `scripts/prepare-android.mjs`，重复应用 SDK/NDK、签名配置与网络状态权限。该脚本检测到旧包名或已有自定义签名配置会报错，防止覆盖手工改造。生成工程仍不提交，任何新增原生定制应保存为可重复应用的代码或插件。
 
 输出目录：`dist/releases/android/`。脚本会校验 APK 的包名、版本、ARM64 ABI、16 KB ZIP 对齐、APK/AAB 签名完整性，以及证书 SHA-256 与指定 keystore 一致，随后生成校验和。两个平台脚本都要求输出目录为空，避免混入旧版本；重新构建前请归档旧产物。Android 允许 Gradle 复用已验证的构建缓存。
+
+APK 与 AAB 导出前还会运行 `scripts/verify-android-native.ps1`：检查每个原生库的 ARM64 架构、16 KB ELF LOAD 对齐、`DT_NEEDED` 依赖及强符号导入。依赖必须存在于包内或 NDK 的 Android API 24 公共系统库中。Oboe 使用 `cpal/oboe-shared-stdcxx`，主库必须声明并随包携带 `libc++_shared.so`；该运行时不能由手机系统提供。Android 链接同时启用 `--no-undefined`，在构建阶段拦截缺失符号。
+
+构建脚本还会先执行 `scripts/test-android-native.ps1`，使用 NDK 编译最小 ELF 测试包，验证检查器能拒绝缺少运行时依赖声明、漏打包运行时、未解析强符号和 4 KB ELF 对齐，并接受正确的 APK/AAB 原生库布局。
+
+可单独复查已有包（APK 和 AAB 均支持）：
+
+```powershell
+./scripts/verify-android-native.ps1 -Package dist/releases/android/LanVox-arm64-app-universal-release.apk -NdkDirectory "$env:ANDROID_HOME/ndk/28.2.13676358"
+```
+
+0.1.0 的 Android 包曾在 `System.loadLibrary` 阶段因 `__cxa_pure_virtual` 未解析而闪退，原因是 Oboe 的 C++ 运行时未完整链接和打包。0.1.1 改为共享 C++ 运行时并加入上述检查。原生库检查只覆盖静态依赖与符号名称，不替代设备动态加载、JNI 初始化和音频功能验收。
 
 ## GitHub Android Secrets
 

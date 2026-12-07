@@ -104,7 +104,7 @@ CLI 会执行配置中的 `pnpm build`，把前端静态产物打包进 App；re
 ./scripts/build-android.ps1
 ```
 
-脚本默认复用 `E:\MTool\Work\reamicro\signing` 的 keystore，包名固定为 `com.ygvlive.lanvox`，生成 ARM64 APK 与 AAB 并验证包名、签名和证书。CI 使用四项 `ANDROID_*` repository secrets。密码只经环境变量传递，生成工程不保存口令。完整依赖、产物目录和发布工作流见 [RELEASING.md](RELEASING.md)。
+脚本默认复用 `E:\MTool\Work\reamicro\signing` 的 keystore，包名固定为 `com.ygvlive.lanvox`，生成 ARM64 APK 与 AAB 并验证包名、签名和证书。两类包还会检查原生库依赖、强符号导入与 16 KB ELF 对齐。Oboe 的 C++ 运行时使用 `cpal/oboe-shared-stdcxx`，必须随包携带 `libc++_shared.so`；漏打包会导致启动时 `UnsatisfiedLinkError`。CI 使用四项 `ANDROID_*` repository secrets。密码只经环境变量传递，生成工程不保存口令。完整依赖、产物目录和发布工作流见 [RELEASING.md](RELEASING.md)。
 
 ## 5. 生产上线必补的原生权限与前台 Service
 
