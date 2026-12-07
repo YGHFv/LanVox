@@ -205,6 +205,62 @@ impl MemberSync {
             remote.pending = None;
         }
     }
+    /// Keep the confirmed pin through staleness/disablement. Neither condition
+    /// permits falling back to an older connection's legacy media identity.
+    pub fn confirmed_fingerprint(&self, peer_id: &str) -> Option<[u8; 32]> {
+        self.peers
+            .get(peer_id)?
+            .confirmed
+            .as_ref()
+            .map(|confirmed| confirmed.envelope.identity.fingerprint)
+    }
+    /// The caller supplies this connection's authenticated peer and TLS pin,
+    /// not the identity claimed in Hello. Only UDP's challenge exchange may
+    /// install a session. This path emits Apply or nothing, never Send, and
+    /// shares UDP's high-water mark so duplicates cannot refresh freshness.
+    pub fn receive_confirmed(
+        &mut self,
+        peer_id: &str,
+        fingerprint: [u8; 32],
+        bytes: &[u8],
+        now_ms: u64,
+        monotonic_ms: u64,
+    ) -> Result<Vec<MemberSyncAction>, MemberSyncError> {
+        let packet = MemberPacket::decode(bytes)?;
+        let MemberMessage::State(envelope) = &packet.message else {
+            return Err(MemberSyncError::Authentication);
+        };
+        if envelope.room_id != self.room_id
+            || envelope.identity.peer_id != peer_id
+            || peer_id == self.identity.peer_id
+            || envelope.identity.fingerprint != fingerprint
+            || now_ms.abs_diff(envelope.issued_at_ms) > CLOCK_SKEW
+        {
+            return Err(MemberSyncError::Authentication);
+        }
+        let mut auth = self.authenticator(&packet.message);
+        auth.update(&packet.unsigned_bytes()?);
+        auth.verify_slice(&packet.mac)
+            .map_err(|_| MemberSyncError::Authentication)?;
+        let remote = self
+            .peers
+            .get_mut(peer_id)
+            .ok_or(MemberSyncError::Authentication)?;
+        if remote.disabled {
+            return Err(MemberSyncError::Replay);
+        }
+        let confirmed = remote
+            .confirmed
+            .as_mut()
+            .ok_or(MemberSyncError::Authentication)?;
+        if confirmed.envelope.identity != envelope.identity {
+            return Err(MemberSyncError::Authentication);
+        }
+        let MemberMessage::State(envelope) = packet.message else {
+            unreachable!("checked state variant")
+        };
+        Self::apply_current(confirmed, envelope, monotonic_ms)
+    }
     fn remote(&mut self, id: &str) -> Result<&mut Remote, MemberSyncError> {
         if !self.peers.contains_key(id) && self.peers.len() >= MAX_PEERS {
             return Err(MemberSyncError::Limited);
@@ -665,6 +721,165 @@ mod tests {
         let response2 = sent(b.receive("a", &challenge2, 1000, 5750, [0; 32]).unwrap());
         a.invalidate_pending("b");
         assert!(a.receive("b", &response2, 1000, 5751, [0; 32]).is_err());
+    }
+    #[test]
+    fn confirmed_quic_and_udp_share_ordering_revision_and_freshness() {
+        let mut a = machine("a", 1);
+        let mut b = machine("b", 2);
+        confirm(&mut a, &mut b, 0);
+        assert_eq!(a.confirmed_fingerprint("b"), Some([2; 32]));
+        let older = b.full_state(1000).unwrap();
+        let mut updated = state();
+        updated.is_muted = true;
+        b.update_local(updated.clone()).unwrap();
+        let newer = b.full_state(1000).unwrap();
+        assert!(matches!(
+            a.receive_confirmed("b", [2; 32], &newer, 1000, 1)
+                .unwrap()
+                .as_slice(),
+            [MemberSyncAction::Apply { state, new_session: false, .. }] if *state == updated
+        ));
+        // Both routes reject the older state and the identical new envelope.
+        for packet in [&older, &newer] {
+            assert!(matches!(
+                a.receive("b", packet, 1000, 2, [0; 32]),
+                Err(MemberSyncError::Replay)
+            ));
+            assert!(matches!(
+                a.receive_confirmed("b", [2; 32], packet, 1000, 2),
+                Err(MemberSyncError::Replay)
+            ));
+        }
+        let udp_first = b.full_state(1000).unwrap();
+        assert!(a
+            .receive("b", &udp_first, 1000, 3, [0; 32])
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            a.receive_confirmed("b", [2; 32], &udp_first, 1000, 4000),
+            Err(MemberSyncError::Replay)
+        ));
+        // Replaying a packet on the other path did not extend the 5s TTL.
+        assert!(matches!(
+            a.expire(5003).as_slice(),
+            [MemberSyncAction::Stale { .. }]
+        ));
+        assert_eq!(a.confirmed_fingerprint("b"), Some([2; 32]));
+        assert!(matches!(
+            a.receive_confirmed("b", [2; 32], &b.full_state(1000).unwrap(), 1000, 5004)
+                .unwrap()
+                .as_slice(),
+            [MemberSyncAction::Apply {
+                new_session: false,
+                ..
+            }]
+        ));
+        let mut conflict = b.envelope(1000).unwrap();
+        conflict.state.is_muted = false;
+        let bytes = b.sign(MemberMessage::State(conflict)).unwrap();
+        assert!(matches!(
+            a.receive_confirmed("b", [2; 32], &bytes, 1000, 5005),
+            Err(MemberSyncError::Replay)
+        ));
+    }
+    #[test]
+    fn confirmed_quic_cannot_create_or_confirm_candidates_or_answer_challenges() {
+        let mut a = machine("a", 1);
+        let mut b = machine("b", 2);
+        let first = b.full_state(1000).unwrap();
+        assert!(a.receive_confirmed("b", [2; 32], &first, 1000, 0).is_err());
+        assert!(a.peers.is_empty());
+        assert_eq!(a.confirmed_fingerprint("b"), None);
+        let challenge = sent(a.receive("b", &first, 1000, 0, [9; 32]).unwrap());
+        let response = sent(b.receive("a", &challenge, 1000, 0, [0; 32]).unwrap());
+        let latest = b.full_state(1000).unwrap();
+        assert!(a.receive_confirmed("b", [2; 32], &latest, 1000, 1).is_err());
+        assert!(a
+            .receive_confirmed("b", [2; 32], &response, 1000, 1)
+            .is_err());
+        // An authenticated challenge is still not answered over this path.
+        assert!(b
+            .receive_confirmed("a", [1; 32], &challenge, 1000, 1)
+            .is_err());
+        assert_eq!(a.peers.len(), 1);
+        assert!(a.peers["b"].confirmed.is_none());
+        assert_eq!(a.peers["b"].pending.as_ref().unwrap().nonce, [9; 32]);
+        assert!(matches!(
+            a.receive("b", &response, 1000, 2, [0; 32])
+                .unwrap()
+                .as_slice(),
+            [MemberSyncAction::Apply {
+                new_session: true,
+                ..
+            }]
+        ));
+        assert!(a
+            .receive_confirmed("b", [2; 32], &latest, 1000, 3)
+            .unwrap()
+            .is_empty());
+        // An unknown peer cannot consume the bounded UDP candidate budget.
+        for n in 3..100 {
+            let peer_id = format!("p{n}");
+            let mut peer = machine(&peer_id, n);
+            assert!(a
+                .receive_confirmed(&peer_id, [n; 32], &peer.full_state(1000).unwrap(), 1000, 4)
+                .is_err());
+        }
+        assert_eq!(a.peers.len(), 1);
+    }
+    #[test]
+    fn confirmed_quic_requires_current_pin_session_source_and_authentication() {
+        let mut a = machine("a", 1);
+        let mut b = machine("b", 2);
+        confirm(&mut a, &mut b, 0);
+        let bytes = b.full_state(1000).unwrap();
+        for (peer, pin, wall) in [
+            ("b", [3; 32], 1000),
+            ("wrong", [2; 32], 1000),
+            ("b", [2; 32], 31_001),
+        ] {
+            assert!(a.receive_confirmed(peer, pin, &bytes, wall, 1).is_err());
+        }
+        for i in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[i] ^= 1;
+            assert!(
+                a.receive_confirmed("b", [2; 32], &changed, 1000, 1)
+                    .is_err(),
+                "accepted QUIC tamper at {i}"
+            );
+        }
+        let mut changed_pin = b.envelope(1000).unwrap();
+        changed_pin.identity.fingerprint = [3; 32];
+        let changed_pin = b.sign(MemberMessage::State(changed_pin)).unwrap();
+        assert!(a
+            .receive_confirmed("b", [3; 32], &changed_pin, 1000, 1)
+            .is_err());
+        let mut next = machine("b", 3);
+        let new_session = next.full_state(1000).unwrap();
+        assert!(a
+            .receive_confirmed("b", [3; 32], &new_session, 1000, 1)
+            .is_err());
+        assert!(a.peers["b"].pending.is_none());
+        // Wrong-route packets did not consume the authentic sequence.
+        assert!(a
+            .receive_confirmed("b", [2; 32], &bytes, 1000, 2)
+            .unwrap()
+            .is_empty());
+        // A UDP-confirmed replacement invalidates the old connection's pin.
+        confirm(&mut a, &mut next, 3);
+        assert_eq!(a.confirmed_fingerprint("b"), Some([3; 32]));
+        assert!(a
+            .receive_confirmed("b", [2; 32], &b.full_state(1000).unwrap(), 1000, 4)
+            .is_err());
+        a.peers.get_mut("b").unwrap().disabled = true;
+        assert_eq!(a.confirmed_fingerprint("b"), Some([3; 32]));
+        assert!(matches!(
+            a.receive_confirmed("b", [3; 32], &next.full_state(1000).unwrap(), 1000, 5),
+            Err(MemberSyncError::Replay)
+        ));
+        a.remove_peer("b");
+        assert_eq!(a.confirmed_fingerprint("b"), None);
     }
     #[test]
     fn bounded_peer_capacity_retired_sessions_and_disabled_once() {

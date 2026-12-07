@@ -1,0 +1,32 @@
+//! Bounded handoff between authenticated QUIC connections and the room's
+//! single member-state owner. Neither the bridge nor media workers sign state.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use lanvox_transport::CertificateFingerprint;
+use tokio::sync::{mpsc, watch};
+
+pub(crate) const MEMBER_UPDATE_QUEUE_CAPACITY: usize = 128;
+
+#[derive(Clone)]
+pub(crate) struct MemberSyncBridge {
+    pub generation: [u8; 16],
+    pub latest: watch::Receiver<Option<Vec<u8>>>,
+    pub incoming: mpsc::Sender<AuthenticatedMemberUpdate>,
+}
+
+/// The peer and fingerprint must come from TLS pin association. The generation
+/// belongs to the creating room; finished invalidates queued old connections.
+pub(crate) struct AuthenticatedMemberUpdate {
+    pub generation: [u8; 16],
+    pub peer_id: String,
+    pub fingerprint: CertificateFingerprint,
+    pub packet: Vec<u8>,
+    pub finished: Arc<AtomicBool>,
+}
+
+impl AuthenticatedMemberUpdate {
+    pub fn is_current(&self, generation: [u8; 16]) -> bool {
+        self.generation == generation && !self.finished.load(Ordering::Acquire)
+    }
+}

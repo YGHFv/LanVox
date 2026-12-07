@@ -1,3 +1,4 @@
+mod member_bridge;
 mod member_sync;
 mod room_voice;
 pub mod topology;
@@ -456,6 +457,7 @@ struct RoomSession {
     voice: Option<VoiceSession>,
     voice_discovery: Option<JoinHandle<()>>,
     voice_config: Option<tokio::sync::watch::Sender<Option<VoiceSessionConfig>>>,
+    member_bridge: Option<member_bridge::MemberSyncBridge>,
     // Transport allowlists are immutable; retain verified room bindings for the
     // next explicit voice startup rather than weakening live TLS authentication.
     voice_announcements: BTreeMap<String, VoicePeerAnnouncement>,
@@ -692,6 +694,7 @@ impl LanVoxEngine {
             voice: None,
             voice_discovery: None,
             voice_config: None,
+            member_bridge: None,
             voice_announcements: BTreeMap::new(),
         });
         {
@@ -1116,7 +1119,13 @@ impl LanVoxEngine {
                     .verify(ticket, now, voice_auth::VOICE_PEER_AUTH_MAX_SKEW_MS)
                     .is_ok()
             });
-            for announcement in room.voice_announcements.values() {
+            // Managed presence supplies its current confirmed/pin-filtered set;
+            // an older service announcement must not reintroduce a retired pin.
+            for announcement in room
+                .voice_announcements
+                .values()
+                .filter(|_| generation.is_none())
+            {
                 if let Some(existing) = trusted_peers
                     .iter()
                     .find(|peer| peer.peer_id == announcement.peer_id)
@@ -1148,13 +1157,14 @@ impl LanVoxEngine {
                 .peer_id
                 .clone()
         };
-        let voice = VoiceSession::start_with_controls(
+        let voice = VoiceSession::start_with_controls_and_member_sync(
             room.adapter.as_ref().ok_or(CoreError::NotInRoom)?.clone(),
             id,
             identity,
             trusted_peers,
             config,
             self.audio_controls.clone(),
+            room.member_bridge.clone(),
         )
         .await?;
         let address = voice.local_addr()?;

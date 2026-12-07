@@ -3,7 +3,7 @@
 //! peer-id -> fingerprint bindings over an authenticated room channel before
 //! starting voice. Joining a room alone never silently trusts a discovered pin.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,12 +23,16 @@ use lanvox_transport::{
 };
 use lanvox_video::{CapturedFrame, RemotePeerVideoStats, RemoteVideoRegistry, VideoPacket};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
+
+use crate::member_bridge::{AuthenticatedMemberUpdate, MemberSyncBridge};
 
 pub const VOICE_STREAM_ID: u8 = 1;
 pub const VIDEO_MEDIA_STREAM_ID: u16 = 2;
 const VIDEO_RECEIVE_QUEUE_CAPACITY: usize = 256;
+const MEMBER_PACKET_LIMIT: usize = 1200;
+const MEMBER_CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct TrustedVoicePeer {
@@ -72,6 +76,7 @@ pub enum VoiceSessionError {
 struct PeerConnection {
     transport: Arc<QuicPeerSession>,
     receiver: JoinHandle<()>,
+    member_sender: JoinHandle<()>,
     finished: Arc<AtomicBool>,
     outbound: bool,
 }
@@ -80,6 +85,7 @@ impl Drop for PeerConnection {
     fn drop(&mut self) {
         self.finished.store(true, Ordering::Release);
         self.receiver.abort();
+        self.member_sender.abort();
         self.transport.close();
     }
 }
@@ -109,6 +115,9 @@ impl VoicePeerConnector {
         let expected = self.trusted.get(peer_id).ok_or(VoiceSessionError::Trust(
             "peer is not in the authenticated allowlist",
         ))?;
+        if self.media.retired.lock().unwrap().contains(peer_id) {
+            return Err(VoiceSessionError::Trust("peer pin has been retired"));
+        }
         let peer = self.endpoint.connect(remote).await?;
         if self.stopped.load(Ordering::Acquire) {
             peer.close();
@@ -119,6 +128,10 @@ impl VoicePeerConnector {
             return Err(VoiceSessionError::Trust(
                 "address authenticated as a different peer",
             ));
+        }
+        if self.media.retired.lock().unwrap().contains(peer_id) {
+            peer.close();
+            return Err(VoiceSessionError::Trust("peer pin has been retired"));
         }
         register_peer(
             &self.local_peer_id,
@@ -146,6 +159,8 @@ struct PeerMedia {
     video: Arc<Mutex<RemoteVideoRegistry>>,
     video_tx: mpsc::Sender<InboundVideo>,
     keyframe_requested: Arc<AtomicBool>,
+    member_sync: Option<MemberSyncBridge>,
+    retired: Arc<Mutex<BTreeSet<String>>>,
 }
 
 pub struct VoiceSession {
@@ -161,6 +176,7 @@ pub struct VoiceSession {
     channels: AudioChannels,
     runtime: Option<Mutex<AudioRuntime>>,
     tasks: Vec<JoinHandle<()>>,
+    decoder_shutdown: Arc<Notify>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -192,14 +208,36 @@ impl VoiceSession {
         config: VoiceSessionConfig,
         controls: AudioControls,
     ) -> Result<Self, VoiceSessionError> {
+        Self::start_with_controls_and_member_sync(
+            adapter,
+            local_peer_id,
+            identity,
+            trusted_peers,
+            config,
+            controls,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_with_controls_and_member_sync(
+        adapter: Arc<dyn NetworkAdapter>,
+        local_peer_id: String,
+        identity: &QuicIdentity,
+        trusted_peers: Vec<TrustedVoicePeer>,
+        config: VoiceSessionConfig,
+        controls: AudioControls,
+        member_sync: Option<MemberSyncBridge>,
+    ) -> Result<Self, VoiceSessionError> {
         let socket = adapter.bind_datagram_socket(config.local_port).await?;
-        Self::from_socket_with_controls(
+        Self::from_socket_with_controls_and_member_sync(
             socket,
             local_peer_id,
             identity,
             trusted_peers,
             config,
             controls,
+            member_sync,
         )
     }
 
@@ -229,6 +267,26 @@ impl VoiceSession {
         trusted_peers: Vec<TrustedVoicePeer>,
         config: VoiceSessionConfig,
         controls: AudioControls,
+    ) -> Result<Self, VoiceSessionError> {
+        Self::from_socket_with_controls_and_member_sync(
+            socket,
+            local_peer_id,
+            identity,
+            trusted_peers,
+            config,
+            controls,
+            None,
+        )
+    }
+
+    fn from_socket_with_controls_and_member_sync(
+        socket: Arc<dyn AsyncDatagramSocket>,
+        local_peer_id: String,
+        identity: &QuicIdentity,
+        trusted_peers: Vec<TrustedVoicePeer>,
+        config: VoiceSessionConfig,
+        controls: AudioControls,
+        member_sync: Option<MemberSyncBridge>,
     ) -> Result<Self, VoiceSessionError> {
         if local_peer_id.is_empty() || local_peer_id.len() > 256 || trusted_peers.len() > 64 {
             return Err(VoiceSessionError::Trust(
@@ -263,6 +321,7 @@ impl VoiceSession {
         let trusted = Arc::new(trusted);
         let connections: Connections = Arc::new(Mutex::new(BTreeMap::new()));
         let stopped = Arc::new(AtomicBool::new(false));
+        let decoder_shutdown = Arc::new(Notify::new());
         let remote_video = Arc::new(Mutex::new(RemoteVideoRegistry::new()));
         let (video_tx, mut video_rx) = mpsc::channel::<InboundVideo>(VIDEO_RECEIVE_QUEUE_CAPACITY);
         let media = PeerMedia {
@@ -270,14 +329,32 @@ impl VoiceSession {
             video: remote_video.clone(),
             video_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
+            member_sync,
+            retired: Arc::new(Mutex::new(BTreeSet::new())),
         };
         let video_decoder = {
             let registry = remote_video.clone();
             let stopped = stopped.clone();
+            let shutdown = decoder_shutdown.clone();
+            let runtime = tokio::runtime::Handle::current();
             // Reassembly/decoding is CPU work, never done in the voice receive
             // loop or on an audio callback. One bounded worker per session.
             tokio::task::spawn_blocking(move || {
-                while let Some(incoming) = video_rx.blocking_recv() {
+                loop {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // A held dial connector owns another video_tx. Shutdown
+                    // must wake independently of all channel senders dropping;
+                    // abort cannot cancel an already running blocking worker.
+                    let incoming = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.notified() => None,
+                            incoming = video_rx.recv() => incoming,
+                        }
+                    });
+                    let Some(incoming) = incoming else { break };
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
@@ -409,6 +486,7 @@ impl VoiceSession {
             channels,
             runtime: Some(Mutex::new(runtime)),
             tasks: vec![acceptor, sender, video_decoder, recovery],
+            decoder_shutdown,
             stopped,
         })
     }
@@ -557,8 +635,23 @@ impl VoiceSession {
         self.remote_video.lock().unwrap().remove_peer(peer_id);
     }
 
+    /// Close the old immutable TLS allowlist's pin window until a new session
+    /// endpoint is created. Serialize with registration, including in-flight dials.
+    pub(crate) fn retire_member_connection(&self, peer_id: &str) {
+        if !self.trusted.contains_key(peer_id) {
+            return;
+        }
+        if let Some(media) = &self.media {
+            let mut retired = media.retired.lock().unwrap();
+            retired.insert(peer_id.to_owned()); // bounded by the <=64 trusted IDs
+            self.disconnect_peer(peer_id);
+        }
+    }
+
     fn close(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        // notify_one retains a permit even if the worker has not begun waiting.
+        self.decoder_shutdown.notify_one();
         for task in &self.tasks {
             task.abort();
         }
@@ -602,10 +695,11 @@ fn register_peer(
     media: &PeerMedia,
     stopped: &AtomicBool,
 ) {
+    let retired = media.retired.lock().unwrap();
     let mut peers = connections.lock().unwrap();
     // Serialize against Drop/close: an already-completed accept must not
     // register orphan workers after shutdown clears the connection map.
-    if stopped.load(Ordering::Acquire) {
+    if stopped.load(Ordering::Acquire) || retired.contains(&peer_id) {
         transport.close();
         return;
     }
@@ -624,16 +718,27 @@ fn register_peer(
     media.video.lock().unwrap().remove_peer(&peer_id);
     let transport = Arc::new(transport);
     let finished = Arc::new(AtomicBool::new(false));
+    let (capability_tx, capability_rx) = watch::channel(false);
+    let member_sender = spawn_member_sender(
+        transport.clone(),
+        local_id.to_owned(),
+        media.member_sync.clone(),
+        capability_rx,
+    );
+    let sender_abort = member_sender.abort_handle();
     let receiver = {
         let transport = transport.clone();
         let finished = finished.clone();
         let media = media.clone();
         let id = peer_id.clone();
+        let connections = Arc::downgrade(connections);
         tokio::spawn(async move {
+            let mut advertised_capability = None;
             loop {
                 tokio::select! {
                     received = transport.recv_media() => match received {
                         Ok((header, payload)) => {
+                            if finished.load(Ordering::Acquire) { break; }
                             if let Some(frame) = parse_voice_packet(&header, &payload) {
                                 media.channels.push_remote(&id, frame, Instant::now());
                             } else if header.packet_type == MediaPacketType::Video
@@ -653,7 +758,24 @@ fn register_peer(
                     },
                     control = transport.recv_control() => match control {
                         // Pin bindings, not a self-asserted Hello, are identity.
-                        Ok(SignalingMessage::Hello { peer_id, protocol_version, .. }) if peer_id != id || protocol_version != 1 => break,
+                        Ok(SignalingMessage::Hello { peer_id, protocol_version, member_state_v2, .. }) => {
+                            if peer_id != id || protocol_version != 1
+                                || advertised_capability.is_some_and(|previous| previous != member_state_v2)
+                            { break; }
+                            advertised_capability = Some(member_state_v2);
+                            capability_tx.send_replace(member_state_v2);
+                        },
+                        Ok(SignalingMessage::MemberStateUpdateV2(packet)) => {
+                            if advertised_capability != Some(true) || packet.len() > MEMBER_PACKET_LIMIT { continue; }
+                            if let (Some(bridge), Some(fingerprint)) = (&media.member_sync, transport.peer_fingerprint()) {
+                                if !finished.load(Ordering::Acquire) {
+                                    let _ = bridge.incoming.try_send(AuthenticatedMemberUpdate {
+                                        generation: bridge.generation, peer_id: id.clone(), fingerprint,
+                                        packet, finished: finished.clone(),
+                                    });
+                                }
+                            }
+                        },
                         Ok(SignalingMessage::RequestKeyFrame { stream_id }) if stream_id == VIDEO_MEDIA_STREAM_ID as u8 => {
                             media.keyframe_requested.store(true, Ordering::Release);
                         },
@@ -662,11 +784,23 @@ fn register_peer(
                     }
                 }
             }
+            // Invalidate queued member/video events before waiting for decoder
+            // locks. Serialize cleanup with registration so an exiting old
+            // worker cannot remove a replacement connection's media state.
+            let was_active = !finished.swap(true, Ordering::AcqRel);
+            sender_abort.abort();
             transport.close();
-            let mut video = media.video.lock().unwrap();
-            if !finished.swap(true, Ordering::AcqRel) {
-                media.channels.remove_peer(&id);
-                video.remove_peer(&id);
+            if was_active {
+                if let Some(connections) = connections.upgrade() {
+                    let peers = connections.lock().unwrap();
+                    if peers
+                        .get(&id)
+                        .is_some_and(|peer| Arc::ptr_eq(&peer.finished, &finished))
+                    {
+                        media.channels.remove_peer(&id);
+                        media.video.lock().unwrap().remove_peer(&id);
+                    }
+                }
             }
         })
     };
@@ -675,10 +809,63 @@ fn register_peer(
         PeerConnection {
             transport,
             receiver,
+            member_sender,
             finished,
             outbound,
         },
     );
+}
+
+/// One coalescing state worker per connection. Timeout bounds admission to the
+/// transport queue, not delivery on the network. Legacy peers only see Hello.
+fn spawn_member_sender(
+    transport: Arc<QuicPeerSession>,
+    local_id: String,
+    bridge: Option<MemberSyncBridge>,
+    mut capability: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let hello = SignalingMessage::Hello {
+            peer_id: local_id,
+            display_name: String::new(),
+            protocol_version: 1,
+            member_state_v2: bridge.is_some(),
+        };
+        if !matches!(
+            tokio::time::timeout(MEMBER_CONTROL_TIMEOUT, transport.send_control(hello)).await,
+            Ok(Ok(()))
+        ) {
+            transport.close();
+            return;
+        }
+        let Some(mut bridge) = bridge else {
+            return;
+        };
+        while !*capability.borrow_and_update() {
+            if capability.changed().await.is_err() {
+                return;
+            }
+        }
+        loop {
+            let packet = bridge.latest.borrow_and_update().clone();
+            if let Some(packet) = packet.filter(|packet| packet.len() <= MEMBER_PACKET_LIMIT) {
+                if !matches!(
+                    tokio::time::timeout(
+                        MEMBER_CONTROL_TIMEOUT,
+                        transport.send_control(SignalingMessage::MemberStateUpdateV2(packet))
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    transport.close();
+                    return;
+                }
+            }
+            if bridge.latest.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 fn parse_voice_packet(header: &MediaPacketHeader, payload: &[u8]) -> Option<EncodedAudioFrame> {

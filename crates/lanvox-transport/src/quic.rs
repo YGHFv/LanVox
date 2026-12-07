@@ -674,6 +674,7 @@ mod tests {
             peer_id: "alice".into(),
             display_name: "Alice".into(),
             protocol_version: 1,
+            member_state_v2: false,
         };
         outgoing.send_control(hello.clone()).await.unwrap();
         assert_eq!(incoming.recv_control().await.unwrap(), hello);
@@ -681,6 +682,7 @@ mod tests {
             peer_id: "bob".into(),
             display_name: "Bob".into(),
             protocol_version: 1,
+            member_state_v2: false,
         };
         incoming.send_control(reply.clone()).await.unwrap();
         assert_eq!(outgoing.recv_control().await.unwrap(), reply);

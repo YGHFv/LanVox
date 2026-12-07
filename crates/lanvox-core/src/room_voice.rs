@@ -9,6 +9,9 @@ use lanvox_net::AsyncDatagramSocket;
 use lanvox_proto::{LocalMemberState, MemberIdentity};
 use lanvox_transport::QuicIdentity;
 
+use crate::member_bridge::{
+    AuthenticatedMemberUpdate, MemberSyncBridge, MEMBER_UPDATE_QUEUE_CAPACITY,
+};
 use crate::member_sync::{MemberSync, MemberSyncAction};
 
 use super::{
@@ -100,6 +103,13 @@ impl LanVoxEngine {
         };
         let engine = Arc::downgrade(self);
         let (sender, receiver) = tokio::sync::watch::channel(None);
+        let (latest_tx, latest) = tokio::sync::watch::channel(None);
+        let (incoming, incoming_rx) = tokio::sync::mpsc::channel(MEMBER_UPDATE_QUEUE_CAPACITY);
+        room.member_bridge = Some(MemberSyncBridge {
+            generation,
+            latest,
+            incoming,
+        });
         room.voice_config = Some(sender);
         room.voice_discovery = Some(tokio::spawn(run(
             engine,
@@ -111,6 +121,8 @@ impl LanVoxEngine {
                 generation,
                 member_session_id,
                 local_member_rx,
+                latest_tx,
+                incoming_rx,
             },
         )));
         Ok(())
@@ -165,16 +177,29 @@ pub(super) async fn process_sync_actions(
     actions: Vec<MemberSyncAction>,
 ) {
     for action in actions {
-        match action {
-            MemberSyncAction::Send { peer_id, packet } => {
-                let current = engine.snapshot();
-                if engine.state.read().unwrap().room_generation != Some(generation) {
-                    return;
-                }
-                if let Some(peer) = current.peers.iter().find(|peer| peer.peer_id == peer_id) {
-                    send_presence(socket, &packet, at_port(peer.virtual_addr, SIGNAL_PORT)).await;
-                }
+        if let MemberSyncAction::Send { peer_id, packet } = action {
+            let current = engine.snapshot();
+            if engine.state.read().unwrap().room_generation != Some(generation) {
+                return;
             }
+            if let Some(peer) = current.peers.iter().find(|peer| peer.peer_id == peer_id) {
+                send_presence(socket, &packet, at_port(peer.virtual_addr, SIGNAL_PORT)).await;
+            }
+        } else {
+            apply_sync_actions(engine, generation, peers, vec![action]);
+        }
+    }
+}
+
+fn apply_sync_actions(
+    engine: &LanVoxEngine,
+    generation: [u8; 16],
+    peers: &[lanvox_net::PeerNodeInfo],
+    actions: Vec<MemberSyncAction>,
+) {
+    for action in actions {
+        match action {
+            MemberSyncAction::Send { .. } => {}
             MemberSyncAction::Apply {
                 identity,
                 state_revision,
@@ -283,6 +308,8 @@ struct PresenceSession {
     generation: [u8; 16],
     member_session_id: [u8; 16],
     local_member_rx: tokio::sync::watch::Receiver<(LocalMemberState, u64)>,
+    latest_tx: tokio::sync::watch::Sender<Option<Vec<u8>>>,
+    incoming_rx: tokio::sync::mpsc::Receiver<AuthenticatedMemberUpdate>,
 }
 
 async fn run(
@@ -297,6 +324,8 @@ async fn run(
         generation,
         member_session_id,
         mut local_member_rx,
+        latest_tx,
+        mut incoming_rx,
     } = session;
     let Some(initial_engine) = engine.upgrade() else {
         return;
@@ -337,6 +366,9 @@ async fn run(
     let mut legacy_cursor = 0;
     let mut known = BTreeMap::<String, VoicePeerAnnouncement>::new();
     let mut installed = None;
+    // Keep the installed marker until teardown, including while the new
+    // member identity has not yet advertised a replacement media address.
+    let mut media_identity_changed = false;
     let mut dials = tokio::task::JoinSet::<(String, Result<(), String>)>::new();
     let mut dialing = BTreeSet::new();
     let mut retries = BTreeMap::<String, RetryBackoff>::new();
@@ -346,6 +378,19 @@ async fn run(
     let mut buffer = [0_u8; 2048];
     loop {
         tokio::select! {
+            Some(update) = incoming_rx.recv() => {
+                let Some(engine) = engine.upgrade() else { break };
+                let snapshot = engine.snapshot();
+                if engine.state.read().unwrap().room_generation != Some(generation) { break }
+                if !update.is_current(generation)
+                    || !snapshot.peers.iter().any(|peer| peer.peer_id == update.peer_id)
+                    || member_sync.confirmed_fingerprint(&update.peer_id) != Some(update.fingerprint) { continue }
+                if let Ok(actions) = member_sync.receive_confirmed(&update.peer_id, update.fingerprint, &update.packet, now_ms(), started.elapsed().as_millis() as u64) {
+                    if update.is_current(generation) {
+                        apply_sync_actions(&engine, generation, &snapshot.peers, actions);
+                    }
+                }
+            }
             result = dials.join_next(), if !dials.is_empty() => {
                 if let Some(Ok((id, result))) = result {
                     dialing.remove(&id);
@@ -385,6 +430,14 @@ async fn run(
                     if let Ok(actions) = member_sync.receive(&peer.peer_id, &buffer[..length], now_ms(), started.elapsed().as_millis() as u64, rand::random()) {
                         for action in &actions {
                             if let MemberSyncAction::Apply { identity, .. } = action { v2_confirmed.insert(identity.peer_id.clone()); }
+                            if let MemberSyncAction::Apply { identity, new_session: true, .. } = action {
+                                let room = engine.session.lock().await;
+                                if let Some(room) = room.as_ref().filter(|room| room.generation == generation) {
+                                    if let Some(voice) = &room.voice { voice.retire_member_connection(&identity.peer_id); }
+                                }
+                                media_identity_changed = true;
+                                startup_retry = RetryBackoff::default();
+                            }
                         }
                         process_sync_actions(&engine, &socket, generation, &snapshot.peers, actions).await;
                     }
@@ -392,6 +445,7 @@ async fn run(
                 }
                 let Ok(announcement) = serde_json::from_slice::<VoicePeerAnnouncement>(&buffer[..length]) else { continue };
                 if authenticated_binding(&announcement, &ticket, &engine.snapshot().peers, from)
+                    && member_sync.confirmed_fingerprint(&announcement.peer_id).is_none_or(|pin| pin == announcement.fingerprint)
                     && announcement.fingerprint != identity.fingerprint()
                     && known.get(&announcement.peer_id).is_none_or(|old| old.issued_at_ms <= announcement.issued_at_ms)
                     && !known.values().any(|peer| peer.peer_id != announcement.peer_id && peer.fingerprint == announcement.fingerprint)
@@ -453,6 +507,7 @@ async fn run(
                 if changed || new_peers || last_state_sent.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(750)) {
                     match member_sync.full_state(now_ms()) {
                     Ok(bytes) => {
+                        latest_tx.send_replace(Some(bytes.clone()));
                         broadcast_presence(&socket, &bytes, &snapshot.peers, &mut state_cursor).await;
                         last_state_sent = Some(Instant::now());
                     }
@@ -480,6 +535,7 @@ async fn run(
                 broadcast_presence(&socket, &bytes, &snapshot.peers, &mut legacy_cursor).await;
                 let received_at_ms = now_ms();
                 known.retain(|_, peer| cached_binding_is_current(peer, &ticket, &snapshot.peers, received_at_ms));
+                known.retain(|id, peer| member_sync.confirmed_fingerprint(id).is_none_or(|fingerprint| fingerprint == peer.fingerprint));
                 let Some(config) = config else {
                     if installed.take().is_some() {
                         dials.shutdown().await;
@@ -505,7 +561,7 @@ async fn run(
                 if config_updated {
                     startup_retry = RetryBackoff::default();
                 }
-                if config_updated || installed.as_ref() != Some(&current) {
+                if config_updated || media_identity_changed || installed.as_ref() != Some(&current) {
                     if !startup_retry.ready(Instant::now()) { continue }
                     dials.shutdown().await;
                     dialing.clear();
@@ -525,6 +581,7 @@ async fn run(
                     startup_retry = RetryBackoff::default();
                     engine.audio_controls.clear_device_error();
                     installed = Some(current);
+                    media_identity_changed = false;
                     let mut state = engine.state.write().unwrap();
                     state.log("info", "Voice I/O started with authenticated room peers");
                     state.publish(&engine.snapshots_tx);

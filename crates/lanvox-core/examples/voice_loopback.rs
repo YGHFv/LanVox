@@ -252,6 +252,7 @@ async fn main() -> Result<()> {
                 peer_id: "alice".into(),
                 display_name: "spoof".into(),
                 protocol_version: 1,
+                member_state_v2: false,
             })
             .await?;
             tokio::time::timeout(Duration::from_secs(3), async {

@@ -49,8 +49,14 @@ pub enum SignalingMessage {
         peer_id: String,
         display_name: String,
         protocol_version: u8,
+        #[serde(default, skip_serializing_if = "is_false")]
+        member_state_v2: bool,
     },
     MemberStateUpdate(PeerMemberState),
+    /// Authenticated member-state envelope. Send only after this connection's
+    /// remote Hello explicitly advertises member_state_v2 support.
+    /// Do not log this variant or its signed payload.
+    MemberStateUpdateV2(Vec<u8>),
     StartScreenShare(StreamMetadata),
     StopScreenShare {
         stream_id: u8,
@@ -72,4 +78,69 @@ pub enum SignalingMessage {
         seq: u64,
         echoed_at_ms: u64,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Deliberately mirrors the pre-capability wire type, rather than decoding
+    // into a generic CBOR value that could hide serde compatibility failures.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum LegacySignalingMessage {
+        Hello {
+            peer_id: String,
+            display_name: String,
+            protocol_version: u8,
+        },
+    }
+
+    fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(value, &mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn hello_capability_is_backward_compatible_in_real_cbor() {
+        let legacy = LegacySignalingMessage::Hello {
+            peer_id: "peer".into(),
+            display_name: "member".into(),
+            protocol_version: 1,
+        };
+        let hello = SignalingMessage::Hello {
+            peer_id: "peer".into(),
+            display_name: "member".into(),
+            protocol_version: 1,
+            member_state_v2: true,
+        };
+        let decoded: LegacySignalingMessage =
+            ciborium::from_reader(encode(&hello).as_slice()).unwrap();
+        assert_eq!(decoded, legacy);
+
+        let without_capability = SignalingMessage::Hello {
+            peer_id: "peer".into(),
+            display_name: "member".into(),
+            protocol_version: 1,
+            member_state_v2: false,
+        };
+        let decoded: SignalingMessage = ciborium::from_reader(encode(&legacy).as_slice()).unwrap();
+        assert_eq!(decoded, without_capability);
+        assert_eq!(encode(&without_capability), encode(&legacy));
+    }
+
+    #[test]
+    fn member_state_v2_roundtrips_and_requires_remote_capability() {
+        let update = SignalingMessage::MemberStateUpdateV2(vec![0, 1, 128, 255]);
+        let bytes = encode(&update);
+        let decoded: SignalingMessage = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, update);
+        // A legacy receiver rejects the new enum variant: Hello negotiation is
+        // required before sending it, even though Hello itself is compatible.
+        assert!(ciborium::from_reader::<LegacySignalingMessage, _>(bytes.as_slice()).is_err());
+    }
 }

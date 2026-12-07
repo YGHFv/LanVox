@@ -844,3 +844,370 @@ fn rejects_unknown_codec_and_fragmented_or_malformed_voice() {
     assert!(parse_voice_packet(&header, &payload).is_none());
     assert!(parse_voice_packet(&header, &[]).is_none());
 }
+
+fn member_bridge(
+    generation: [u8; 16],
+    initial: Option<Vec<u8>>,
+) -> (
+    MemberSyncBridge,
+    watch::Sender<Option<Vec<u8>>>,
+    mpsc::Receiver<AuthenticatedMemberUpdate>,
+) {
+    let (latest_tx, latest) = watch::channel(initial);
+    let (incoming, receiver) = mpsc::channel(crate::member_bridge::MEMBER_UPDATE_QUEUE_CAPACITY);
+    (
+        MemberSyncBridge {
+            generation,
+            latest,
+            incoming,
+        },
+        latest_tx,
+        receiver,
+    )
+}
+
+async fn start_member_voice(
+    id: &str,
+    identity: &QuicIdentity,
+    peer: TrustedVoicePeer,
+    bridge: MemberSyncBridge,
+) -> VoiceSession {
+    let config = config();
+    let controls = AudioControls::new(&config.audio);
+    VoiceSession::start_with_controls_and_member_sync(
+        UdpAdapter::new(id),
+        id.into(),
+        identity,
+        vec![peer],
+        config,
+        controls,
+        Some(bridge),
+    )
+    .await
+    .unwrap()
+}
+
+fn member_hello(id: &str, capable: bool) -> SignalingMessage {
+    SignalingMessage::Hello {
+        peer_id: id.into(),
+        display_name: "not an authenticated identity".into(),
+        protocol_version: 1,
+        member_state_v2: capable,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_bridge_held_connector_does_not_block_decoder_shutdown() {
+    let identity = QuicIdentity::generate().unwrap();
+    let remote = QuicIdentity::generate().unwrap();
+    let mut voice = VoiceSession::start(
+        UdpAdapter::new("held-connector"),
+        "held-connector".into(),
+        &identity,
+        vec![trusted("synthetic-peer", &remote)],
+        config(),
+    )
+    .await
+    .unwrap();
+    let connector = voice.peer_connector().unwrap();
+    // Prove the blocking worker started: abort-before-start would hide the
+    // original deadlock. Then leave its receive queue idle with video_tx held.
+    let frame = SyntheticCapturer::new(16, 16)
+        .unwrap()
+        .capture_frame()
+        .unwrap();
+    let packets = VideoPacketizer::new(VIDEO_MEDIA_STREAM_ID as u8)
+        .packetize(&LanVoxScreenCodec::new().encode(&frame, true).unwrap())
+        .unwrap();
+    for packet in packets {
+        connector
+            .media
+            .video_tx
+            .try_send(InboundVideo {
+                peer_id: "synthetic-peer".into(),
+                packet,
+                finished: Arc::new(AtomicBool::new(false)),
+            })
+            .unwrap_or_else(|_| panic!("bounded test frame fits receive queue"));
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while voice.remote_video_preview("synthetic-peer").is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("decoder is running before stop");
+    tokio::time::timeout(Duration::from_secs(2), voice.stop())
+        .await
+        .expect("held sender cannot keep the decoder receive wait alive");
+    assert!(
+        connector.media.video_tx.is_closed(),
+        "stop joined the decoder and dropped its receiver"
+    );
+    assert!(voice.remote_video_preview("synthetic-peer").is_none());
+    assert!(matches!(
+        connector
+            .connect_peer("any", voice.local_addr().unwrap())
+            .await,
+        Err(VoiceSessionError::Stopped)
+    ));
+    // Connector remains alive throughout stop and the worker-closed assertion.
+    drop(connector);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_bridge_real_quic_sends_initial_and_latest_and_retires_old_pin() {
+    let aid = QuicIdentity::generate().unwrap();
+    let bid = QuicIdentity::generate().unwrap();
+    let (abridge, atx, mut arx) = member_bridge([1; 16], Some(vec![1, 2]));
+    let (bbridge, _btx, mut brx) = member_bridge([2; 16], Some(vec![3, 4]));
+    let mut a = start_member_voice("a", &aid, trusted("b", &bid), abridge).await;
+    let mut b = start_member_voice("b", &bid, trusted("a", &aid), bbridge).await;
+    // First choose the nonpreferred direction, then replace it below with the
+    // deterministic winning direction. Old queued events must not survive.
+    b.connect_peer("a", a.local_addr().unwrap()).await.unwrap();
+    wait_connected(&a, &b).await;
+    let from_a = tokio::time::timeout(Duration::from_secs(3), brx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let from_b = tokio::time::timeout(Duration::from_secs(3), arx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (from_a.peer_id.as_str(), from_a.fingerprint, &from_a.packet),
+        ("a", aid.fingerprint(), &vec![1, 2])
+    );
+    assert_eq!(from_a.generation, [2; 16]);
+    assert!(from_a.is_current([2; 16]));
+    assert_eq!(from_b.packet, vec![3, 4]);
+    let old_sender = b.connections.lock().unwrap()["a"]
+        .member_sender
+        .abort_handle();
+    a.connect_peer("b", b.local_addr().unwrap()).await.unwrap();
+    let replacement = tokio::time::timeout(Duration::from_secs(3), brx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let reverse_replacement = tokio::time::timeout(Duration::from_secs(3), arx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!from_a.is_current([2; 16]) && !from_b.is_current([1; 16]));
+    assert!(replacement.is_current([2; 16]) && reverse_replacement.is_current([1; 16]));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !old_sender.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    atx.send_replace(Some(vec![7; MEMBER_PACKET_LIMIT]));
+    let latest = tokio::time::timeout(Duration::from_secs(3), brx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.packet, vec![7; MEMBER_PACKET_LIMIT]);
+    let sender_abort = b.connections.lock().unwrap()["a"]
+        .member_sender
+        .abort_handle();
+    b.retire_member_connection("a");
+    assert!(!replacement.is_current([2; 16]) && !latest.is_current([2; 16]));
+    assert!(b.connected_peers().is_empty());
+    assert!(b.list_remote_video_peers().is_empty());
+    assert!(matches!(
+        b.connect_peer("a", a.local_addr().unwrap()).await,
+        Err(VoiceSessionError::Trust(_))
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sender_abort.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The immutable endpoint may complete TLS again, but the retired allowlist
+    // entry cannot register another worker or revive the queued old event.
+    a.disconnect_peer("b");
+    // Closing immediately after accepting TLS can race setup completion on a.
+    let _ = a.connect_peer("b", b.local_addr().unwrap()).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !a.connected_peers().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(b.connected_peers().is_empty());
+    assert!(!from_a.is_current([2; 16]));
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_bridge_legacy_no_hello_and_false_capability_preserve_media_without_new_enum() {
+    for advertised in [None, Some(false)] {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let (bridge, _tx, mut rx) = member_bridge([1; 16], Some(vec![42]));
+        let mut a = start_member_voice("a", &aid, trusted("b", &bid), bridge).await;
+        let endpoint = QuicMediaEndpoint::bind_udp(
+            "127.0.0.1:0".parse().unwrap(),
+            &bid,
+            vec![aid.fingerprint()],
+        )
+        .await
+        .unwrap();
+        let raw = endpoint.connect(a.local_addr().unwrap()).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), raw.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            SignalingMessage::Hello {
+                member_state_v2: true,
+                protocol_version: 1,
+                ..
+            }
+        ));
+        if let Some(capable) = advertised {
+            raw.send_control(member_hello("b", capable)).await.unwrap();
+        }
+        raw.send_control(SignalingMessage::MemberStateUpdateV2(vec![9]))
+            .await
+            .unwrap();
+        // Send a real voice datagram with no member-state capability. QUIC pin
+        // authentication remains sufficient for the existing media path.
+        let mut payload = vec![0; CodecKind::ImaAdpcm.payload_len() + 1];
+        payload[0] = CodecKind::ImaAdpcm as u8;
+        raw.enqueue_media(
+            MediaPacketHeader {
+                version: MEDIA_PROTO_VERSION,
+                packet_type: MediaPacketType::Voice,
+                flags: MediaFlags::new(MediaFlags::END_OF_FRAME),
+                stream_id: VOICE_STREAM_ID,
+                packet_seq: 1,
+                frame_id: 1,
+                timestamp: 960,
+                frag_index: 0,
+                frag_count: 1,
+                payload_len: payload.len() as u16,
+            },
+            Bytes::from(payload),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while a
+                .telemetry()
+                .peers
+                .get("b")
+                .is_none_or(|peer| peer.jitter.received == 0)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("legacy media remains active");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), raw.recv_control())
+                .await
+                .is_err(),
+            "no V2 enum sent to an unadvertised peer"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "unadvertised state was not forwarded"
+        );
+        raw.close();
+        a.stop().await;
+        endpoint.close();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_bridge_checks_capability_size_identity_and_invalidates_queued_events_on_exit() {
+    let aid = QuicIdentity::generate().unwrap();
+    let bid = QuicIdentity::generate().unwrap();
+    let (bridge, _tx, mut rx) = member_bridge([5; 16], Some(vec![6]));
+    let mut a = start_member_voice("a", &aid, trusted("b", &bid), bridge).await;
+    let endpoint = QuicMediaEndpoint::bind_udp(
+        "127.0.0.1:0".parse().unwrap(),
+        &bid,
+        vec![aid.fingerprint()],
+    )
+    .await
+    .unwrap();
+    let raw = endpoint.connect(a.local_addr().unwrap()).await.unwrap();
+    let _hello = tokio::time::timeout(Duration::from_secs(3), raw.recv_control())
+        .await
+        .unwrap()
+        .unwrap();
+    raw.send_control(member_hello("b", true)).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), raw.recv_control())
+            .await
+            .unwrap()
+            .unwrap(),
+        SignalingMessage::MemberStateUpdateV2(vec![6])
+    );
+    raw.send_control(SignalingMessage::MemberStateUpdateV2(vec![
+        0;
+        MEMBER_PACKET_LIMIT
+            + 1
+    ]))
+    .await
+    .unwrap();
+    raw.send_control(SignalingMessage::MemberStateUpdateV2(
+        vec![1; MEMBER_PACKET_LIMIT],
+    ))
+    .await
+    .unwrap();
+    let accepted = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.packet.len(), MEMBER_PACKET_LIMIT);
+    assert_eq!(accepted.peer_id, "b");
+    assert_eq!(accepted.fingerprint, bid.fingerprint());
+    assert!(rx.try_recv().is_err());
+    // An unconsumed room queue must stay bounded and must not block the
+    // connection receiver from processing a later shutdown-causing control.
+    for _ in 0..crate::member_bridge::MEMBER_UPDATE_QUEUE_CAPACITY + 32 {
+        raw.send_control(SignalingMessage::MemberStateUpdateV2(vec![8]))
+            .await
+            .unwrap();
+    }
+    raw.send_control(member_hello("b", false)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while accepted.is_current([5; 16]) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("contradictory Hello closes connection and invalidates queued state");
+    assert_eq!(rx.len(), crate::member_bridge::MEMBER_UPDATE_QUEUE_CAPACITY);
+    while let Ok(queued) = rx.try_recv() {
+        assert!(!queued.is_current([5; 16]));
+    }
+    // A new authenticated TLS connection still cannot self-assert another peer.
+    a.disconnect_peer("b");
+    let other = endpoint.connect(a.local_addr().unwrap()).await.unwrap();
+    let _hello = tokio::time::timeout(Duration::from_secs(3), other.recv_control())
+        .await
+        .unwrap()
+        .unwrap();
+    other
+        .send_control(member_hello("forged-peer", true))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), other.recv_control())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+    a.stop().await;
+    endpoint.close();
+}

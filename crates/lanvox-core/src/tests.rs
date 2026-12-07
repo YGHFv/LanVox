@@ -1191,7 +1191,7 @@ async fn real_easy_tier_rooms_preserve_session_when_incompatible_docker_switch_i
 
 // A real localhost UDP transport with isolated ephemeral OS ports and explicit
 // logical overlay identities. It never opens audio or depends on host adapters.
-type PresenceTestRoutes = Arc<RwLock<BTreeMap<std::net::IpAddr, std::net::SocketAddr>>>;
+type PresenceTestRoutes = Arc<RwLock<BTreeMap<std::net::SocketAddr, std::net::SocketAddr>>>;
 
 struct PresenceTestSocket {
     socket: tokio::net::UdpSocket,
@@ -1223,21 +1223,26 @@ impl AsyncDatagramSocket for PresenceTestSocket {
             .routes
             .read()
             .unwrap()
-            .get(&target.ip())
+            .get(&target)
             .copied()
             .ok_or(NetError::NotConnected)?;
         Ok(self.socket.send_to(bytes, physical).await?)
     }
     async fn recv_from(&self, bytes: &mut [u8]) -> Result<(usize, std::net::SocketAddr), NetError> {
-        let (length, physical) = self.socket.recv_from(bytes).await?;
-        let logical_ip = self
-            .routes
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|(ip, address)| (*address == physical).then_some(*ip))
-            .ok_or(NetError::NotConnected)?;
-        Ok((length, std::net::SocketAddr::new(logical_ip, 19444)))
+        loop {
+            let (length, physical) = self.socket.recv_from(bytes).await?;
+            let logical = self
+                .routes
+                .read()
+                .unwrap()
+                .iter()
+                .find_map(|(logical, address)| (*address == physical).then_some(*logical));
+            if let Some(logical) = logical {
+                return Ok((length, logical));
+            }
+            // Delayed packets from a retired physical socket do not describe
+            // the replacement logical connection and are discarded.
+        }
     }
 }
 
@@ -1247,15 +1252,16 @@ struct PresenceTestAdapter {
     peers: RwLock<Vec<PeerNodeInfo>>,
     events: broadcast::Sender<PeerTopologyEvent>,
     connected: AtomicBool,
+    allow_media: AtomicBool,
 }
 impl PresenceTestAdapter {
     async fn new(id: &str, octet: u8, routes: PresenceTestRoutes) -> Arc<Self> {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let ip: std::net::IpAddr = std::net::Ipv4Addr::new(10, 90, 0, octet).into();
-        routes
-            .write()
-            .unwrap()
-            .insert(ip, socket.local_addr().unwrap());
+        routes.write().unwrap().insert(
+            std::net::SocketAddr::new(ip, 19444),
+            socket.local_addr().unwrap(),
+        );
         let (events, _) = broadcast::channel(32);
         Arc::new(Self {
             endpoint: LocalEndpoint {
@@ -1276,6 +1282,7 @@ impl PresenceTestAdapter {
             peers: RwLock::new(vec![]),
             events,
             connected: AtomicBool::new(false),
+            allow_media: AtomicBool::new(false),
         })
     }
     fn peer(&self) -> PeerNodeInfo {
@@ -1330,11 +1337,27 @@ impl NetworkAdapter for PresenceTestAdapter {
         &self,
         port: u16,
     ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
-        assert_eq!(
-            port, 19444,
+        if port == 19444 {
+            return Ok(self.socket.clone());
+        }
+        assert!(
+            port == 19443 && self.allow_media.load(Ordering::Relaxed),
             "presence-only test must never create a media socket"
         );
-        Ok(self.socket.clone())
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        self.socket
+            .routes
+            .write()
+            .unwrap()
+            .insert(self.endpoint.virtual_addr, socket.local_addr()?);
+        Ok(Arc::new(PresenceTestSocket {
+            socket,
+            logical: self.endpoint.virtual_addr,
+            routes: self.socket.routes.clone(),
+            block_v2: AtomicBool::new(false),
+            drop_next_state: AtomicBool::new(false),
+            dropped: AtomicUsize::new(0),
+        }))
     }
 }
 async fn observe_presence(engine: &LanVoxEngine, condition: impl Fn(&RoomSnapshot) -> bool) {
@@ -1671,4 +1694,314 @@ async fn measured_link_metrics_and_local_dsp_never_advance_member_owned_revision
         original + 1
     );
     engine.leave_room().await.unwrap();
+}
+
+async fn observe_engine_voice_pair(a: &LanVoxEngine, b: &LanVoxEngine) {
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let began = Instant::now();
+    let mut reported = false;
+    loop {
+        let a_ready = a
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .is_some_and(|voice| !voice.connected_peers().is_empty());
+        let b_ready = b
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .is_some_and(|voice| !voice.connected_peers().is_empty());
+        if a_ready && b_ready {
+            return;
+        }
+        if !reported && began.elapsed() > Duration::from_secs(3) {
+            reported = true;
+            eprintln!("voice pair pending: a={a_ready} b={b_ready}");
+            for engine in [a, b] {
+                for log in engine.snapshot().logs.iter().rev().take(8) {
+                    eprintln!("{}", log.message);
+                }
+            }
+        }
+        tick.tick().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn room_member_state_crosses_real_quic_and_retires_old_member_sessions() {
+    use crate::member_bridge::AuthenticatedMemberUpdate;
+    use crate::member_sync::MemberSync;
+    use lanvox_proto::{LocalMemberState, MemberIdentity};
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let a = PresenceTestAdapter::new("alice", 1, routes.clone()).await;
+    let b = PresenceTestAdapter::new("bob", 2, routes).await;
+    a.allow_media.store(true, Ordering::Relaxed);
+    b.allow_media.store(true, Ordering::Relaxed);
+    a.add(b.peer());
+    b.add(a.peer());
+    let alice = Arc::new(LanVoxEngine::new(a.clone(), EngineConfig::default()));
+    let bob = Arc::new(LanVoxEngine::new(b.clone(), EngineConfig::default()));
+    let aa = alice.clone();
+    let bb = bob.clone();
+    let mut body = tokio::spawn(async move {
+        let began = Instant::now();
+        eprintln!("member QUIC stage: join {:?}", began.elapsed());
+        let ticket = aa
+            .create_room(
+                "quic state".into(),
+                NetworkMode::Tailscale,
+                "Alice".into(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        bb.join_room_uri(&ticket.to_uri().unwrap(), "Bob".into())
+            .await
+            .unwrap();
+        aa.start_room_presence().await.unwrap();
+        bb.start_room_presence().await.unwrap();
+        for (engine, peer_id) in [(&aa, "bob"), (&bb, "alice")] {
+            observe_presence(engine, |snapshot| {
+                snapshot.member_sync_status.get(peer_id) == Some(&MemberSyncStatus::Fresh)
+            })
+            .await;
+        }
+        eprintln!(
+            "member QUIC stage: UDP confirmed; starting media {:?}",
+            began.elapsed()
+        );
+        for engine in [&aa, &bb] {
+            engine
+                .start_room_voice(VoiceSessionConfig::default())
+                .await
+                .unwrap();
+        }
+        observe_engine_voice_pair(&aa, &bb).await;
+        eprintln!(
+            "member QUIC stage: initial media connected {:?}",
+            began.elapsed()
+        );
+        // Once UDP challenge has established membership, deny all v2 UDP traffic.
+        // Legacy pin discovery remains available; any new state must use QUIC.
+        a.socket.block_v2.store(true, Ordering::Relaxed);
+        b.socket.block_v2.store(true, Ordering::Relaxed);
+        aa.update_audio_state(true, true, NoiseSuppressionMode::Off);
+        timeout(
+            Duration::from_millis(500),
+            observe_presence(&bb, |snapshot| {
+                let member = &snapshot.room_state.members["alice"];
+                member.is_muted && member.is_deafened && member.state_version == 2
+            }),
+        )
+        .await
+        .expect("local QUIC state converges without UDP state");
+        bb.update_audio_state(true, false, NoiseSuppressionMode::Off);
+        timeout(
+            Duration::from_millis(500),
+            observe_presence(&aa, |snapshot| snapshot.room_state.members["bob"].is_muted),
+        )
+        .await
+        .expect("local QUIC state is bidirectional");
+        assert!(a.socket.dropped.load(Ordering::Relaxed) > 0);
+        // Even a correctly room-signed fresh packet cannot bypass TLS/room/lease
+        // binding by being put into the bounded bridge with the wrong context.
+        let (alice_identity, generation) = {
+            let room = aa.session.lock().await;
+            let room = room.as_ref().unwrap();
+            (
+                MemberIdentity {
+                    peer_id: "alice".into(),
+                    session_id: room.member_session_id,
+                    fingerprint: room.presence_identity.fingerprint(),
+                },
+                room.generation,
+            )
+        };
+        let mut forged = MemberSync::new(
+            &ticket,
+            alice_identity.clone(),
+            LocalMemberState {
+                display_name: "Injected".into(),
+                is_muted: true,
+                is_deafened: true,
+                active_stream: None,
+            },
+        )
+        .unwrap();
+        forged
+            .update_local_at_revision(
+                LocalMemberState {
+                    display_name: "Injected".into(),
+                    is_muted: true,
+                    is_deafened: true,
+                    active_stream: None,
+                },
+                999,
+            )
+            .unwrap();
+        let mut packet = Vec::new();
+        for _ in 0..100 {
+            packet = forged.full_state(now_ms()).unwrap();
+        }
+        let bridge = bb
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .member_bridge
+            .clone()
+            .unwrap();
+        for (peer_id, fingerprint, event_generation, finished) in [
+            ("alice", [0; 32], bridge.generation, false),
+            (
+                "unknown",
+                alice_identity.fingerprint,
+                bridge.generation,
+                false,
+            ),
+            ("alice", alice_identity.fingerprint, [0; 16], false),
+            ("alice", alice_identity.fingerprint, bridge.generation, true),
+        ] {
+            bridge
+                .incoming
+                .send(AuthenticatedMemberUpdate {
+                    generation: event_generation,
+                    peer_id: peer_id.into(),
+                    fingerprint,
+                    packet: packet.clone(),
+                    finished: Arc::new(AtomicBool::new(finished)),
+                })
+                .await
+                .unwrap();
+        }
+        aa.update_audio_state(false, false, NoiseSuppressionMode::Off);
+        timeout(
+            Duration::from_millis(500),
+            observe_presence(&bb, |snapshot| {
+                let member = &snapshot.room_state.members["alice"];
+                member.display_name == "Alice"
+                    && !member.is_muted
+                    && !member.is_deafened
+                    && member.state_version == 3
+            }),
+        )
+        .await
+        .expect("invalid bridge contexts cannot advance remote revision");
+        eprintln!(
+            "member QUIC stage: bridge authentication passed; rejoining Bob {:?}",
+            began.elapsed()
+        );
+        assert_eq!(
+            aa.session.lock().await.as_ref().unwrap().generation,
+            generation
+        );
+        let old_connector = aa
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .voice
+            .as_ref()
+            .unwrap()
+            .peer_connector()
+            .unwrap();
+        let old_bob_fingerprint = bb
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .presence_identity
+            .fingerprint();
+        a.socket.block_v2.store(false, Ordering::Relaxed);
+        b.socket.block_v2.store(false, Ordering::Relaxed);
+        bb.leave_room().await.unwrap();
+        bb.join_room_uri(&ticket.to_uri().unwrap(), "New Bob".into())
+            .await
+            .unwrap();
+        bb.start_room_voice(VoiceSessionConfig::default())
+            .await
+            .unwrap();
+        eprintln!(
+            "member QUIC stage: Bob rejoined; awaiting new session {:?}",
+            began.elapsed()
+        );
+        observe_presence(&aa, |snapshot| {
+            snapshot.room_state.members["bob"].display_name == "New Bob"
+        })
+        .await;
+        eprintln!(
+            "member QUIC stage: new session accepted {:?}",
+            began.elapsed()
+        );
+        assert_ne!(
+            bb.session
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .presence_identity
+                .fingerprint(),
+            old_bob_fingerprint
+        );
+        eprintln!(
+            "member QUIC stage: replacement identity read {:?}",
+            began.elapsed()
+        );
+        assert!(timeout(
+            Duration::from_millis(500),
+            old_connector.connect_peer("bob", b.endpoint.virtual_addr)
+        )
+        .await
+        .expect("retired dial must fail promptly")
+        .is_err());
+        eprintln!("member QUIC stage: old dial rejected {:?}", began.elapsed());
+        observe_engine_voice_pair(&aa, &bb).await;
+        eprintln!(
+            "member QUIC stage: replacement media connected {:?}",
+            began.elapsed()
+        );
+        a.socket.block_v2.store(true, Ordering::Relaxed);
+        b.socket.block_v2.store(true, Ordering::Relaxed);
+        bb.update_audio_state(false, true, NoiseSuppressionMode::Off);
+        timeout(
+            Duration::from_millis(500),
+            observe_presence(&aa, |snapshot| {
+                let member = &snapshot.room_state.members["bob"];
+                member.display_name == "New Bob" && member.is_deafened
+            }),
+        )
+        .await
+        .expect("replacement member QUIC resumes with its confirmed pin");
+    });
+    let result = timeout(Duration::from_secs(15), &mut body).await;
+    if result.is_err() {
+        body.abort();
+        let _ = body.await;
+    }
+    let mut cleaned_up = true;
+    for engine in [&alice, &bob] {
+        cleaned_up &= matches!(
+            timeout(Duration::from_secs(4), engine.leave_room()).await,
+            Ok(Ok(()))
+        );
+    }
+    assert!(
+        cleaned_up,
+        "both rooms must shut down within their cleanup budget"
+    );
+    assert!(alice.session.lock().await.is_none() && bob.session.lock().await.is_none());
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "real QUIC member state body failed: {result:?}"
+    );
 }

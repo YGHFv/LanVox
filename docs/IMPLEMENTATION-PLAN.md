@@ -66,7 +66,7 @@
 
 第一阶段源码提交 `c9276f2ada24c6dd82653b1599f52cc2756933b1` 已普通推送至 `origin/main`，远端 HEAD 核对一致。共 66 个源码、测试、锁文件及文档文件；源码副本、二进制差异补丁、SHA256 清单与验证日志仅归档到本地 `.packaging/archives/20261208-ipv6-viewer-preferences/`。该次提交不包含构建产物、截图、参考仓库或运行配置。
 
-## 成员状态同步阶段 1、2（已实现并通过本机门槛，归档中）
+## 成员状态同步阶段 1、2（已归档并普通推送 `f7f8184`）
 
 已接通纯协议与认证状态机、无媒体 UDP 成员同步及客户端状态展示。停止媒体保留 presence；同次入房身份和 session 稳定，重新入房换代。昵称和音频开关属于发送者，RTT/路由与本地 DSP 不推进远端成员版本。DTO 使用 `member_sync_status`（unknown/fresh/stale）及可空的 `is_muted`、`is_deafened`、`screen_sharing`；仅已确认且未过期状态导出布尔值。QUIC 状态发送、采集首帧发布与视频流代隔离仍未实现，不能据本阶段把共享生命周期标为完成。
 
@@ -82,9 +82,29 @@
 
 本阶段首次精确长度断言计算多加 100 字节，修正为逐字段计算后 codec 不变、边界测试通过。窄屏检查复现长名称溢出并调整成员卡片布局；正式回归随后发现按钮显示“65%”时无完整无障碍名称，补显式 aria-label 后全量通过。日志保留失败与修复证据，不把首次失败隐藏为始终通过。真机跨运营商、Android 权限与后台矩阵仍未验收。
 
+## 成员状态同步阶段 3（本机门槛通过，归档中）
+
+同一个已签名 State 同时供 UDP 与 QUIC 使用；UDP 挑战仍是新成员会话的唯一安装入口，QUIC 只接受已确认身份、session 和证书 pin。Hello 显式能力协商保留旧协议版本，实际 CBOR 新旧兼容测试通过。每连接只有一个 watch 发送任务，接收队列容量 128，满时丢弃中间状态，不阻塞控制流；旧连接或房间代失效时拒绝排队事件。500 ms 是控制队列入队超时与本机收敛测试目标，不是网络送达承诺。
+
+新成员代确认后退休旧连接，并阻断旧 allowlist 上的再次注册；已确认指纹过滤旧媒体通告，避免重建时恢复旧 pin。真实 QUIC 房间测试阻断 v2 UDP 后验证双向 mute/deafen、非法来源/指纹/房间代/连接 token 拒绝、Bob 重入换 pin、旧 connector 立即拒绝和新连接恢复。无声卡，不改防火墙。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 协议 | `cargo test -p lanvox-proto --locked`：6 项通过；`member-quic-proto.log` |
+| 传输 | `cargo test -p lanvox-transport quic --locked -- --test-threads=1`：5 项通过，含真实 IPv4/IPv6、EasyTier no-TUN QUIC、双端证书 pin 拒绝、媒体优先级与恢复；`member-quic-transport.log` |
+| 核心 | `cargo test -p lanvox-core --locked -- --test-threads=1`：63 项通过；`member-quic-core-gate.log`。之后强化队列饱和与 lint 写法，4 项桥接定向回归通过；`member-quic-pressure.log` |
+| 桥接与退出 | 四项真实 QUIC / worker 回归验证初始与最新快照、连接替换 token、无 Hello / false 能力旧端媒体、超限报文、矛盾 Hello / 伪身份、128 容量饱和后继续处理控制、持有 connector 时 2 秒内停机；包含于上述记录 |
+| 桌面 | 独立 Tauri 工作区 35 测试通过，严格 all-targets Clippy 通过；`member-quic-desktop.log`、`member-quic-desktop-clippy.log` |
+| 严格 lint / 格式 | 根工作区 all-targets Clippy、两个工作区 fmt 和 diff-check 通过；`member-quic-clippy-final.log` |
+| Android | 最终 ARM64 Tauri Rust `cargo check --locked` 通过；`member-quic-android.log`。Kotlin、前端、Go helper 本阶段未修改，沿用前阶段证据，未安装 APK |
+
+集中测试首先复现真实停机死锁：保留的旧 connector 仍持有视频发送端，运行中的 blocking decoder 不会因 abort 或其余 sender 释放而退出。修复为独立 Notify 唤醒，仍保持单个 blocking worker 与 256 容量媒体队列；真实房间用例在原 15 秒上限内通过。另保留实际已安装媒体记录，以身份变更标记触发重建，防新 pin 暂缺时跳过旧实例清理。新增停机回归首次使用空信任列表被现有 TLS guard 拒绝，补真实远端 pin 后通过；首轮严格 lint 的布尔表达式已按建议简化。失败与修复日志保留，不增加时限掩盖缺陷。
+
+本阶段源代码、补丁、SHA256 清单及日志归档到本地 `.packaging/archives/20261208-member-quic/`，仅经审查的源码、测试与文档进入提交。共享首帧发布、错误/停止回调、流代及旧视频队列门禁属于下一阶段。
+
 ## 后续实施队列（未完成）
 
-1. **成员状态同步闭环**：按独立设计接通 mute/deafen/shared stream，认证来源、会话代和本机观测与远端版本分开；兼容无麦克风 presence，补晚加入/乱序/伪造/重连/断开测试。
+1. **共享流生命周期闭环**：成员 mute/deafen、无媒体 presence 和 QUIC 状态路径已接通；下一阶段按独立设计接通实际首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，验证旧帧不能在停止后恢复画面。
 2. **Docker 媒体协议接通**：选择一致的认证 QUIC 或 LVSF 端到端协议，真正消费 SFU pin；完成客户端—服务端媒体集成后再开放纯 Docker 和自动回落。
 3. **实际拓扑与带宽反馈**：推荐与已选路径分离，实施 SuperNode/SFU 发送转发、断线回退、GCC 反馈入编码/采集；当前安全码率 setter 及跳帧回归不等于 GCC 闭环。
 4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。
