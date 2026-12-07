@@ -122,12 +122,31 @@ export class DockerApiError extends Error {
   }
 }
 
+export type MemberSyncStatus = "unknown" | "fresh" | "stale";
+
 export interface PeerNodeInfo {
   display_name?: string | null;
   peer_id: string;
   virtual_addr: string;
   is_direct_p2p: boolean;
   rtt_ms: number;
+  /** Optional for old DTOs. Missing state is never a confirmed false. */
+  member_sync_status?: MemberSyncStatus;
+  is_muted?: boolean | null;
+  is_deafened?: boolean | null;
+  /** Peer declaration only; actual decoded frames are reported separately. */
+  screen_sharing?: boolean | null;
+}
+
+export function normalizePeerMemberState(peer: PeerNodeInfo): PeerNodeInfo {
+  const status = peer.member_sync_status === "fresh" || peer.member_sync_status === "stale"
+    ? peer.member_sync_status : "unknown";
+  const confirmed = (value: unknown) => status === "fresh" && typeof value === "boolean" ? value : null;
+  return {
+    ...peer, member_sync_status: status,
+    is_muted: confirmed(peer.is_muted), is_deafened: confirmed(peer.is_deafened),
+    screen_sharing: confirmed(peer.screen_sharing),
+  };
 }
 
 export interface EngineLogEntry {

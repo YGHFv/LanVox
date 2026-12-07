@@ -5,8 +5,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lanvox_core::{
-    AudioDeviceInfo, AudioTelemetry, LanVoxEngine, MediaTopology, NoiseSuppressionMode,
-    RoomSnapshot, VideoPacket,
+    AudioDeviceInfo, AudioTelemetry, LanVoxEngine, MediaTopology, MemberSyncStatus,
+    NoiseSuppressionMode, RoomSnapshot, VideoPacket,
 };
 use lanvox_net::TunnelPrivilegeMode;
 use lanvox_proto::NetworkMode;
@@ -25,6 +25,33 @@ pub struct PeerNodeDto {
     pub virtual_addr: String,
     pub is_direct_p2p: bool,
     pub rtt_ms: f32,
+    pub member_sync_status: MemberSyncStatus,
+    pub is_muted: Option<bool>,
+    pub is_deafened: Option<bool>,
+    /// Authenticated sender declaration; actual received frames are separate.
+    pub screen_sharing: Option<bool>,
+}
+
+fn peer_member_state(
+    snapshot: &RoomSnapshot,
+    peer_id: &str,
+) -> (MemberSyncStatus, Option<bool>, Option<bool>, Option<bool>) {
+    let status = snapshot
+        .member_sync_status
+        .get(peer_id)
+        .copied()
+        .unwrap_or(MemberSyncStatus::Unknown);
+    let member = snapshot
+        .room_state
+        .members
+        .get(peer_id)
+        .filter(|_| status == MemberSyncStatus::Fresh);
+    (
+        status,
+        member.map(|m| m.is_muted),
+        member.map(|m| m.is_deafened),
+        member.map(|m| m.active_stream.is_some()),
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +104,12 @@ impl From<RoomSnapshot> for RoomSnapshotDto {
             MediaTopology::DockerSfu { .. } => "DockerSfu".to_string(),
         };
 
+        let peer_members: std::collections::BTreeMap<_, _> = s
+            .peers
+            .iter()
+            .map(|peer| (peer.peer_id.clone(), peer_member_state(&s, &peer.peer_id)))
+            .collect();
+
         Self {
             connected: s.local_endpoint.is_some(),
             room_name: s.ticket.as_ref().map(|t| t.room_name.clone()),
@@ -98,17 +131,27 @@ impl From<RoomSnapshot> for RoomSnapshotDto {
             peers: s
                 .peers
                 .into_iter()
-                .map(|p| PeerNodeDto {
-                    display_name: s
-                        .room_state
-                        .members
+                .map(|p| {
+                    let (member_sync_status, is_muted, is_deafened, screen_sharing) = peer_members
                         .get(&p.peer_id)
-                        .map(|m| m.display_name.clone())
-                        .filter(|name| name != &p.peer_id),
-                    peer_id: p.peer_id,
-                    virtual_addr: p.virtual_addr.to_string(),
-                    is_direct_p2p: p.is_direct_p2p,
-                    rtt_ms: p.rtt_ms,
+                        .copied()
+                        .unwrap_or((MemberSyncStatus::Unknown, None, None, None));
+                    PeerNodeDto {
+                        display_name: s
+                            .room_state
+                            .members
+                            .get(&p.peer_id)
+                            .map(|m| m.display_name.clone())
+                            .filter(|name| name != &p.peer_id),
+                        peer_id: p.peer_id,
+                        virtual_addr: p.virtual_addr.to_string(),
+                        is_direct_p2p: p.is_direct_p2p,
+                        rtt_ms: p.rtt_ms,
+                        member_sync_status,
+                        is_muted,
+                        is_deafened,
+                        screen_sharing,
+                    }
                 })
                 .collect(),
             muted: s.audio.muted,
@@ -2223,6 +2266,71 @@ mod tests {
                 "missing connect source: {source}"
             );
         }
+    }
+
+    #[test]
+    fn peer_dto_only_exports_fresh_authenticated_member_flags() {
+        let mut snapshot = LanVoxEngine::default().snapshot();
+        let peer_id = "test-peer";
+        snapshot.peers.push(lanvox_net::PeerNodeInfo {
+            peer_id: peer_id.into(),
+            virtual_addr: "127.0.0.1:19443".parse().unwrap(),
+            is_direct_p2p: true,
+            rtt_ms: 12.0,
+            route_cost: 1,
+            next_hop_peer_id: None,
+        });
+        snapshot.room_state.members.insert(
+            peer_id.into(),
+            lanvox_proto::PeerMemberState {
+                peer_id: peer_id.into(),
+                display_name: "Test member".into(),
+                is_muted: true,
+                is_deafened: false,
+                is_speaking: false,
+                active_stream: Some(lanvox_proto::StreamMetadata {
+                    stream_id: 2,
+                    codec: "h264".into(),
+                    width: 640,
+                    height: 360,
+                    fps: 30,
+                    max_bitrate_kbps: 1200,
+                    has_game_audio: false,
+                }),
+                metrics: lanvox_proto::PeerLinkMetrics::default(),
+                state_version: 7,
+            },
+        );
+        for status in [
+            None,
+            Some(MemberSyncStatus::Unknown),
+            Some(MemberSyncStatus::Stale),
+            Some(MemberSyncStatus::Fresh),
+        ] {
+            snapshot.member_sync_status.clear();
+            if let Some(status) = status {
+                snapshot.member_sync_status.insert(peer_id.into(), status);
+            }
+            let dto = RoomSnapshotDto::from(snapshot.clone());
+            let json = serde_json::to_value(&dto.peers[0]).unwrap();
+            if status == Some(MemberSyncStatus::Fresh) {
+                assert_eq!(json["member_sync_status"], "fresh");
+                assert_eq!(json["is_muted"], true);
+                assert_eq!(json["is_deafened"], false);
+                assert_eq!(json["screen_sharing"], true);
+            } else {
+                assert!(json["is_muted"].is_null());
+                assert!(json["is_deafened"].is_null());
+                assert!(json["screen_sharing"].is_null());
+            }
+        }
+        snapshot
+            .member_sync_status
+            .insert(peer_id.into(), MemberSyncStatus::Fresh);
+        snapshot.room_state.members.clear();
+        let dto = RoomSnapshotDto::from(snapshot);
+        assert!(dto.peers[0].is_muted.is_none());
+        assert!(dto.peers[0].screen_sharing.is_none());
     }
 
     #[test]

@@ -10,6 +10,7 @@ import {
   Eye,
   Mic,
   MicOff,
+  Headphones,
   Monitor,
   Play,
   Radio,
@@ -592,6 +593,7 @@ export function RoomStage() {
     pressPtt,
     volumes,
     setVolume,
+    remoteVideoPeers,
   } = useLanVoxStore();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
@@ -606,13 +608,21 @@ export function RoomStage() {
     : null;
 
   const participants = [
-    { id: snapshot.local_peer_id ?? "self", name: displayName, self: true, rtt: null as number | null, direct: true },
+    {
+      id: snapshot.local_peer_id ?? "self", name: displayName, self: true,
+      rtt: null as number | null, direct: true,
+      sync: "fresh" as const, muted: snapshot.muted, deafened: snapshot.deafened, sharing: null,
+    },
     ...snapshot.peers.map((peer) => ({
       id: peer.peer_id,
       name: peer.display_name || peerName(peer.peer_id),
       self: false,
       rtt: Math.round(peer.rtt_ms),
       direct: peer.is_direct_p2p,
+      sync: peer.member_sync_status ?? "unknown",
+      muted: peer.member_sync_status === "fresh" ? peer.is_muted : null,
+      deafened: peer.member_sync_status === "fresh" ? peer.is_deafened : null,
+      sharing: peer.member_sync_status === "fresh" ? peer.screen_sharing : null,
     })),
   ];
 
@@ -700,11 +710,12 @@ export function RoomStage() {
               const peerAudio = !p.self ? audioTelemetry.peers[p.id] : undefined;
               const isSpeaking = p.self
                 ? !snapshot.muted && (pttPressed || (audioTelemetry.running && audioTelemetry.microphone.speaking))
-                : Boolean(peerAudio && peerAudio.jitter.buffered_frames > 0);
+                : p.muted !== true && p.deafened !== true && Boolean(peerAudio && peerAudio.jitter.buffered_frames > 0);
+              const actualFrames = !p.self && remoteVideoPeers.find((peer) => peer.peer_id === p.id && peer.frames_decoded > 0);
               const peerVol = volumes[p.id] ?? 100;
               const volExpanded = !p.self && volPeerId === p.id;
               return (
-                <div className="participant-card-wrap" key={p.id}>
+                <div className="participant-card-wrap" key={p.id} role="group" aria-label={`成员 ${p.name}`}>
                   <div className={`participant-card ${p.self ? "is-self" : ""} ${isSpeaking ? "is-speaking" : ""}`}>
                     <span className={`avatar ${p.self ? "avatar-self" : ""} ${isSpeaking ? "is-speaking" : ""}`}>
                       {p.name.slice(0, 2).toUpperCase()}
@@ -723,19 +734,36 @@ export function RoomStage() {
                               peerAudio ? ` · JB ${peerAudio.jitter.current_depth_ms}ms` : ""
                             }`}
                       </small>
+                      {!p.self && <small aria-label="远端成员状态">
+                        {p.sync === "stale" ? "状态已过期" : p.sync === "unknown" ? "状态未知" : <>
+                          <span>状态已同步</span>{" · "}
+                          <span>{p.muted === true ? "麦克风已静音" : p.muted === false ? "麦克风已开启" : "麦克风状态未知"}</span>
+                          {" · "}<span>{p.deafened === true ? "已关闭接收声音" : p.deafened === false ? "接收声音已开启" : "接收声音状态未知"}</span>
+                          {p.sharing === true && <> · <span className="text-green" title="对方声明已开启共享；不证明已收到视频帧">声明共享中</span></>}
+                          {p.sharing !== true && <> · <span>{p.sharing === false ? "未声明共享" : "共享状态未知"}</span></>}
+                        </>}
+                      </small>}
+                      {!p.self && actualFrames && <small title="已由本机解码器收到画面；独立于对方状态声明，不代表此刻仍在持续推流">
+                        已收到画面 · 解码 {actualFrames.frames_decoded} 帧
+                      </small>}
                     </div>
                     {p.self ? (
                       snapshot.muted ? <MicOff size={14} className="text-danger" /> : <Mic size={14} className="text-green" />
                     ) : (
+                      <>
+                      {p.sync === "fresh" && p.muted === true && <MicOff size={14} className="text-danger" aria-label="对方麦克风已静音" />}
+                      {p.sync === "fresh" && p.deafened === true && <Headphones size={14} className="text-danger" aria-label="对方已关闭接收声音" />}
                       <button
                         type="button"
                         className={`participant-vol-btn ${volExpanded || peerVol !== 100 ? "is-active" : ""}`}
                         onClick={() => setVolPeerId((cur) => (cur === p.id ? null : p.id))}
                         title={`调节 ${p.name} 音量（当前 ${peerVol}%）`}
+                        aria-label={`调节 ${p.name} 音量（当前 ${peerVol}%）`}
                         aria-expanded={volExpanded}
                       >
                         {peerVol !== 100 ? <span className="mono">{peerVol}%</span> : <AudioLines size={14} />}
                       </button>
+                      </>
                     )}
                   </div>
                   {volExpanded && (
@@ -743,6 +771,7 @@ export function RoomStage() {
                       <Volume2 size={12} />
                       <input
                         type="range"
+                        aria-label={`本地收听 ${p.name} 的音量`}
                         min="0"
                         max="200"
                         step="5"

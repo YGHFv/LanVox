@@ -1,8 +1,8 @@
 # 成员状态实时同步补丁设计
 
-设计日期：2026-12-08。状态：**待实施、待验证**。本文只定义下一阶段补丁，不表示成员状态同步、手机联通或共享生命周期同步已经完成。当前阶段先完成既有改动的门槛验证、归档与源码提交，再实施本文各阶段。
+设计日期：2026-12-08。状态：**阶段 1、2 及其客户端展示通过本机门槛；阶段 3、4、7 待实现或设备验收**。前阶段源码提交 `c9276f2` 已普通推送。本阶段接通无媒体 UDP 成员同步与 unknown/fresh/stale 展示；不表示 QUIC 状态同步、手机联通或共享生命周期同步已经完成。实际命令、通过数量与失败修复记录见 `IMPLEMENTATION-PLAN.md`。
 
-## 现状与问题证据
+## 实施前的问题证据（保留为设计依据）
 
 | 文件 / 入口 | 当前行为 | 缺口 |
 | --- | --- | --- |
@@ -14,7 +14,7 @@
 | `apps/desktop/src-tauri/src/lib.rs` | 启停屏幕管线；PeerNodeDto 导出昵称与链路 | 不维护 core `active_stream`，DTO 缺远端 mute / deafen / share |
 | `apps/desktop/src/components/RoomStage.tsx` | 本机静音图标；远端说话依据接收音频队列推断 | 远端状态不能完整显示 |
 
-现有音频集成测试证明本机 mute / deafen 能控制实际编码和播放，不能据此认定对端成员徽标同步完成。`RoomState::merge_member_state` 的单元测试只验证数值 LWW，并未验证认证、会话更替和真实网络传播。
+设计前的音频集成测试只证明本机 mute / deafen 能控制编码和播放；`RoomState::merge_member_state` 单元测试只验证数值 LWW。阶段 1、2 另行补充实际 UDP 同步和认证状态机测试，后续实施记录据各自门槛填写；原问题表不应解读为新增补丁后的实时状态。
 
 ## 范围与实施选择
 
@@ -47,9 +47,11 @@
 
 签名采用 `HKDF-SHA256(room master_secret, salt=room_id, info="lanvox/member-state/v2")` 得到独立密钥。HMAC 输入使用固定域、固定字段顺序、大端整数和字符串长度前缀，不能依赖 JSON 字段顺序。`None` / `Some` 明确写入标签，所有可选字段都在 MAC 内。MAC 比较采用 HMAC 库恒时校验。
 
-UDP 19444 同时识别现有 `VoicePeerAnnouncement` 和独立的 v2 对象。v2 使用唯一的 `message_type` 字符串区分 `member_state_v2`、`member_challenge_v2`、`member_challenge_response_v2`，每种对象严格校验字段；保留原有 voice announcement 的格式、MAC 和发送周期。旧端不能把新对象误识别为旧对象，新端不能以 v2 解析失败为理由接受未签名的兼容对象。
+UDP 19444 同时识别现有 JSON `VoicePeerAnnouncement` 和独立的 v2 二进制报文。实施审查发现 JSON 数字数组与最大长度字段不能稳定满足 1200 字节上限，v2 改用固定 `LVMS` magic、版本 2、消息类型及字段长度前缀的规范二进制编码，不增加 CBOR 依赖。类型区分 state、challenge、response；类型和版本均纳入认证。保留原有 voice announcement 的格式、MAC 和发送周期。识别到 v2 magic 的畸形或未知版本报文直接拒绝，不退回旧 JSON 解析。codec 单独测试最大合法字段组合及尾部、截断、非法枚举拒绝。
 
 v2 UDP datagram 硬上限 1200 字节，超限在序列化后拒绝发送、接收前拒绝解析，避免扩大现有 2048 字节 presence 接收缓冲。名称最多 256 字节、codec 最多 32 字节，单路共享结构固定，不允许任意列表或扩展 JSON。未知或未升级成员继续有旧版昵称 / 语音发现；其新状态显示为“未知”，不能默认为已确认未静音。
+
+阶段 1 codec 的精确最大编码为 State 701 字节、Challenge 706 字节、Response 749 字节；测试保留逐项长度断言、完整往返、所有前缀截断和尾随字节拒绝。`protocol_version` 由包头携带，MAC 在 `MemberPacket` 外层，各消息体不重复保存这两项。
 
 第一份有效 v2 签名状态只表示候选能力，挑战成功后才置 `member_state_v2` 能力位。双方各自发送和确认自己的状态，不必等待对方先确认，避免握手循环依赖。已确认 v2 状态后，旧版昵称通告只继续提供媒体发现，不能覆盖较新的 v2 昵称；旧端则始终沿用原有昵称路径。
 
@@ -64,7 +66,7 @@ v2 UDP datagram 硬上限 1200 字节，超限在序列化后拒绝发送、接�
 新会话确认采用接收者挑战：
 
 1. 仅对当前 overlay peer 快照中存在且源地址匹配的发送者分配随机 32 字节 nonce。挑战绑定 room_id、发送者与接收者 peer/session、候选 fingerprint、目标 session_id，并使用独立 `lanvox/member-challenge/v2` 域签名。
-2. 对方返回完整绑定字段与 nonce 的签名响应。验证响应对应本地尚未消费且未过期的挑战，源地址 / peer / 会话仍匹配，再安装候选元组。有效响应消费 nonce；重复响应不再改变身份。
+2. 对方返回接收者 session、nonce 和本轮新生成的完整最新状态，并用 response 域签名；不重复编码两个最长 peer 字符串。本地待处理挑战保存完整身份绑定。验证响应对应本地尚未消费且未过期的挑战，源地址 / peer / 会话仍匹配，才安装响应中的新鲜状态与候选元组。有效响应消费 nonce；重复响应不再改变身份。仅回显 nonce 不能证明旧候选内容新鲜，不能直接安装先前缓存的候选状态。
 3. 待处理挑战每 peer 最多 1 个，总量最多 64，5 秒过期；同候选失败后退避到 30 秒，不向未知源回包，不因单个新 datagram 刷新 nonce 导致合法响应一直失效。
 4. 已确认元组只接受较大 sequence；较大 sequence + 相同 revision + 相同内容仅刷新在线新鲜度。相同 revision 但内容不同、较低 revision 或已退休 session 均拒绝。成员内容改变后才发布 RoomSnapshot。
 5. 确认新 session 后清旧 revision、共享及相关解码状态。退出 overlay 或房间切换时移除该 peer 状态和挑战。不得仅凭远端高版本号创建一个不存在的成员。
@@ -102,7 +104,7 @@ QUIC 接收还必须验证 envelope.peer_id 等于证书 pin 关联的连接 pee
 
 ## 拟修改文件与接口
 
-以下均是下一阶段拟修改清单，本设计提交不包含这些源码变更。
+以下是分阶段修改清单。阶段 1、2 先实施纯协议、状态机及无媒体 UDP 同步；QUIC、采集首帧和媒体代隔离分别由后续阶段完成。
 
 | 文件 | 拟实施职责 |
 | --- | --- |

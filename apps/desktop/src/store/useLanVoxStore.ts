@@ -25,6 +25,7 @@ import {
   type RemotePeerVideoStats,
   type RoomSnapshot,
   type VideoCapabilities,
+  normalizePeerMemberState,
 } from "../lib/lanvoxApi";
 
 import {
@@ -281,7 +282,9 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     void get().setAudio({ noiseSuppression: next.preferences.noiseSuppression });
   };
   const accept = (snapshot: RoomSnapshot) => {
-    set({ snapshot: { ...snapshot, logs: snapshot.logs.slice(-300) }, initialized: true });
+    set({ snapshot: {
+      ...snapshot, peers: snapshot.peers.map(normalizePeerMemberState), logs: snapshot.logs.slice(-300),
+    }, initialized: true });
   };
   const persistProfile = () => {
     try {

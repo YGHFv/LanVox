@@ -364,6 +364,7 @@ async fn snapshots_follow_peer_events_audio_and_room_lifecycle() {
     adapter.emit(PeerTopologyEvent::PeerUpdated(updated.clone()));
     let live = wait_snapshot(&mut snapshots, |s| s.peers == vec![updated.clone()]).await;
     assert_eq!(live.room_state.members["early-peer"].metrics.rtt_ms, 27.5);
+    assert_eq!(live.room_state.members["early-peer"].state_version, 0);
     assert!(!live.room_state.members["early-peer"].metrics.is_direct_p2p);
     let audio = engine.update_audio_state(true, true, NoiseSuppressionMode::DeepFilterNet3);
     assert!(audio.audio.muted && audio.audio.deafened);
@@ -373,6 +374,11 @@ async fn snapshots_follow_peer_events_audio_and_room_lifecycle() {
     );
     assert!(audio.room_state.members["local-test"].is_muted);
     assert_eq!(audio.room_state.members["local-test"].state_version, 2);
+    let suppression_only = engine.update_audio_state(true, true, NoiseSuppressionMode::Off);
+    assert_eq!(
+        suppression_only.room_state.members["local-test"].state_version,
+        2
+    );
     let serialized = serde_json::to_string(&audio).unwrap();
     assert_eq!(
         serde_json::from_str::<RoomSnapshot>(&serialized).unwrap(),
@@ -1181,4 +1187,488 @@ async fn real_easy_tier_rooms_preserve_session_when_incompatible_docker_switch_i
     .await
     .expect("real overlay departure pushes room snapshot");
     host.leave_room().await.unwrap();
+}
+
+// A real localhost UDP transport with isolated ephemeral OS ports and explicit
+// logical overlay identities. It never opens audio or depends on host adapters.
+type PresenceTestRoutes = Arc<RwLock<BTreeMap<std::net::IpAddr, std::net::SocketAddr>>>;
+
+struct PresenceTestSocket {
+    socket: tokio::net::UdpSocket,
+    logical: std::net::SocketAddr,
+    routes: PresenceTestRoutes,
+    block_v2: AtomicBool,
+    drop_next_state: AtomicBool,
+    dropped: AtomicUsize,
+}
+
+#[async_trait]
+impl AsyncDatagramSocket for PresenceTestSocket {
+    fn local_addr(&self) -> Result<std::net::SocketAddr, NetError> {
+        Ok(self.logical)
+    }
+    async fn send_to(&self, bytes: &[u8], target: std::net::SocketAddr) -> Result<usize, NetError> {
+        let is_state = matches!(
+            lanvox_proto::MemberPacket::decode(bytes).map(|p| p.message),
+            Ok(lanvox_proto::MemberMessage::State(_))
+        );
+        if lanvox_proto::is_v2_packet(bytes)
+            && (self.block_v2.load(Ordering::Relaxed)
+                || (is_state && self.drop_next_state.swap(false, Ordering::Relaxed)))
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(bytes.len());
+        }
+        let physical = self
+            .routes
+            .read()
+            .unwrap()
+            .get(&target.ip())
+            .copied()
+            .ok_or(NetError::NotConnected)?;
+        Ok(self.socket.send_to(bytes, physical).await?)
+    }
+    async fn recv_from(&self, bytes: &mut [u8]) -> Result<(usize, std::net::SocketAddr), NetError> {
+        let (length, physical) = self.socket.recv_from(bytes).await?;
+        let logical_ip = self
+            .routes
+            .read()
+            .unwrap()
+            .iter()
+            .find_map(|(ip, address)| (*address == physical).then_some(*ip))
+            .ok_or(NetError::NotConnected)?;
+        Ok((length, std::net::SocketAddr::new(logical_ip, 19444)))
+    }
+}
+
+struct PresenceTestAdapter {
+    endpoint: LocalEndpoint,
+    socket: Arc<PresenceTestSocket>,
+    peers: RwLock<Vec<PeerNodeInfo>>,
+    events: broadcast::Sender<PeerTopologyEvent>,
+    connected: AtomicBool,
+}
+impl PresenceTestAdapter {
+    async fn new(id: &str, octet: u8, routes: PresenceTestRoutes) -> Arc<Self> {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ip: std::net::IpAddr = std::net::Ipv4Addr::new(10, 90, 0, octet).into();
+        routes
+            .write()
+            .unwrap()
+            .insert(ip, socket.local_addr().unwrap());
+        let (events, _) = broadcast::channel(32);
+        Arc::new(Self {
+            endpoint: LocalEndpoint {
+                peer_id: id.into(),
+                virtual_addr: std::net::SocketAddr::new(ip, 19443),
+                mode: NetworkMode::Tailscale,
+                privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
+                listen_urls: vec![],
+            },
+            socket: Arc::new(PresenceTestSocket {
+                socket,
+                logical: std::net::SocketAddr::new(ip, 19444),
+                routes,
+                block_v2: AtomicBool::new(false),
+                drop_next_state: AtomicBool::new(false),
+                dropped: AtomicUsize::new(0),
+            }),
+            peers: RwLock::new(vec![]),
+            events,
+            connected: AtomicBool::new(false),
+        })
+    }
+    fn peer(&self) -> PeerNodeInfo {
+        PeerNodeInfo {
+            peer_id: self.endpoint.peer_id.clone(),
+            virtual_addr: self.endpoint.virtual_addr,
+            is_direct_p2p: true,
+            rtt_ms: 7.5,
+            route_cost: 1,
+            next_hop_peer_id: None,
+        }
+    }
+    fn add(&self, peer: PeerNodeInfo) {
+        self.peers.write().unwrap().push(peer.clone());
+        let _ = self.events.send(PeerTopologyEvent::PeerJoined(peer));
+    }
+    fn remove(&self, id: &str) {
+        self.peers
+            .write()
+            .unwrap()
+            .retain(|peer| peer.peer_id != id);
+        let _ = self
+            .events
+            .send(PeerTopologyEvent::PeerLeft { peer_id: id.into() });
+    }
+}
+#[async_trait]
+impl NetworkAdapter for PresenceTestAdapter {
+    fn mode(&self) -> NetworkMode {
+        NetworkMode::Tailscale
+    }
+    async fn connect(&self, _: &RoomTicket) -> Result<LocalEndpoint, NetError> {
+        self.connected.store(true, Ordering::Relaxed);
+        Ok(self.endpoint.clone())
+    }
+    async fn disconnect(&self) -> Result<(), NetError> {
+        self.connected.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+    fn subscribe_peers(&self) -> broadcast::Receiver<PeerTopologyEvent> {
+        self.events.subscribe()
+    }
+    async fn local_endpoint(&self) -> Option<LocalEndpoint> {
+        self.connected
+            .load(Ordering::Relaxed)
+            .then(|| self.endpoint.clone())
+    }
+    async fn peer_snapshot(&self) -> Option<Vec<PeerNodeInfo>> {
+        Some(self.peers.read().unwrap().clone())
+    }
+    async fn bind_datagram_socket(
+        &self,
+        port: u16,
+    ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
+        assert_eq!(
+            port, 19444,
+            "presence-only test must never create a media socket"
+        );
+        Ok(self.socket.clone())
+    }
+}
+async fn observe_presence(engine: &LanVoxEngine, condition: impl Fn(&RoomSnapshot) -> bool) {
+    let mut changes = engine.subscribe_snapshots();
+    loop {
+        if condition(&engine.snapshot()) {
+            return;
+        }
+        let _ = changes.recv().await;
+    }
+}
+
+#[tokio::test]
+async fn authenticated_presence_syncs_without_media_and_recovers_dropped_full_state() {
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let a = PresenceTestAdapter::new("alice", 1, routes.clone()).await;
+    let b = PresenceTestAdapter::new("bob", 2, routes.clone()).await;
+    let c = PresenceTestAdapter::new("carol", 3, routes).await;
+    a.add(b.peer());
+    b.add(a.peer());
+    let alice = Arc::new(LanVoxEngine::new(a.clone(), EngineConfig::default()));
+    let bob = Arc::new(LanVoxEngine::new(b.clone(), EngineConfig::default()));
+    let carol = Arc::new(LanVoxEngine::new(c.clone(), EngineConfig::default()));
+    let aa = alice.clone();
+    let bb = bob.clone();
+    let cc = carol.clone();
+    let mut body = tokio::spawn(async move {
+        let ticket = aa
+            .create_room(
+                "state".into(),
+                NetworkMode::Tailscale,
+                "Alice".into(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        bb.join_room(&ticket).await.unwrap();
+        aa.start_room_presence().await.unwrap();
+        bb.start_room_presence().await.unwrap();
+        observe_presence(&aa, |s| {
+            s.member_sync_status.get("bob") == Some(&MemberSyncStatus::Fresh)
+        })
+        .await;
+        observe_presence(&bb, |s| {
+            s.member_sync_status.get("alice") == Some(&MemberSyncStatus::Fresh)
+        })
+        .await;
+        assert!(aa.voice_audio_channels().await.is_none());
+        assert!(bb.voice_audio_channels().await.is_none());
+        let fingerprint = aa
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .presence_identity
+            .fingerprint();
+        aa.stop_voice_session().await;
+        aa.start_room_presence().await.unwrap();
+        assert_eq!(
+            aa.session
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .presence_identity
+                .fingerprint(),
+            fingerprint
+        );
+        a.socket.drop_next_state.store(true, Ordering::Relaxed);
+        aa.update_audio_state(true, true, NoiseSuppressionMode::Off);
+        observe_presence(&bb, |s| {
+            s.room_state.members["alice"].is_muted && s.room_state.members["alice"].is_deafened
+        })
+        .await;
+        assert_eq!(a.socket.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            bb.snapshot().room_state.members["alice"].metrics.rtt_ms,
+            7.5
+        );
+        assert_eq!(bb.snapshot().room_state.members["alice"].state_version, 2);
+        // A valid legacy nickname must not supersede confirmed v2 state.
+        let legacy = VoicePeerAnnouncement::sign(&ticket, "alice", fingerprint, now_ms())
+            .with_display_name(&ticket, "Old nickname".into());
+        a.socket
+            .send_to(&serde_json::to_vec(&legacy).unwrap(), b.socket.logical)
+            .await
+            .unwrap();
+        bb.update_audio_state(true, false, NoiseSuppressionMode::Off);
+        observe_presence(&aa, |s| s.room_state.members["bob"].is_muted).await;
+        assert_eq!(
+            bb.snapshot().room_state.members["alice"].display_name,
+            "Alice"
+        );
+        a.add(c.peer());
+        b.add(c.peer());
+        c.add(a.peer());
+        c.add(b.peer());
+        cc.join_room(&ticket).await.unwrap();
+        cc.start_room_presence().await.unwrap();
+        observe_presence(&cc, |s| {
+            s.member_sync_status.get("alice") == Some(&MemberSyncStatus::Fresh)
+                && s.room_state.members["alice"].is_deafened
+        })
+        .await;
+        assert!(cc.voice_audio_channels().await.is_none());
+    });
+    let result = timeout(Duration::from_secs(15), &mut body).await;
+    if result.is_err() {
+        body.abort();
+        let _ = body.await;
+    }
+    for engine in [&alice, &bob, &carol] {
+        engine.leave_room().await.unwrap();
+        assert!(engine.session.lock().await.is_none());
+    }
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "presence body failed: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn presence_stale_rejoin_and_old_room_generation_are_isolated() {
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let a = PresenceTestAdapter::new("alice", 1, routes.clone()).await;
+    let b = PresenceTestAdapter::new("bob", 2, routes).await;
+    a.add(b.peer());
+    b.add(a.peer());
+    let alice = Arc::new(LanVoxEngine::new(a.clone(), EngineConfig::default()));
+    let bob = Arc::new(LanVoxEngine::new(b.clone(), EngineConfig::default()));
+    let aa = alice.clone();
+    let bb = bob.clone();
+    let mut body = tokio::spawn(async move {
+        let ticket = aa
+            .create_room(
+                "stale".into(),
+                NetworkMode::Tailscale,
+                "Alice".into(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        bb.join_room(&ticket).await.unwrap();
+        aa.start_room_presence().await.unwrap();
+        bb.start_room_presence().await.unwrap();
+        observe_presence(&aa, |s| {
+            s.member_sync_status.get("bob") == Some(&MemberSyncStatus::Fresh)
+        })
+        .await;
+        let old_generation = aa.session.lock().await.as_ref().unwrap().generation;
+        let bob_session = bb.session.lock().await.as_ref().unwrap().member_session_id;
+        b.socket.block_v2.store(true, Ordering::Relaxed);
+        observe_presence(&aa, |s| {
+            s.member_sync_status.get("bob") == Some(&MemberSyncStatus::Stale)
+        })
+        .await;
+        b.socket.block_v2.store(false, Ordering::Relaxed);
+        observe_presence(&aa, |s| {
+            s.member_sync_status.get("bob") == Some(&MemberSyncStatus::Fresh)
+        })
+        .await;
+        // Same overlay ID, fresh member session, revision resets only after challenge.
+        bb.leave_room().await.unwrap();
+        bb.join_room(&ticket).await.unwrap();
+        bb.start_room_presence().await.unwrap();
+        assert_ne!(
+            bb.session.lock().await.as_ref().unwrap().member_session_id,
+            bob_session
+        );
+        bb.update_audio_state(true, false, NoiseSuppressionMode::Off);
+        observe_presence(&aa, |s| s.room_state.members["bob"].is_muted).await;
+        a.remove("bob");
+        observe_presence(&aa, |s| {
+            !s.room_state.members.contains_key("bob") && !s.member_sync_status.contains_key("bob")
+        })
+        .await;
+        aa.leave_room().await.unwrap();
+        aa.join_room(&ticket).await.unwrap();
+        let before = aa.snapshot();
+        let socket: Arc<dyn AsyncDatagramSocket> = a.socket.clone();
+        crate::room_voice::process_sync_actions(
+            &aa,
+            &socket,
+            old_generation,
+            &[],
+            vec![crate::member_sync::MemberSyncAction::Stale {
+                peer_id: "alice".into(),
+            }],
+        )
+        .await;
+        assert_eq!(
+            aa.snapshot(),
+            before,
+            "old generation must not publish into rejoined room"
+        );
+    });
+    let result = timeout(Duration::from_secs(15), &mut body).await;
+    if result.is_err() {
+        body.abort();
+        let _ = body.await;
+    }
+    alice.leave_room().await.unwrap();
+    bob.leave_room().await.unwrap();
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "presence body failed: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_member_names_preserve_healthy_room_and_valid_utf8_boundary_joins() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::Tailscale, 16));
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    let healthy = engine
+        .create_room(
+            "healthy".into(),
+            NetworkMode::Tailscale,
+            "Alice".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let invitation = healthy.ticket_uri.clone().unwrap();
+    let before = engine.snapshot();
+    for invalid in [
+        String::new(),
+        "bad\nname".into(),
+        "a".repeat(257),
+        "界".repeat(86),
+    ] {
+        let error = engine
+            .create_room(
+                "invalid".into(),
+                NetworkMode::Tailscale,
+                invalid.clone(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CoreError::Voice(VoiceSessionError::Trust("invalid member display name"))
+        ));
+        assert_eq!(engine.snapshot(), before);
+        let error = engine
+            .join_room_uri(&invitation, invalid)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CoreError::Voice(VoiceSessionError::Trust("invalid member display name"))
+        ));
+        assert_eq!(engine.snapshot(), before);
+    }
+    assert_eq!(
+        adapter.disconnected.load(Ordering::Relaxed),
+        0,
+        "invalid switch must not stop healthy room"
+    );
+    // Limits count encoded UTF-8 bytes, not scalar values or UI characters.
+    let valid = format!("{}a", "界".repeat(85));
+    assert_eq!(valid.len(), 256);
+    let joined = engine
+        .join_room_uri(&invitation, valid.clone())
+        .await
+        .unwrap();
+    assert_eq!(joined.room_state.members["local-test"].display_name, valid);
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn measured_link_metrics_and_local_dsp_never_advance_member_owned_revision() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::Tailscale, 16));
+    let engine = LanVoxEngine::new(adapter, EngineConfig::default());
+    engine
+        .create_room(
+            "ownership".into(),
+            NetworkMode::Tailscale,
+            "Alice".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let mut state = engine.state.write().unwrap();
+        state.update_peer(peer("remote", 5.0));
+        let remote = state.room_state.members.get_mut("remote").unwrap();
+        remote.state_version = 5;
+        remote.is_muted = true;
+        remote.is_deafened = true;
+        for rtt in [1.0, 20.0, 500.0] {
+            let mut measured = peer("remote", rtt);
+            measured.is_direct_p2p = rtt < 100.0;
+            state.update_peer(measured);
+            let remote = &state.room_state.members["remote"];
+            assert_eq!(remote.state_version, 5);
+            assert!(remote.is_muted && remote.is_deafened);
+            assert_eq!(remote.metrics.rtt_ms, rtt);
+            assert_eq!(remote.metrics.is_direct_p2p, rtt < 100.0);
+        }
+    }
+    let original = engine.snapshot().room_state.members["local-test"].state_version;
+    let mode = if engine.snapshot().audio.noise_suppression == NoiseSuppressionMode::Off {
+        NoiseSuppressionMode::DeepFilterNet3
+    } else {
+        NoiseSuppressionMode::Off
+    };
+    engine.update_audio_state(false, false, mode);
+    engine.set_audio_dsp_options(false, false);
+    engine.set_input_gain(120);
+    engine.set_peer_volume("remote", 50);
+    assert_eq!(
+        engine.snapshot().room_state.members["local-test"].state_version,
+        original
+    );
+    engine.update_audio_state(true, false, mode);
+    assert_eq!(
+        engine.snapshot().room_state.members["local-test"].state_version,
+        original + 1
+    );
+    engine.update_audio_state(true, false, mode);
+    assert_eq!(
+        engine.snapshot().room_state.members["local-test"].state_version,
+        original + 1
+    );
+    engine.leave_room().await.unwrap();
 }

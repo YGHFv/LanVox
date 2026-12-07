@@ -1,3 +1,4 @@
+mod member_sync;
 mod room_voice;
 pub mod topology;
 pub mod voice_auth;
@@ -28,6 +29,15 @@ pub use voice_session::VIDEO_MEDIA_STREAM_ID;
 pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
 
 const MAX_LOG_ENTRIES: usize = 100;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberSyncStatus {
+    #[default]
+    Unknown,
+    Fresh,
+    Stale,
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -147,6 +157,8 @@ pub struct RoomSnapshot {
     pub local_endpoint: Option<LocalEndpoint>,
     pub peers: Vec<PeerNodeInfo>,
     pub room_state: RoomState,
+    #[serde(default)]
+    pub member_sync_status: BTreeMap<String, MemberSyncStatus>,
     pub topology: TopologyDecision,
     pub audio: LocalAudioUiState,
     pub logs: Vec<EngineLogEntry>,
@@ -158,6 +170,9 @@ struct EngineState {
     endpoint: Option<LocalEndpoint>,
     peers: BTreeMap<String, PeerNodeInfo>,
     room_state: RoomState,
+    member_sync_status: BTreeMap<String, MemberSyncStatus>,
+    room_generation: Option<[u8; 16]>,
+    local_member_tx: Option<tokio::sync::watch::Sender<(lanvox_proto::LocalMemberState, u64)>>,
     topology: TopologyDecision,
     audio: LocalAudioUiState,
     // Distinguish untouched per-launch selections from an explicit reset to
@@ -181,6 +196,9 @@ impl EngineState {
             endpoint: None,
             peers: BTreeMap::new(),
             room_state: RoomState::default(),
+            member_sync_status: BTreeMap::new(),
+            room_generation: None,
+            local_member_tx: None,
             topology: Self::idle_topology(),
             audio: LocalAudioUiState::from_config(&config.audio),
             audio_devices_selected: false,
@@ -207,6 +225,7 @@ impl EngineState {
             local_endpoint: self.endpoint.clone(),
             peers: self.peers.values().cloned().collect(),
             room_state: self.room_state.clone(),
+            member_sync_status: self.member_sync_status.clone(),
             topology: self.topology.clone(),
             audio: self.audio.clone(),
             logs: self.logs.iter().cloned().collect(),
@@ -308,6 +327,9 @@ impl EngineState {
         self.endpoint = None;
         self.peers.clear();
         self.room_state = RoomState::default();
+        self.member_sync_status.clear();
+        self.room_generation = None;
+        self.local_member_tx = None;
         self.topology = Self::idle_topology();
     }
 
@@ -341,7 +363,9 @@ impl EngineState {
             });
         member.metrics.rtt_ms = peer.rtt_ms;
         member.metrics.is_direct_p2p = peer.is_direct_p2p;
-        member.state_version = member.state_version.saturating_add(1);
+        self.member_sync_status
+            .entry(peer.peer_id.clone())
+            .or_default();
         self.peers.insert(peer.peer_id.clone(), peer);
         true
     }
@@ -351,6 +375,7 @@ impl EngineState {
             return false;
         }
         self.room_state.members.remove(peer_id);
+        self.member_sync_status.remove(peer_id);
         self.log("info", format!("Peer left: {peer_id}"));
         true
     }
@@ -422,6 +447,10 @@ fn merge_host_bootstrap_candidates(
 }
 
 struct RoomSession {
+    generation: [u8; 16],
+    member_session_id: [u8; 16],
+    presence_identity: Arc<lanvox_transport::QuicIdentity>,
+    local_member_rx: tokio::sync::watch::Receiver<(lanvox_proto::LocalMemberState, u64)>,
     adapter: Option<Arc<dyn NetworkAdapter>>,
     listener: Option<JoinHandle<()>>,
     voice: Option<VoiceSession>,
@@ -627,14 +656,37 @@ impl LanVoxEngine {
         helper_count: usize,
     ) -> Result<RoomSnapshot, CoreError> {
         let ticket_uri = ticket.to_uri()?;
+        lanvox_proto::LocalMemberState {
+            display_name: display_name.clone(),
+            is_muted: false,
+            is_deafened: false,
+            active_stream: None,
+        }
+        .validate()
+        .map_err(|_| VoiceSessionError::Trust("invalid member display name"))?;
         let host_bootstrap_base = embed_local_ipv6.then(|| ticket.bootstrap_peers.clone());
         // Serialize the entire switch, including backend startup/shutdown. The
         // state lock itself is never held across an await.
         let mut session = self.session.lock().await;
         let adapter = (self.create_adapter)(ticket.mode)?;
+        let presence_identity =
+            Arc::new(lanvox_transport::QuicIdentity::generate().map_err(VoiceSessionError::from)?);
         self.stop_session(&mut session).await?;
+        let generation = rand::random();
+        let audio = self.state.read().unwrap().audio.clone();
+        let local_member = lanvox_proto::LocalMemberState {
+            display_name: display_name.clone(),
+            is_muted: audio.muted,
+            is_deafened: audio.deafened,
+            active_stream: None,
+        };
+        let (local_member_tx, local_member_rx) = tokio::sync::watch::channel((local_member, 1));
         let events = adapter.subscribe_peers(); // Subscribe BEFORE connect.
         *session = Some(RoomSession {
+            generation,
+            member_session_id: rand::random(),
+            presence_identity,
+            local_member_rx,
             adapter: Some(adapter.clone()),
             listener: None,
             voice: None,
@@ -682,6 +734,11 @@ impl LanVoxEngine {
             state.ticket = Some(ticket);
             state.ticket_uri = Some(ticket_uri);
             state.endpoint = Some(endpoint.clone());
+            state.room_generation = Some(generation);
+            state.local_member_tx = Some(local_member_tx);
+            state
+                .member_sync_status
+                .insert(endpoint.peer_id.clone(), MemberSyncStatus::Fresh);
             state.host_bootstrap_base = host_bootstrap_base;
             state.host_hint_probe_at = Instant::now();
             state.refresh_host_ticket_hints();
@@ -695,6 +752,17 @@ impl LanVoxEngine {
                 metrics: PeerLinkMetrics::default(),
                 state_version: 1,
             };
+            if let Some(tx) = &state.local_member_tx {
+                tx.send_replace((
+                    lanvox_proto::LocalMemberState {
+                        display_name: member.display_name.clone(),
+                        is_muted: member.is_muted,
+                        is_deafened: member.is_deafened,
+                        active_stream: None,
+                    },
+                    1,
+                ));
+            }
             state
                 .room_state
                 .members
@@ -718,6 +786,7 @@ impl LanVoxEngine {
         let Some(old) = session.take() else {
             return Ok(());
         };
+        self.state.write().unwrap().room_generation = None;
         let result = old.shutdown().await;
         let mut state = self.state.write().unwrap();
         state.clear_room();
@@ -758,9 +827,28 @@ impl LanVoxEngine {
         state.audio.noise_suppression = noise_suppression;
         if let Some(id) = state.endpoint.as_ref().map(|ep| ep.peer_id.clone()) {
             if let Some(member) = state.room_state.members.get_mut(&id) {
-                member.is_muted = muted;
-                member.is_deafened = deafened;
-                member.state_version = member.state_version.saturating_add(1);
+                if member.is_muted != muted || member.is_deafened != deafened {
+                    if let Some(revision) = member.state_version.checked_add(1) {
+                        member.is_muted = muted;
+                        member.is_deafened = deafened;
+                        member.state_version = revision;
+                        let mut local = lanvox_proto::LocalMemberState {
+                            display_name: member.display_name.clone(),
+                            is_muted: muted,
+                            is_deafened: deafened,
+                            active_stream: None,
+                        };
+                        if let Some(tx) = &state.local_member_tx {
+                            local.active_stream = tx.borrow().0.active_stream.clone();
+                            tx.send_replace((local, revision));
+                        }
+                    } else if state.local_member_tx.take().is_some() {
+                        state.log(
+                            "error",
+                            "Member state revision exhausted; rejoin to establish a fresh session",
+                        );
+                    }
+                }
             }
         }
         state.log("info", format!("Audio updated: muted={muted}, deafened={deafened}, suppression={noise_suppression:?}"));
@@ -999,11 +1087,25 @@ impl LanVoxEngine {
     pub async fn start_voice_session(
         &self,
         identity: &lanvox_transport::QuicIdentity,
+        trusted_peers: Vec<TrustedVoicePeer>,
+        config: VoiceSessionConfig,
+    ) -> Result<std::net::SocketAddr, CoreError> {
+        self.start_voice_session_in_generation(identity, trusted_peers, config, None)
+            .await
+    }
+
+    async fn start_voice_session_in_generation(
+        &self,
+        identity: &lanvox_transport::QuicIdentity,
         mut trusted_peers: Vec<TrustedVoicePeer>,
         mut config: VoiceSessionConfig,
+        generation: Option<[u8; 16]>,
     ) -> Result<std::net::SocketAddr, CoreError> {
         let mut room = self.session.lock().await;
         let room = room.as_mut().ok_or(CoreError::NotInRoom)?;
+        if generation.is_some_and(|generation| room.generation != generation) {
+            return Err(CoreError::NotInRoom);
+        }
         {
             let state = self.state.read().unwrap();
             let ticket = state.ticket.as_ref().ok_or(CoreError::NotInRoom)?;
@@ -1065,8 +1167,24 @@ impl LanVoxEngine {
         peer_id: &str,
         address: std::net::SocketAddr,
     ) -> Result<(), CoreError> {
+        self.connect_voice_peer_in_generation(peer_id, address, None)
+            .await
+    }
+
+    async fn connect_voice_peer_in_generation(
+        &self,
+        peer_id: &str,
+        address: std::net::SocketAddr,
+        generation: Option<[u8; 16]>,
+    ) -> Result<(), CoreError> {
         let connector = {
             let room = self.session.lock().await;
+            if generation.is_some_and(|generation| {
+                room.as_ref()
+                    .is_none_or(|room| room.generation != generation)
+            }) {
+                return Err(CoreError::NotInRoom);
+            }
             room.as_ref()
                 .and_then(|room| room.voice.as_ref())
                 .ok_or(VoiceSessionError::Stopped)?
@@ -1089,9 +1207,8 @@ impl LanVoxEngine {
 
     pub async fn stop_voice_session(&self) {
         let mut room = self.session.lock().await;
-        if let Some(task) = room.as_mut().and_then(|room| room.voice_discovery.take()) {
-            task.abort();
-            let _ = task.await;
+        if let Some(config) = room.as_ref().and_then(|room| room.voice_config.as_ref()) {
+            config.send_replace(None);
         }
         if let Some(mut voice) = room.as_mut().and_then(|room| room.voice.take()) {
             voice.stop().await;
