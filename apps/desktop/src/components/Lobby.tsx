@@ -8,6 +8,7 @@ import {
   Globe2,
   LogOut,
   Plus,
+  RefreshCw,
   Server,
   Trash2,
   UserPlus,
@@ -36,19 +37,26 @@ function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
   const [expanded, setExpanded] = useState(false);
   const [inviteTarget, setInviteTarget] = useState("");
   const [inviteError, setInviteError] = useState("");
+  const [inviteBusy, setInviteBusy] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const onlineCount = room.members.filter((m) => m.online).length;
 
-  function handleInvite(event: FormEvent<HTMLFormElement>) {
+  async function handleInvite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (inviteBusy) return;
     setInviteError("");
-    const result = inviteMemberToDockerRoom(room.roomId, inviteTarget);
-    if (!result.ok) {
-      setInviteError(result.message);
-      return;
+    setInviteBusy(true);
+    try {
+      const result = await inviteMemberToDockerRoom(room.roomId, inviteTarget);
+      if (!result.ok) {
+        setInviteError(result.message);
+        return;
+      }
+      setInviteTarget("");
+    } finally {
+      setInviteBusy(false);
     }
-    setInviteTarget("");
   }
 
   async function copyRoomTicket() {
@@ -98,7 +106,7 @@ function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
           >
             加入
           </button>
-          <IconButton label="移除常驻房间" onClick={() => removeDockerRoom(room.roomId)}>
+          <IconButton label="移除常驻房间" onClick={() => void removeDockerRoom(room.roomId)}>
             <Trash2 size={13} />
           </IconButton>
         </div>
@@ -131,7 +139,7 @@ function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
             ))}
           </div>
 
-          <form className="invite-inline-form" onSubmit={handleInvite}>
+          <form className="invite-inline-form" onSubmit={(e) => void handleInvite(e)}>
             <UserPlus size={13} className="muted-icon" />
             <input
               value={inviteTarget}
@@ -141,9 +149,10 @@ function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
               }}
               placeholder="输入服务器用户名邀请加入此房（如 @alex）"
               maxLength={32}
+              disabled={inviteBusy}
             />
-            <button type="submit" className="btn btn-subtle btn-sm">
-              邀请成员
+            <button type="submit" className="btn btn-subtle btn-sm" disabled={inviteBusy}>
+              {inviteBusy ? "邀请中…" : "邀请成员"}
             </button>
           </form>
           {inviteError && <p className="field-error">{inviteError}</p>}
@@ -159,6 +168,7 @@ function DockerServerBar() {
     dockerBusy,
     connectDockerServer,
     disconnectDockerServer,
+    refreshDockerRooms,
     createPersistentDockerRoom,
     setSettingsOpen,
   } = useLanVoxStore();
@@ -205,10 +215,11 @@ function DockerServerBar() {
     }
   }
 
-  function submitNewRoom(event: FormEvent<HTMLFormElement>) {
+  async function submitNewRoom(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (dockerBusy) return;
     setNewRoomError("");
-    const result = createPersistentDockerRoom(newRoomName, newRoomMode);
+    const result = await createPersistentDockerRoom(newRoomName, newRoomMode);
     if (!result.ok) {
       setNewRoomError(result.message);
       return;
@@ -225,9 +236,21 @@ function DockerServerBar() {
             <Server size={15} className="text-green" />
             <strong>@{dockerServer.account.username}</strong>
             <span className="mono muted">{dockerServer.serverUrl}</span>
-            <Tag tone="green">常驻多房 · 记忆成员</Tag>
+            <Tag tone={dockerServer.simulated ? "amber" : "green"}>
+              {dockerServer.simulated ? "本地模拟演示" : "真实服务器 · 已同步"}
+            </Tag>
           </div>
           <div className="server-bar-actions">
+            {!dockerServer.simulated && (
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                disabled={dockerBusy}
+                onClick={() => void refreshDockerRooms()}
+              >
+                {dockerBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新房间
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-subtle btn-sm"
@@ -250,7 +273,7 @@ function DockerServerBar() {
         </div>
 
         {newRoomOpen && (
-          <form className="new-room-inline" onSubmit={submitNewRoom}>
+          <form className="new-room-inline" onSubmit={(e) => void submitNewRoom(e)}>
             <input
               value={newRoomName}
               onChange={(e) => {
@@ -272,8 +295,8 @@ function DockerServerBar() {
               ]}
               onChange={(value) => setNewRoomMode(value as NetworkMode)}
             />
-            <button type="submit" className="btn btn-primary btn-sm">
-              保存房间
+            <button type="submit" className="btn btn-primary btn-sm" disabled={dockerBusy}>
+              {dockerBusy ? "保存中…" : "保存房间"}
             </button>
             <button type="button" className="btn btn-subtle btn-sm" onClick={() => setNewRoomOpen(false)}>
               取消
@@ -338,7 +361,7 @@ function DockerServerBar() {
               <input
                 value={serverUrl}
                 onChange={(event) => setServerUrl(event.target.value)}
-                placeholder="https://voice.example.com:8443"
+                placeholder="http://127.0.0.1:19443 或 https://voice.example.com:8443"
                 spellCheck={false}
                 required
               />

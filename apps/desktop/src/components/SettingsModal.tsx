@@ -13,6 +13,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { isTauri, lanvoxApi, type NativeAudioDevice } from "../lib/lanvoxApi";
 import { useLanVoxStore, describeError, type SettingsTab, type ThemePreset } from "../store/useLanVoxStore";
 import { IconButton, Select, Spinner, Tag, type SelectOption } from "./ui";
 
@@ -155,40 +156,66 @@ function MicLevelTester({ deviceId, inputGain }: { deviceId: string; inputGain: 
 
 function AudioTab() {
   const { snapshot, preferences, setPreferences, setAudio, audioPending } = useLanVoxStore();
-  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [browserDevices, setBrowserDevices] = useState<MediaDeviceInfo[]>([]);
+  const [nativeDevices, setNativeDevices] = useState<NativeAudioDevice[]>([]);
   const [deviceBusy, setDeviceBusy] = useState(false);
   const [deviceError, setDeviceError] = useState("");
 
   useEffect(() => {
-    const media = navigator.mediaDevices;
-    if (!media?.enumerateDevices) return;
     let disposed = false;
-    const load = () => {
+
+    const loadNative = async () => {
+      if (!isTauri) return;
+      try {
+        const list = await lanvoxApi.listAudioDevices();
+        if (!disposed) setNativeDevices(list);
+      } catch (error) {
+        if (!disposed) setDeviceError(`读取原生音频设备失败：${describeError(error)}`);
+      }
+    };
+
+    void loadNative();
+
+    const media = navigator.mediaDevices;
+    if (!media?.enumerateDevices) {
+      return () => {
+        disposed = true;
+      };
+    }
+    const loadBrowser = () => {
       void media
         .enumerateDevices()
         .then((list) => {
-          if (!disposed) setDevices(list);
+          if (!disposed) setBrowserDevices(list);
         })
         .catch(() => {
-          if (!disposed) setDeviceError("无法读取音频设备列表");
+          if (!disposed && !isTauri) setDeviceError("无法读取音频设备列表");
         });
     };
-    load();
-    media.addEventListener("devicechange", load);
+    loadBrowser();
+    media.addEventListener("devicechange", loadBrowser);
     return () => {
       disposed = true;
-      media.removeEventListener("devicechange", load);
+      media.removeEventListener("devicechange", loadBrowser);
     };
   }, []);
 
   async function refreshDevices() {
-    if (!navigator.mediaDevices?.getUserMedia) return;
     setDeviceBusy(true);
     setDeviceError("");
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      stream.getTracks().forEach((t) => t.stop());
-      setDevices(await navigator.mediaDevices.enumerateDevices());
+      if (isTauri) {
+        setNativeDevices(await lanvoxApi.listAudioDevices());
+      }
+      if (navigator.mediaDevices?.getUserMedia) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream.getTracks().forEach((t) => t.stop());
+          setBrowserDevices(await navigator.mediaDevices.enumerateDevices());
+        } catch (error) {
+          if (!isTauri) throw error;
+        }
+      }
     } catch (error) {
       setDeviceError(describeError(error));
     } finally {
@@ -196,9 +223,21 @@ function AudioTab() {
     }
   }
 
-  const buildDeviceOptions = (kind: MediaDeviceKind, defaultLabel: string): SelectOption[] => [
+  const usingNative = isTauri && nativeDevices.length > 0;
+
+  const buildNativeOptions = (isInput: boolean, defaultLabel: string): SelectOption[] => [
     { value: "default", label: defaultLabel },
-    ...devices
+    ...nativeDevices
+      .filter((d) => d.is_input === isInput)
+      .map((d) => ({
+        value: d.id,
+        label: d.is_default ? `${d.name}（系统默认）` : d.name,
+      })),
+  ];
+
+  const buildBrowserOptions = (kind: MediaDeviceKind, defaultLabel: string): SelectOption[] => [
+    { value: "default", label: defaultLabel },
+    ...browserDevices
       .filter((d) => d.kind === kind && d.deviceId && d.deviceId !== "default")
       .map((d, i) => ({
         value: d.deviceId,
@@ -206,14 +245,21 @@ function AudioTab() {
       })),
   ];
 
-  const inputOptions = buildDeviceOptions("audioinput", "系统默认麦克风");
-  const outputOptions = buildDeviceOptions("audiooutput", "系统默认扬声器");
+  const inputOptions = usingNative
+    ? buildNativeOptions(true, "系统默认麦克风")
+    : buildBrowserOptions("audioinput", "系统默认麦克风");
+  const outputOptions = usingNative
+    ? buildNativeOptions(false, "系统默认扬声器")
+    : buildBrowserOptions("audiooutput", "系统默认扬声器");
 
   return (
     <div className="settings-stack">
       <div className="settings-group">
         <div className="settings-group-head">
-          <h4>输入与输出</h4>
+          <h4>
+            输入与输出{" "}
+            <Tag tone={usingNative ? "green" : "neutral"}>{usingNative ? "原生 CPAL" : "Web 媒体"}</Tag>
+          </h4>
           <button type="button" className="link-btn" onClick={() => void refreshDevices()} disabled={deviceBusy}>
             {deviceBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新设备
           </button>
@@ -375,8 +421,14 @@ function AppearanceTab() {
 }
 
 function DockerTab() {
-  const { dockerServer, dockerBusy, connectDockerServer, disconnectDockerServer, updateDockerAssistConfig } =
-    useLanVoxStore();
+  const {
+    dockerServer,
+    dockerBusy,
+    connectDockerServer,
+    disconnectDockerServer,
+    refreshDockerRooms,
+    updateDockerAssistConfig,
+  } = useLanVoxStore();
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [serverUrl, setServerUrl] = useState(dockerServer.serverUrl);
   const [username, setUsername] = useState(dockerServer.account?.username ?? "");
@@ -413,13 +465,28 @@ function DockerTab() {
           <div className="connected-box">
             <div>
               <strong>
-                @{dockerServer.account.username} · 已保留 {dockerServer.lobbyRooms.length} 个常驻房间
+                @{dockerServer.account.username} · 已保留 {dockerServer.lobbyRooms.length} 个常驻房间{" "}
+                <Tag tone={dockerServer.simulated ? "amber" : "green"}>
+                  {dockerServer.simulated ? "演示模式" : "真实连接"}
+                </Tag>
               </strong>
               <small className="mono">{dockerServer.serverUrl}</small>
             </div>
-            <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => disconnectDockerServer()}>
-              <LogOut size={12} /> 断开账户
-            </button>
+            <div className="server-bar-actions">
+              {!dockerServer.simulated && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  disabled={dockerBusy}
+                  onClick={() => void refreshDockerRooms()}
+                >
+                  {dockerBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新
+                </button>
+              )}
+              <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => disconnectDockerServer()}>
+                <LogOut size={12} /> 断开账户
+              </button>
+            </div>
           </div>
         ) : (
           <form className="settings-stack" onSubmit={(e) => void submit(e)}>
@@ -438,7 +505,13 @@ function DockerTab() {
             <div className="field-row-2">
               <label className="field">
                 <span>服务器地址</span>
-                <input value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} spellCheck={false} required />
+                <input
+                  value={serverUrl}
+                  onChange={(e) => setServerUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:19443"
+                  spellCheck={false}
+                  required
+                />
               </label>
               <label className="field">
                 <span>用户名</span>
@@ -480,6 +553,7 @@ function DockerTab() {
 
 function SecurityTab() {
   const privilege = useLanVoxStore((state) => state.snapshot.privilege_mode);
+  const platformInfo = useLanVoxStore((state) => state.platformInfo);
   const noTun = privilege.toLowerCase().includes("notun") || privilege.toLowerCase().includes("no_tun");
 
   return (
@@ -494,6 +568,26 @@ function SecurityTab() {
           <Tag tone={noTun ? "green" : "amber"}>{noTun ? "安全默认" : "非默认"}</Tag>
         </div>
       </div>
+
+      {platformInfo && (
+        <div className="settings-group">
+          <h4>运行平台与硬件能力</h4>
+          <div className="connected-box">
+            <div>
+              <strong className="mono">
+                {platformInfo.os} / {platformInfo.arch}
+              </strong>
+              <small>
+                {platformInfo.is_mobile ? "移动端用户态模式" : "桌面端原生模式"} ·{" "}
+                {platformInfo.supports_tun_mode ? "支持可选 Game-LAN TUN" : "仅允许 Userspace No-TUN"}
+              </small>
+            </div>
+            <Tag tone={platformInfo.is_mobile ? "amber" : "green"}>
+              {platformInfo.is_mobile ? "Mobile" : "Desktop"}
+            </Tag>
+          </div>
+        </div>
+      )}
 
       <div className="settings-group">
         <h4>Game-LAN TUN 模式</h4>

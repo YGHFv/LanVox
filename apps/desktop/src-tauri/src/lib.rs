@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use lanvox_core::{LanVoxEngine, MediaTopology, NoiseSuppressionMode, RoomSnapshot};
+use lanvox_core::{
+    AudioDeviceInfo, AudioTelemetry, LanVoxEngine, MediaTopology, NoiseSuppressionMode,
+    RoomSnapshot,
+};
 use lanvox_net::TunnelPrivilegeMode;
 use lanvox_proto::NetworkMode;
 use serde::Serialize;
@@ -132,6 +135,20 @@ struct AppState {
     engine: Arc<LanVoxEngine>,
 }
 
+impl AppState {
+    fn set_input_gain(&self, gain_percent: u16) -> u16 {
+        let applied = gain_percent.min(200);
+        self.engine.set_input_gain(applied);
+        applied
+    }
+
+    fn set_peer_volume(&self, peer_id: &str, volume_percent: u16) -> u16 {
+        let applied = volume_percent.min(200);
+        self.engine.set_peer_volume(peer_id, applied);
+        applied
+    }
+}
+
 #[tauri::command]
 async fn create_room(
     state: State<'_, AppState>,
@@ -189,6 +206,26 @@ fn update_audio_state(
     ))
 }
 
+#[tauri::command]
+fn list_audio_devices(state: State<'_, AppState>) -> Vec<AudioDeviceInfo> {
+    state.engine.list_audio_devices()
+}
+
+#[tauri::command]
+fn set_input_gain(state: State<'_, AppState>, gain_percent: u16) -> u16 {
+    state.set_input_gain(gain_percent)
+}
+
+#[tauri::command]
+fn set_peer_volume(state: State<'_, AppState>, peer_id: String, volume_percent: u16) -> u16 {
+    state.set_peer_volume(&peer_id, volume_percent)
+}
+
+#[tauri::command]
+fn get_audio_telemetry(state: State<'_, AppState>) -> AudioTelemetry {
+    state.engine.audio_telemetry()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(LanVoxEngine::default());
@@ -221,6 +258,10 @@ pub fn run() {
             get_room_snapshot,
             update_audio_state,
             get_platform_info,
+            list_audio_devices,
+            set_input_gain,
+            set_peer_volume,
+            get_audio_telemetry,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LanVox desktop application");
@@ -229,6 +270,143 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_devices_serialize_frontend_contract() {
+        let devices = [
+            AudioDeviceInfo {
+                id: "input:0:Microphone".into(),
+                name: "Microphone".into(),
+                is_default: true,
+                is_input: true,
+            },
+            AudioDeviceInfo {
+                id: "output:1:Headphones".into(),
+                name: "Headphones".into(),
+                is_default: false,
+                is_input: false,
+            },
+        ];
+        assert_eq!(
+            serde_json::to_value(devices).expect("serialize audio devices"),
+            serde_json::json!([
+                {
+                    "id": "input:0:Microphone",
+                    "name": "Microphone",
+                    "is_default": true,
+                    "is_input": true,
+                },
+                {
+                    "id": "output:1:Headphones",
+                    "name": "Headphones",
+                    "is_default": false,
+                    "is_input": false,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn idle_audio_telemetry_serializes_frontend_contract() {
+        let engine = LanVoxEngine::default();
+        assert_eq!(
+            serde_json::to_value(engine.audio_telemetry()).expect("serialize idle telemetry"),
+            serde_json::json!({
+                "microphone": { "rms": 0.0, "dbfs": -120.0, "speaking": false },
+                "peers": {},
+                "encoded_frames": 0,
+                "dropped_outgoing": 0,
+                "running": false,
+                "last_device_error": null,
+            })
+        );
+    }
+
+    #[test]
+    fn audio_telemetry_serializes_peers_and_device_errors() {
+        let expected = serde_json::json!({
+            "microphone": { "rms": 0.25, "dbfs": -12.0, "speaking": true },
+            "peers": {
+                "peer-a": {
+                    "jitter": {
+                        "received": 12,
+                        "lost": 1,
+                        "out_of_order": 2,
+                        "duplicates": 3,
+                        "late": 4,
+                        "discarded": 5,
+                        "concealed": 6,
+                        "buffered_frames": 3,
+                        "current_depth_ms": 60,
+                        "target_depth_ms": 40,
+                        "jitter_ms": 2.5,
+                    },
+                    "loss_ratio": 0.25,
+                    "volume_percent": 150,
+                    "decode_errors": 2,
+                },
+            },
+            "encoded_frames": 42,
+            "dropped_outgoing": 3,
+            "running": true,
+            "last_device_error": "device disconnected",
+        });
+        let telemetry: AudioTelemetry =
+            serde_json::from_value(expected.clone()).expect("parse populated audio telemetry");
+        assert_eq!(
+            serde_json::to_value(telemetry).expect("serialize populated audio telemetry"),
+            expected
+        );
+    }
+
+    #[test]
+    fn input_gain_clamps_and_delegates_without_starting_a_room() {
+        // Use the same setter as the IPC command, without a Tauri app or network session.
+        let state = AppState {
+            engine: Arc::new(LanVoxEngine::default()),
+        };
+        let before = state.engine.snapshot();
+        for (requested, expected) in [
+            (0, 0),
+            (1, 1),
+            (100, 100),
+            (199, 199),
+            (200, 200),
+            (201, 200),
+            (u16::MAX, 200),
+        ] {
+            assert_eq!(state.set_input_gain(requested), expected);
+        }
+        assert!(before.local_endpoint.is_none());
+        assert!(before.ticket.is_none());
+        assert_eq!(state.engine.snapshot(), before);
+        assert_eq!(state.engine.audio_telemetry(), AudioTelemetry::default());
+    }
+
+    #[test]
+    fn peer_volume_clamps_and_delegates_without_starting_a_room() {
+        let state = AppState {
+            engine: Arc::new(LanVoxEngine::default()),
+        };
+        let before = state.engine.snapshot();
+        for peer_id in ["peer-a", "peer-b"] {
+            for (requested, expected) in [
+                (0, 0),
+                (1, 1),
+                (100, 100),
+                (199, 199),
+                (200, 200),
+                (201, 200),
+                (u16::MAX, 200),
+            ] {
+                assert_eq!(state.set_peer_volume(peer_id, requested), expected);
+            }
+        }
+        assert!(before.local_endpoint.is_none());
+        assert!(before.ticket.is_none());
+        assert_eq!(state.engine.snapshot(), before);
+        assert_eq!(state.engine.audio_telemetry(), AudioTelemetry::default());
+    }
 
     #[test]
     fn platform_info_matches_compilation_target() {

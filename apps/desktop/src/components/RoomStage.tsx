@@ -134,6 +134,7 @@ export function RoomStage() {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
   const [inviteError, setInviteError] = useState("");
+  const [inviteBusy, setInviteBusy] = useState(false);
 
   const activeDockerRoom = dockerServer.connected
     ? dockerServer.lobbyRooms.find((r) => r.roomId === dockerServer.activeRoomId) ?? null
@@ -150,16 +151,21 @@ export function RoomStage() {
     })),
   ];
 
-  function submitInvite(event: FormEvent<HTMLFormElement>) {
+  async function submitInvite(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!activeDockerRoom) return;
+    if (!activeDockerRoom || inviteBusy) return;
     setInviteError("");
-    const result = inviteMemberToDockerRoom(activeDockerRoom.roomId, inviteInput);
-    if (!result.ok) {
-      setInviteError(result.message);
-      return;
+    setInviteBusy(true);
+    try {
+      const result = await inviteMemberToDockerRoom(activeDockerRoom.roomId, inviteInput);
+      if (!result.ok) {
+        setInviteError(result.message);
+        return;
+      }
+      setInviteInput("");
+    } finally {
+      setInviteBusy(false);
     }
-    setInviteInput("");
   }
 
   return (
@@ -187,7 +193,7 @@ export function RoomStage() {
 
           {activeDockerRoom && inviteOpen && (
             <div className="stage-invite-box">
-              <form className="invite-inline-form" onSubmit={submitInvite}>
+              <form className="invite-inline-form" onSubmit={(e) => void submitInvite(e)}>
                 <UserPlus size={13} className="muted-icon" />
                 <input
                   value={inviteInput}
@@ -197,9 +203,10 @@ export function RoomStage() {
                   }}
                   placeholder="输入服务器用户名邀请加入此常驻房（如 @alex）"
                   maxLength={32}
+                  disabled={inviteBusy}
                 />
-                <button type="submit" className="btn btn-primary btn-sm">
-                  发送邀请
+                <button type="submit" className="btn btn-primary btn-sm" disabled={inviteBusy}>
+                  {inviteBusy ? "发送中…" : "发送邀请"}
                 </button>
                 <CopyInvite compact />
               </form>

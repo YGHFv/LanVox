@@ -166,6 +166,7 @@ export function Sidebar({
 }) {
   const {
     snapshot,
+    audioTelemetry,
     displayName,
     dockerServer,
     busy,
@@ -215,7 +216,7 @@ export function Sidebar({
             </strong>
             <small>
               {dockerServer.connected
-                ? `已保留 ${dockerServer.lobbyRooms.length} 个常驻房间`
+                ? `${dockerServer.simulated ? "演示模式" : "真实同步"} · ${dockerServer.lobbyRooms.length} 个常驻房`
                 : "零服务器模式 · 点击挂载"}
             </small>
           </span>
@@ -293,7 +294,12 @@ export function Sidebar({
               <div className="member-item">
                 <div className="member-row is-static">
                   <span
-                    className={`avatar avatar-self ${!snapshot.muted && isBrowserDemo && demoSpeaker === 4 ? "is-speaking" : ""}`}
+                    className={`avatar avatar-self ${
+                      !snapshot.muted &&
+                      ((isBrowserDemo && demoSpeaker === 4) || (!isBrowserDemo && audioTelemetry.microphone.speaking))
+                        ? "is-speaking"
+                        : ""
+                    }`}
                   >
                     {(displayName || "P1").slice(0, 2).toUpperCase()}
                   </span>

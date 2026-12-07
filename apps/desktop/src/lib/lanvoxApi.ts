@@ -4,6 +4,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type NetworkMode = "easytier" | "tailscale" | "docker";
 export type NoiseSuppressionMode = "Off" | "RnNoise" | "DeepFilterNet3";
 
+export const DEMO_PLACEHOLDER_SERVER_URL = "https://voice.myguild.gg:8443";
+
 export interface DockerAccount {
   userId: string;
   username: string;
@@ -38,9 +40,13 @@ export interface DockerServerConnectOptions {
   username: string;
   password: string;
   mode: "login" | "register";
+  displayName?: string;
 }
 
 export interface DockerServerSession {
+  token?: string;
+  tokenType?: string;
+  expiresAt?: number;
   serverUrl: string;
   account: DockerAccount;
   assistEasyTierRelay: string;
@@ -48,6 +54,20 @@ export interface DockerServerSession {
   sfuEndpoint: string;
   lobbyRooms: DockerLobbyRoom[];
   simulated: boolean;
+}
+
+export class DockerApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly isNetworkError: boolean;
+
+  constructor(message: string, opts: { status?: number; code?: string; isNetworkError?: boolean } = {}) {
+    super(message);
+    this.name = "DockerApiError";
+    this.status = opts.status ?? 0;
+    this.code = opts.code ?? "unknown";
+    this.isNetworkError = opts.isNetworkError ?? false;
+  }
 }
 
 export interface PeerNodeInfo {
@@ -68,6 +88,49 @@ export interface PlatformInfo {
   arch: string;
   is_mobile: boolean;
   supports_tun_mode: boolean;
+}
+
+export interface NativeAudioDevice {
+  id: string;
+  name: string;
+  is_default: boolean;
+  is_input: boolean;
+}
+
+export interface MicrophoneTelemetry {
+  rms: number;
+  dbfs: number;
+  speaking: boolean;
+}
+
+export interface JitterStatsTelemetry {
+  received: number;
+  lost: number;
+  out_of_order: number;
+  duplicates: number;
+  late: number;
+  discarded: number;
+  concealed: number;
+  buffered_frames: number;
+  current_depth_ms: number;
+  target_depth_ms: number;
+  jitter_ms: number;
+}
+
+export interface PeerAudioTelemetry {
+  jitter: JitterStatsTelemetry;
+  loss_ratio: number;
+  volume_percent: number;
+  decode_errors: number;
+}
+
+export interface AudioTelemetry {
+  microphone: MicrophoneTelemetry;
+  peers: Record<string, PeerAudioTelemetry>;
+  encoded_frames: number;
+  dropped_outgoing: number;
+  running: boolean;
+  last_device_error: string | null;
 }
 
 /** The IPC snapshot is backend-owned; presentation-only state stays in Zustand. */
@@ -108,7 +171,10 @@ export interface AudioState {
   noiseSuppression: NoiseSuppressionMode;
 }
 
-export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export const isTauri =
+  typeof window !== "undefined" &&
+  ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
+
 export const isBrowserDemo = !isTauri;
 
 export function emptySnapshot(): RoomSnapshot {
@@ -122,7 +188,7 @@ export function emptySnapshot(): RoomSnapshot {
     local_virtual_addr: null,
     listen_urls: [],
     topology_mode: "MeshDirect",
-    topology_reason: "等待加入房间",
+    topology_reason: "尚未加入房间",
     peers: [],
     muted: false,
     deafened: false,
@@ -131,20 +197,42 @@ export function emptySnapshot(): RoomSnapshot {
   };
 }
 
-// Browser-only sandbox. Never fall back to simulated success after a native IPC failure.
-let demoSnapshot = emptySnapshot();
-let demoTick = 0;
-let demoTimer: ReturnType<typeof setInterval> | undefined;
+export function emptyAudioTelemetry(): AudioTelemetry {
+  return {
+    microphone: { rms: 0, dbfs: -120, speaking: false },
+    peers: {},
+    encoded_frames: 0,
+    dropped_outgoing: 0,
+    running: false,
+    last_device_error: null,
+  };
+}
+
+// Browser-only demo sandbox: keeps `vite` preview interactive without a Tauri backend.
+let demoSnapshot: RoomSnapshot = {
+  ...emptySnapshot(),
+  logs: [
+    {
+      timestamp_ms: Date.now(),
+      level: "INFO",
+      message: "[DEMO] 浏览器预览模式已就绪（可通过自建服务器地址直连真实 lanvox-server API）",
+    },
+  ],
+};
 const demoListeners = new Set<(snapshot: RoomSnapshot) => void>();
-const delay = () => new Promise<void>((resolve) => setTimeout(resolve, 480));
-const clone = (snapshot: RoomSnapshot) => structuredClone(snapshot);
+let demoTimer: ReturnType<typeof setInterval> | undefined;
+let demoTick = 0;
+
+const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const delay = (ms = 240) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function appendDemoLog(level: string, message: string) {
-  demoSnapshot.logs = [...demoSnapshot.logs, { timestamp_ms: Date.now(), level, message }].slice(-160);
+  demoSnapshot.logs = [...demoSnapshot.logs, { timestamp_ms: Date.now(), level, message }].slice(-300);
 }
 
 function emitDemo() {
-  for (const callback of demoListeners) callback(clone(demoSnapshot));
+  const copy = clone(demoSnapshot);
+  demoListeners.forEach((listener) => listener(copy));
 }
 
 function tickDemo() {
@@ -157,9 +245,12 @@ function tickDemo() {
       { peer_id: "demo-orbit", virtual_addr: "10.144.8.36:11010", is_direct_p2p: false, rtt_ms: 42 },
     ];
     appendDemoLog("INFO", "[DEMO] 发现 3 个模拟节点 · Echo / Nova / Orbit");
-    appendDemoLog("INFO", demoSnapshot.mode === "docker"
-      ? "[DEMO] Echo、Nova、Orbit 均通过 Docker SFU 中继"
-      : "[DEMO] Echo、Nova 建立 P2P 直连；Orbit 使用中继路径");
+    appendDemoLog(
+      "INFO",
+      demoSnapshot.mode === "docker"
+        ? "[DEMO] Echo、Nova、Orbit 均通过 Docker SFU 中继"
+        : "[DEMO] Echo、Nova 建立 P2P 直连；Orbit 使用中继路径",
+    );
   }
   demoSnapshot.peers = demoSnapshot.peers.map((peer, index) => ({
     ...peer,
@@ -167,7 +258,10 @@ function tickDemo() {
     rtt_ms: Math.max(2, [12, 18, 42][index] + Math.round(Math.sin(demoTick + index) * 4)),
   }));
   if (demoTick % 3 === 0) {
-    appendDemoLog("DEBUG", `[DEMO] heartbeat #${demoTick} · ${demoSnapshot.peers.length} peers · topology=${demoSnapshot.topology_mode}`);
+    appendDemoLog(
+      "DEBUG",
+      `[DEMO] heartbeat #${demoTick} · ${demoSnapshot.peers.length} peers · topology=${demoSnapshot.topology_mode}`,
+    );
   }
   emitDemo();
 }
@@ -212,100 +306,278 @@ async function createDemoRoom(options: CreateRoomOptions, ticket?: string): Prom
     topology_reason: options.mode === "docker" ? "已选择 Docker SFU 转发（浏览器模拟）" : "小队规模 ≤ 4，优先点对点直连（浏览器模拟）",
   };
   appendDemoLog("INFO", `[DEMO] ${options.mode} adapter initialized · userspace / no-tun`);
-  appendDemoLog("INFO", `[DEMO] ${options.displayName} joined room \"${options.roomName}\" · 10.144.8.2`);
+  appendDemoLog("INFO", `[DEMO] ${options.displayName} joined room "${options.roomName}" · 10.144.8.2`);
   for (const peer of options.bootstrapPeers) appendDemoLog("DEBUG", `[DEMO] bootstrap configured: ${peer}`);
   if (options.sfuAddr) appendDemoLog("INFO", `[DEMO] SFU endpoint: ${options.sfuAddr}`);
   emitDemo();
   return clone(demoSnapshot);
 }
 
+function normalizeServerBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+}
+
 function extractServerHost(serverUrl: string): string {
   try {
-    const normalized = /^https?:\/\//i.test(serverUrl) ? serverUrl : `https://${serverUrl}`;
-    const parsed = new URL(normalized);
+    const parsed = new URL(normalizeServerBaseUrl(serverUrl));
     return parsed.hostname || "127.0.0.1";
   } catch {
     return serverUrl.replace(/^https?:\/\//i, "").split(/[/:]/)[0] || "127.0.0.1";
   }
 }
 
+async function dockerFetch<T>(
+  serverUrl: string,
+  path: string,
+  options: {
+    method?: "GET" | "POST" | "DELETE";
+    token?: string | null;
+    body?: unknown;
+    timeoutMs?: number;
+  } = {},
+): Promise<T> {
+  const baseUrl = normalizeServerBaseUrl(serverUrl);
+  if (!baseUrl) {
+    throw new DockerApiError("请填写自建 Docker 服务器地址。", { code: "invalid_url" });
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 5000);
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  if (options.token) headers["Authorization"] = `Bearer ${options.token}`;
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      method: options.method ?? "GET",
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    const isAbort = error instanceof DOMException && error.name === "AbortError";
+    throw new DockerApiError(
+      isAbort
+        ? "连接自建服务器超时，请确认服务已启动且网络可达。"
+        : "无法连接到自建服务器，请检查服务是否启动、端口与 CORS 配置。",
+      { code: isAbort ? "timeout" : "network_error", isNetworkError: true },
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!response.ok) {
+    const errObj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
+    const message =
+      (typeof errObj?.message === "string" && errObj.message) ||
+      (typeof errObj?.error === "string" && errObj.error) ||
+      `服务器返回错误（HTTP ${response.status}）`;
+    const code = (typeof errObj?.code === "string" && errObj.code) || `http_${response.status}`;
+    throw new DockerApiError(message, { status: response.status, code });
+  }
+
+  return parsed as T;
+}
+
+function buildSimulatedDockerSession(cleanUrl: string, username: string, mode: "login" | "register"): DockerServerSession {
+  const host = extractServerHost(cleanUrl);
+  const assistEasyTierRelay = `tcp://${host}:11010`;
+  const assistTailscaleControlUrl = /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`;
+  const sfuEndpoint = `${host}:5000`;
+  const now = Date.now();
+  return {
+    serverUrl: cleanUrl,
+    account: {
+      userId: `usr-${username.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "player"}`,
+      username,
+      displayName: username,
+      role: mode === "register" ? "member" : "owner",
+      loggedInAt: now,
+    },
+    assistEasyTierRelay,
+    assistTailscaleControlUrl,
+    sfuEndpoint,
+    lobbyRooms: [
+      {
+        roomId: "guild-apex-squad",
+        roomName: "常驻一号房 · Apex 车队",
+        mode: "easytier",
+        hostName: "Kuro",
+        maxMembers: 6,
+        ticketUri: encodeDemoTicket("常驻一号房 · Apex 车队", "easytier"),
+        assistedRelay: true,
+        persistent: true,
+        members: [
+          { username: "kuro", displayName: "Kuro", role: "owner", online: true, invitedBy: null, joinedAt: now - 86_400_000 },
+          { username: "echo", displayName: "Echo", role: "member", online: true, invitedBy: "kuro", joinedAt: now - 43_200_000 },
+          { username: "nova", displayName: "Nova", role: "member", online: false, invitedBy: "echo", joinedAt: now - 7_200_000 },
+          { username, displayName: username, role: "member", online: false, invitedBy: "kuro", joinedAt: now - 3_600_000 },
+        ],
+      },
+      {
+        roomId: "guild-val-scrim",
+        roomName: "瓦罗兰特 5 排 · 常驻房",
+        mode: "tailscale",
+        hostName: "Nova",
+        maxMembers: 8,
+        ticketUri: encodeDemoTicket("瓦罗兰特 5 排 · 常驻房", "tailscale"),
+        assistedRelay: true,
+        persistent: true,
+        members: [
+          { username: "nova", displayName: "Nova", role: "owner", online: true, invitedBy: null, joinedAt: now - 172_800_000 },
+          { username: "orbit", displayName: "Orbit", role: "member", online: false, invitedBy: "nova", joinedAt: now - 21_600_000 },
+          { username, displayName: username, role: "member", online: false, invitedBy: "nova", joinedAt: now - 5_400_000 },
+        ],
+      },
+      {
+        roomId: "guild-raid-sfu",
+        roomName: "团本观战大厅 · SFU",
+        mode: "docker",
+        hostName: "Echo",
+        maxMembers: 24,
+        ticketUri: encodeDemoTicket("团本观战大厅 · SFU", "docker"),
+        assistedRelay: true,
+        persistent: true,
+        members: [
+          { username: "echo", displayName: "Echo", role: "owner", online: true, invitedBy: null, joinedAt: now - 259_200_000 },
+          { username: "kuro", displayName: "Kuro", role: "member", online: true, invitedBy: "echo", joinedAt: now - 108_000_000 },
+          { username: "orbit", displayName: "Orbit", role: "member", online: true, invitedBy: "kuro", joinedAt: now - 14_400_000 },
+        ],
+      },
+    ],
+    simulated: true,
+  };
+}
+
 export const lanvoxApi = {
   async connectDockerServer(options: DockerServerConnectOptions): Promise<DockerServerSession> {
-    const cleanUrl = options.serverUrl.trim().replace(/\/+$/, "");
+    const cleanUrl = normalizeServerBaseUrl(options.serverUrl);
     const username = options.username.trim();
     if (!cleanUrl) throw new Error("请填写自建 Docker 服务器地址。");
     if (!username) throw new Error("请填写账号用户名。");
     if (options.password.trim().length < 4) throw new Error("密码长度至少需要 4 位。");
 
-    await delay();
-    const host = extractServerHost(cleanUrl);
-    const assistEasyTierRelay = `tcp://${host}:11010`;
-    const assistTailscaleControlUrl = /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`;
-    const sfuEndpoint = `${host}:5000`;
+    const endpoint = options.mode === "register" ? "/api/v1/auth/register" : "/api/v1/auth/login";
+    const payload =
+      options.mode === "register"
+        ? { username, password: options.password, displayName: options.displayName?.trim() || username }
+        : { username, password: options.password };
 
-    const now = Date.now();
+    try {
+      const session = await dockerFetch<DockerServerSession>(cleanUrl, endpoint, {
+        method: "POST",
+        body: payload,
+        timeoutMs: 4500,
+      });
+      return {
+        ...session,
+        serverUrl: cleanUrl,
+        simulated: false,
+      };
+    } catch (error) {
+      // Only fall back to simulated demo mode for the built-in placeholder URL when unreachable.
+      if (
+        error instanceof DockerApiError &&
+        error.isNetworkError &&
+        cleanUrl.toLowerCase() === DEMO_PLACEHOLDER_SERVER_URL
+      ) {
+        await delay(120);
+        return buildSimulatedDockerSession(cleanUrl, username, options.mode);
+      }
+      throw error;
+    }
+  },
+
+  async fetchDockerMe(serverUrl: string, token: string): Promise<DockerServerSession> {
+    const cleanUrl = normalizeServerBaseUrl(serverUrl);
+    const session = await dockerFetch<DockerServerSession>(cleanUrl, "/api/v1/auth/me", {
+      method: "GET",
+      token,
+      timeoutMs: 4500,
+    });
     return {
+      ...session,
+      token,
       serverUrl: cleanUrl,
-      account: {
-        userId: `usr-${username.toLowerCase().replace(/[^a-z0-9_-]/g, "") || "player"}`,
-        username,
-        displayName: username,
-        role: options.mode === "register" ? "member" : "owner",
-        loggedInAt: now,
-      },
-      assistEasyTierRelay,
-      assistTailscaleControlUrl,
-      sfuEndpoint,
-      lobbyRooms: [
-        {
-          roomId: "guild-apex-squad",
-          roomName: "常驻一号房 · Apex 车队",
-          mode: "easytier",
-          hostName: "Kuro",
-          maxMembers: 6,
-          ticketUri: encodeDemoTicket("常驻一号房 · Apex 车队", "easytier"),
-          assistedRelay: true,
-          persistent: true,
-          members: [
-            { username: "kuro", displayName: "Kuro", role: "owner", online: true, invitedBy: null, joinedAt: now - 86_400_000 },
-            { username: "echo", displayName: "Echo", role: "member", online: true, invitedBy: "kuro", joinedAt: now - 43_200_000 },
-            { username: "nova", displayName: "Nova", role: "member", online: false, invitedBy: "echo", joinedAt: now - 7_200_000 },
-            { username, displayName: username, role: "member", online: false, invitedBy: "kuro", joinedAt: now - 3_600_000 },
-          ],
-        },
-        {
-          roomId: "guild-val-scrim",
-          roomName: "瓦罗兰特 5 排 · 常驻房",
-          mode: "tailscale",
-          hostName: "Nova",
-          maxMembers: 8,
-          ticketUri: encodeDemoTicket("瓦罗兰特 5 排 · 常驻房", "tailscale"),
-          assistedRelay: true,
-          persistent: true,
-          members: [
-            { username: "nova", displayName: "Nova", role: "owner", online: true, invitedBy: null, joinedAt: now - 172_800_000 },
-            { username: "orbit", displayName: "Orbit", role: "member", online: false, invitedBy: "nova", joinedAt: now - 21_600_000 },
-            { username, displayName: username, role: "member", online: false, invitedBy: "nova", joinedAt: now - 5_400_000 },
-          ],
-        },
-        {
-          roomId: "guild-raid-sfu",
-          roomName: "团本观战大厅 · SFU",
-          mode: "docker",
-          hostName: "Echo",
-          maxMembers: 24,
-          ticketUri: encodeDemoTicket("团本观战大厅 · SFU", "docker"),
-          assistedRelay: true,
-          persistent: true,
-          members: [
-            { username: "echo", displayName: "Echo", role: "owner", online: true, invitedBy: null, joinedAt: now - 259_200_000 },
-            { username: "kuro", displayName: "Kuro", role: "member", online: true, invitedBy: "echo", joinedAt: now - 108_000_000 },
-            { username: "orbit", displayName: "Orbit", role: "member", online: true, invitedBy: "kuro", joinedAt: now - 14_400_000 },
-          ],
-        },
-      ],
-      simulated: true,
+      simulated: false,
     };
+  },
+
+  async listDockerRooms(serverUrl: string, token: string): Promise<DockerLobbyRoom[]> {
+    return dockerFetch<DockerLobbyRoom[]>(serverUrl, "/api/v1/rooms", {
+      method: "GET",
+      token,
+      timeoutMs: 4500,
+    });
+  },
+
+  async createDockerRoom(
+    serverUrl: string,
+    token: string,
+    options: { roomName: string; mode: NetworkMode; maxMembers?: number },
+  ): Promise<DockerLobbyRoom> {
+    return dockerFetch<DockerLobbyRoom>(serverUrl, "/api/v1/rooms", {
+      method: "POST",
+      token,
+      body: {
+        roomName: options.roomName,
+        mode: options.mode,
+        maxMembers: options.maxMembers ?? (options.mode === "docker" ? 24 : 12),
+      },
+      timeoutMs: 5000,
+    });
+  },
+
+  async deleteDockerRoom(serverUrl: string, token: string, roomId: string): Promise<void> {
+    await dockerFetch<void>(serverUrl, `/api/v1/rooms/${encodeURIComponent(roomId)}`, {
+      method: "DELETE",
+      token,
+      timeoutMs: 5000,
+    });
+  },
+
+  async setDockerRoomPresence(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+    online: boolean,
+  ): Promise<DockerLobbyRoom> {
+    return dockerFetch<DockerLobbyRoom>(serverUrl, `/api/v1/rooms/${encodeURIComponent(roomId)}/presence`, {
+      method: "POST",
+      token,
+      body: { online },
+      timeoutMs: 4500,
+    });
+  },
+
+  async inviteDockerRoomMember(
+    serverUrl: string,
+    token: string,
+    roomId: string,
+    username: string,
+  ): Promise<DockerLobbyRoom> {
+    return dockerFetch<DockerLobbyRoom>(serverUrl, `/api/v1/rooms/${encodeURIComponent(roomId)}/invite`, {
+      method: "POST",
+      token,
+      body: { username },
+      timeoutMs: 5000,
+    });
   },
 
   createRoom(options: CreateRoomOptions): Promise<RoomSnapshot> {
@@ -316,13 +588,16 @@ export const lanvoxApi = {
     if (isTauri) return invoke<RoomSnapshot>("join_room", { ...options });
     if (!/^lanvox:\/\/v1\/\S+$/.test(options.ticketUri)) return Promise.reject(new Error("邀请码应以 lanvox://v1/ 开头，且不能包含空格。"));
     const decoded = decodeDemoTicket(options.ticketUri);
-    return createDemoRoom({
-      roomName: decoded?.roomName ?? "加入的游戏房间",
-      mode: decoded?.mode ?? "easytier",
-      displayName: options.displayName,
-      bootstrapPeers: [],
-      sfuAddr: null,
-    }, options.ticketUri);
+    return createDemoRoom(
+      {
+        roomName: decoded?.roomName ?? "加入的游戏房间",
+        mode: decoded?.mode ?? "easytier",
+        displayName: options.displayName,
+        bootstrapPeers: [],
+        sfuAddr: null,
+      },
+      options.ticketUri,
+    );
   },
 
   async leaveRoom(): Promise<RoomSnapshot> {
@@ -352,12 +627,39 @@ export const lanvoxApi = {
     };
   },
 
+  async listAudioDevices(): Promise<NativeAudioDevice[]> {
+    if (!isTauri) return [];
+    return invoke<NativeAudioDevice[]>("list_audio_devices", {});
+  },
+
+  async setInputGain(gainPercent: number): Promise<number> {
+    const clamped = Math.max(0, Math.min(200, Math.round(gainPercent)));
+    if (!isTauri) return clamped;
+    return invoke<number>("set_input_gain", { gainPercent: clamped });
+  },
+
+  async setPeerVolume(peerId: string, volumePercent: number): Promise<number> {
+    const clamped = Math.max(0, Math.min(200, Math.round(volumePercent)));
+    if (!isTauri) return clamped;
+    return invoke<number>("set_peer_volume", { peerId, volumePercent: clamped });
+  },
+
+  async getAudioTelemetry(): Promise<AudioTelemetry> {
+    if (!isTauri) return emptyAudioTelemetry();
+    return invoke<AudioTelemetry>("get_audio_telemetry", {});
+  },
+
   async updateAudioState(state: AudioState): Promise<RoomSnapshot> {
     if (isTauri) return invoke<RoomSnapshot>("update_audio_state", { ...state });
     demoSnapshot.muted = state.muted || state.deafened;
     demoSnapshot.deafened = state.deafened;
     demoSnapshot.noise_suppression = state.noiseSuppression;
-    if (demoSnapshot.connected) appendDemoLog("INFO", `[DEMO] audio · muted=${demoSnapshot.muted} · deafened=${state.deafened} · denoise=${state.noiseSuppression}`);
+    if (demoSnapshot.connected) {
+      appendDemoLog(
+        "INFO",
+        `[DEMO] audio · muted=${demoSnapshot.muted} · deafened=${state.deafened} · denoise=${state.noiseSuppression}`,
+      );
+    }
     emitDemo();
     return clone(demoSnapshot);
   },
