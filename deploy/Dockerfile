@@ -5,10 +5,12 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 
 # The root manifest lists every workspace member, so copy their manifests too.
-# Cargo.lock is currently ignored by the repository; resolve once, then build locked.
-COPY Cargo.toml ./
+# Keep the same dependency graph as local builds and CI.
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo generate-lockfile && cargo build --release -p lanvox-server --locked
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release -p lanvox-server --locked
 
 FROM alpine:3.23
 RUN apk add --no-cache ca-certificates tzdata

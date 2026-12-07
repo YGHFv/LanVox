@@ -1,0 +1,11 @@
+# The server build needs only the workspace manifest, lockfile and crate sources.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+crates/**/target/
+crates/**/*.pem
+crates/**/*.key
+crates/**/*.jks
+crates/**/.env*

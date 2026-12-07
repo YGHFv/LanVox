@@ -1,0 +1,89 @@
+# LanVox 打包与发布
+
+应用 ID 为 `com.ygvlive.lanvox`。当前发布目标为 Windows x64（NSIS EXE、MSI）、Android ARM64（签名 APK、AAB）和 Linux amd64 Docker Server。
+
+## 自动化流程
+
+- `.github/workflows/ci.yml`：main 提交、PR、手动运行时，执行两个 Rust 工作区的格式检查、测试和严格 Clippy，前端生产构建、打包脚本契约测试，以及 Docker 构建与容器内 HTTP 健康检查。
+- `.github/workflows/release.yml`：推送 `v*` 标签后先执行相同质量检查，再构建 Windows 和 Android 包，校验 SHA-256，推送 GHCR 镜像并创建 GitHub Release **草稿**。草稿可审核后正式发布。
+- 手动运行 Release 工作流需要输入与清单一致的版本标签；默认只上传 Actions artifacts。选中 `publish` 后才推送镜像和创建草稿。已有标签必须指向本次运行的提交，工作流拒绝覆盖正式发布的 Release。
+
+打包 artifacts 保留 14 天。GitHub Release 草稿中附带安装包和两个平台各自的 `SHA256SUMS-*.txt`。Docker 地址为 `ghcr.io/yghfv/lanvox/server:0.1.0`；正式版本还生成主次版本及 `latest` 标签。当前工作流只支持数字形式的 `major.minor.patch`，以兼容 Android 与 MSI 版本规则。
+
+## 固定依赖与版本
+
+使用 Rust 1.92.0、Node.js 22、`packageManager` 指定的 pnpm 10.28.0。根工作区和独立 Tauri 工作区的 `Cargo.lock` 均受版本管理，桌面端构建使用 `--locked`，Android 构建在导出产物前检查锁文件未发生改变。
+
+发布前同步以下四处版本：根 `Cargo.toml` 的 `[workspace.package]`、`apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json`。修改 Rust 清单后更新两个锁文件并完成检查。
+
+```powershell
+node scripts/check-release.mjs v0.1.0
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`check-release.mjs` 校验四处版本、标签与应用 ID。Android versionCode 由 Tauri 根据版本生成；版本必须持续递增，Play Console 已使用过的 versionCode 不可复用。
+
+## Windows 本地打包
+
+需要 PowerShell 7、Rust MSVC、Visual Studio C++ Build Tools、Node.js、pnpm。首次运行 Tauri bundler 会下载 WiX、NSIS 和 WebView2 引导程序，需要访问其下载地址。
+
+```powershell
+pnpm --dir apps/desktop install --frozen-lockfile
+cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+./scripts/build-windows.ps1 -CheckOnly
+./scripts/build-windows.ps1
+```
+
+输出目录：`dist/releases/windows/`。安装包包含 EasyTier 2.0.3 的 `Packet.dll`，从 Cargo registry 原始依赖中定位，不要求用户另行安装 Npcap。自定义 Cargo vendor 可通过 `EASYTIER_WINDOWS_LIB_DIR` 指定包含 `Packet.lib`、`Packet.dll` 的目录。NSIS 安装程序支持简体中文和英文，MSI 默认英文，并在需要时安装 WebView2。
+
+当前未配置 Windows Authenticode 代码签名证书；生成的 Windows 安装包未签名。Android 签名密钥不适用于 Windows 签名。
+
+## Android 本地签名打包
+
+需要 JDK 21 或更新版本，Android SDK Platform 36、Build Tools 36.0.0、NDK 28.2.13676358，以及 `aarch64-linux-android` Rust target。EasyTier 构建还需要主机 protobuf 工具，原生音频依赖需要 CMake。详细说明见 [ANDROID.md](ANDROID.md)。
+
+```powershell
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:JAVA_HOME = 'C:\Program Files\Android\Android Studio1\jbr'
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:JAVA_HOME\bin;$env:PATH"
+rustup target add aarch64-linux-android
+pnpm --dir apps/desktop install --frozen-lockfile
+./scripts/build-android.ps1 -CheckOnly
+./scripts/build-android.ps1
+```
+
+本机默认复用 `E:\MTool\Work\reamicro\signing\reamicro-release.jks` 和同目录的 `reamicro-release-secrets.txt`，不会修改原文件。可用 `-SigningDirectory` 覆盖目录。脚本从 secrets 文件读取 `REAMICRO_RELEASE_KEY_ALIAS`、`REAMICRO_RELEASE_STORE_PASSWORD`、`REAMICRO_RELEASE_KEY_PASSWORD`，不把密码写入 Gradle 配置或命令参数。
+
+也可直接设置环境变量 `ANDROID_KEYSTORE_FILE`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；CI 使用 `ANDROID_KEYSTORE_BASE64` 代替文件路径。
+
+脚本在未初始化时生成 `gen/android`，随后运行 `scripts/prepare-android.mjs`，重复应用 SDK/NDK、签名配置与网络状态权限。该脚本检测到旧包名或已有自定义签名配置会报错，防止覆盖手工改造。生成工程仍不提交，任何新增原生定制应保存为可重复应用的代码或插件。
+
+输出目录：`dist/releases/android/`。脚本会校验 APK 的包名、版本、ARM64 ABI、16 KB ZIP 对齐、APK/AAB 签名完整性，以及证书 SHA-256 与指定 keystore 一致，随后生成校验和。两个平台脚本都要求输出目录为空，避免混入旧版本；重新构建前请归档旧产物。Android 允许 Gradle 复用已验证的构建缓存。
+
+## GitHub Android Secrets
+
+仓库 Actions 使用以下四个 Repository secrets：
+
+| Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | JKS 原始字节的 Base64 |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore 密码 |
+| `ANDROID_KEY_ALIAS` | 签名条目别名 |
+| `ANDROID_KEY_PASSWORD` | 私钥密码 |
+
+密钥通过环境变量传给单个构建步骤，JKS 临时文件保存在忽略的 `.packaging/` 下，在成功和异常退出时清理。密码和密钥禁止写入日志、提交或 artifacts。GHCR 使用当前工作流的 `GITHUB_TOKEN`，不需要额外个人 token。
+
+## Docker Server
+
+```powershell
+docker build -f deploy/Dockerfile -t lanvox-server:local .
+docker compose -f deploy/docker-compose.yml up -d --build
+docker exec lanvox-node lanvox-server healthcheck
+```
+
+Docker 使用根锁文件，仅构建 `lanvox-server`，镜像不包含桌面前端或 Android 密钥。现有 Compose 保留本地 build 模式；使用 GHCR 镜像时可通过自己的 Compose 覆盖 `image`，并使用 `--no-build` 启动。镜像提供 HTTP 控制平面，外部 EasyTier 中继、Tailscale 和 SFU 的配置边界见现有部署文档与 Compose 注释。
+
+## 发布验收边界
+
+自动构建和签名校验之外，正式发布前仍需要 Windows 安装/卸载、Android 签名安装/升级、实际联网与音频设备验收。Android 当前未实现麦克风运行时授权及前台 Service，打包成功不代表后台语音已具备上线条件。具体原生生命周期工作列在 [ANDROID.md](ANDROID.md)。

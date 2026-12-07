@@ -4,6 +4,8 @@
 
 完整技术架构与落地执行方案见：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[docs/RELEASING.md](docs/RELEASING.md)。Android 包名为 `com.ygvlive.lanvox`。
+
 ## 核心特性规划
 - **默认无 TUN 用户态组网**：零管理员权限、零系统路由污染、零宿主机端口暴露（可选开启带 WFP 白名单的游戏局域网联机 TUN 模式）。
 - **三模网络内核切换**：EasyTier（国内主力 P2P）、Tailscale `tsnet`（海外/复杂 NAT Sidecar）、自建 Docker SFU/中继。
@@ -38,8 +40,8 @@ LanVox/
 ## 快速开始
 
 ### 环境要求
-- Rust `1.85+`（已验证 `1.92.0`）
-- Node.js `20+` 与 `pnpm`（桌面前端开发）
+- Rust `1.92.0`（与打包 CI 一致）
+- Node.js `22` 与 pnpm `10.28.0`（桌面前端开发）
 - Go `1.22+`（仅编译 `sidecars/tsnet-helper` 时需要）
 
 ### 编译与测试核心 Rust Workspace

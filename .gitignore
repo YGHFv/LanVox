@@ -1,7 +1,6 @@
 # Rust
 /target
 **/target
-Cargo.lock
 
 # Node / Frontend / Tauri
 node_modules/
@@ -20,6 +19,12 @@ deploy/data/
 *.key
 .env
 .env.*
+*.jks
+*.keystore
+keystore.properties
+*release-secrets.txt
+*release-base64.txt
+/.packaging/
 
 # IDE & OS
 .vscode/

@@ -10,7 +10,7 @@ LanVox 的 Tauri v2 外壳采用标准的桌面 / 移动端共用入口：
 - `get_platform_info` 是无参数、无副作用的 Tauri command，返回 `os`、`arch`、`is_mobile`、`supports_tun_mode`。Android ARM64 示例为 `{"os":"android","arch":"aarch64","is_mobile":true,"supports_tun_mode":false}`。当前网络内核仅支持 No-TUN，因此桌面端也返回 `supports_tun_mode: false`；这不是操作系统理论能力或授权状态查询。
 - 所有既有命令及 `RoomSnapshotDto` 字段保持原样。桌面窗口保留默认 `1480 × 940`，最小值调整为 `380 × 600`，可拖窄预览响应式界面；这不等于已经实现移动端 UI。
 
-**底座改造不代表 Android 语音产品已经交付。** 当前 `lanvox-audio` 只有配置模型，尚未接入 cpal、原生麦克风授权或 Android 前台 Service。本指南第 5 节列出上线前必须补齐的原生集成；Windows 的 `cargo test` 也不能替代 Android 编译、签名与真机验收。
+`lanvox-audio` 已接入 cpal 0.15.3，Android 使用 Oboe，ARM64 跨编译检查通过。当前尚未实现原生麦克风运行时授权或 Android 前台 Service，本指南第 5 节列出上线前必须补齐的原生集成。打包发布脚本、正式包名 `com.ygvlive.lanvox`、复用签名密钥及 GitHub Actions 配置以 [RELEASING.md](RELEASING.md) 为准；构建成功不能替代真机音频验收。
 
 ## 2. 为什么默认免 Root、免 VpnService
 
@@ -26,8 +26,8 @@ LanVox 只为自身的房间与媒体交换数据，不接管其他 App 的网�
 
 以下命令从**仓库根目录**执行。桌面端仍需 Rust MSVC 工具链、Visual Studio C++ Build Tools 与 WebView2；Android 开发还需要：
 
-- Node.js、pnpm，以及项目 `apps/desktop/package.json` 指定的 Tauri v2 CLI。
-- Android Studio 与其内置 JDK/JBR。
+- Node.js 22、pnpm 10.28.0，以及项目 `apps/desktop/pnpm-lock.yaml` 锁定的 Tauri v2 CLI。
+- Android Studio 与其内置 JDK/JBR（JDK 21 或更新版本）。
 - 在 Android Studio 的 **SDK Manager** 安装 Android SDK Platform、Platform-Tools、Build-Tools、Command-line Tools 和 **NDK (Side by side)**。使用与生成的 Gradle 工程 / Tauri CLI 兼容的 NDK，并安装对应 SDK Platform；不要凭本指南硬编码一个永久不变的“最新”版本。
 - 接受 Android SDK licenses。使用真机时启用开发者选项和 USB 调试，确认 `adb devices` 显示为 `device` 而非 `unauthorized`；模拟器需安装匹配架构的系统镜像。
 
@@ -62,7 +62,7 @@ pnpm --dir apps/desktop install --frozen-lockfile
 pnpm --dir apps/desktop tauri android init
 ```
 
-生成的 Android Studio 工程位于 `apps/desktop/src-tauri/gen/android/`。本仓库默认忽略 `src-tauri/gen/`；初始化仅生成本地工程，不会自动交付原生权限、Service 或签名配置。团队需要将后续 Kotlin、Manifest 和 Gradle 定制保存在受版本控制的移动插件 / 模板或可重放补丁中，并在 CI 初始化后应用，不能只改一个开发者的被忽略目录。
+生成的 Android Studio 工程位于 `apps/desktop/src-tauri/gen/android/`。本仓库默认忽略 `src-tauri/gen/`；裸初始化仅生成本地工程；正式构建请使用 scripts/build-android.ps1 自动应用签名与 SDK/NDK 配置。麦克风运行时授权和前台 Service 仍需独立实现。团队需要将后续 Kotlin、Manifest 和 Gradle 定制保存在受版本控制的移动插件 / 模板或可重放补丁中，并在 CI 初始化后应用，不能只改一个开发者的被忽略目录。
 
 不要删除或覆盖已经定制的 `gen/android` 再随意重新初始化。修改 `identifier` 或库名后，需要同步原生工程中的包名 / native library 引用并重新验证。
 
@@ -76,15 +76,7 @@ pnpm --dir apps/desktop tauri android dev
 pnpm --dir apps/desktop tauri android dev --open
 ```
 
-**当前仓库的 Vite 配置未显式绑定外部地址。** Windows 真机调试时，设备不能访问电脑自己的 `localhost`；Tauri 能重写 `devUrl`，但不会自动让 Vite 监听网卡。可在本地新增平台配置 `apps/desktop/src-tauri/tauri.android.conf.json`，让 CLI 自动合并以下内容，随后仍运行上面的 `android dev` 命令：
-
-```json
-{
-  "build": {
-    "beforeDevCommand": "pnpm dev --host 0.0.0.0"
-  }
-}
-```
+仓库已提供 `apps/desktop/src-tauri/tauri.android.conf.json`，Android 调试时让 Vite 监听 `0.0.0.0`。Windows 真机不能访问电脑自己的 `localhost`，需要由 Tauri 选择设备可达的开发机地址。
 
 如果有多个网卡，可加 `--force-ip-prompt` 或 `--host <电脑局域网IP>` 选择手机可达的网卡；手机与电脑需在可互通网络，Windows 防火墙仅对可信开发网络放行 TCP 1420。不要将 Vite 开发服务暴露到公网。必要时检查 HMR 的设备可达地址；后续前端可按 Tauri 官方 Vite 示例使用 `TAURI_DEV_HOST`。
 
@@ -105,7 +97,14 @@ pnpm --dir apps/desktop tauri android build --aab
 
 CLI 会执行配置中的 `pnpm build`，把前端静态产物打包进 App；release 不依赖开发电脑上的 Vite 服务。APK 查找 `apps/desktop/src-tauri/gen/android/app/build/outputs/apk/`，AAB 查找同级 `outputs/bundle/`，具体 flavor / ABI / 文件名以 CLI 和 Gradle 输出为准。`--split-per-abi` 可生成按架构拆分的产物。
 
-**release 构建命令不等于已经配置生产签名。** 按 Tauri Android 签名指南生成并备份上传密钥，在 `gen/android/keystore.properties` 配置 `password`、`keyAlias`、`storeFile`，并在 `gen/android/app/build.gradle.kts` 的 release `signingConfigs` / `buildTypes` 中引用。使用私有 CI secrets 注入密钥与密码，绝不提交 keystore 或明文口令；区分 Google Play App Signing 的应用签名密钥与上传密钥。发布前确认包标识 `io.lanvox.desktop` 是否为团队正式拥有且要长期使用的 ID，设置递增版本号，并按发布时的商店要求确定 target SDK 与 native library 兼容性。
+正式签名发布使用仓库脚本，而非上述裸 CLI 命令：
+
+```powershell
+./scripts/build-android.ps1 -CheckOnly
+./scripts/build-android.ps1
+```
+
+脚本默认复用 `E:\MTool\Work\reamicro\signing` 的 keystore，包名固定为 `com.ygvlive.lanvox`，生成 ARM64 APK 与 AAB 并验证包名、签名和证书。CI 使用四项 `ANDROID_*` repository secrets。密码只经环境变量传递，生成工程不保存口令。完整依赖、产物目录和发布工作流见 [RELEASING.md](RELEASING.md)。
 
 ## 5. 生产上线必补的原生权限与前台 Service
 
@@ -154,7 +153,7 @@ Android 13+ 应在合适时机请求 `POST_NOTIFICATIONS`，提供明确的房�
 5. 退出房间、通知“挂断”、权限撤销、音频初始化失败时，幂等停止录音、释放 QUIC / overlay 资源，调用 `stopForeground()` 与 `stopSelf()`。处理音频焦点、来电、耳机 / 蓝牙切换、采样率变化及 Wi-Fi / 蜂窝切换。长时间仅播放而不录音的场景需另行评估 `mediaPlayback` 类型及对应权限，不能滥用麦克风服务。
 6. 若实测确需 CPU / Wi-Fi 锁，按最小权限单独评估 `WAKE_LOCK` 等能力，严格配对 acquire / release；不要以“免 Root”为由默认申请所有后台或电池白名单权限。
 
-cpal 后端接入时还需验证 Android 上下文初始化、实际录音数据与回放、实时回调不阻塞、设备路由与 AEC 策略。桌面进程内录 / 系统音频捕获不能直接迁移为 Android 功能。
+cpal Android 后端上线前还需验证 Android 上下文初始化、实际录音数据与回放、实时回调不阻塞、设备路由与 AEC 策略。桌面进程内录 / 系统音频捕获不能直接迁移为 Android 功能。
 
 ## 6. 自建 Docker 协同服务器的网络边界
 

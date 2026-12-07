@@ -70,7 +70,11 @@ impl RoomTicket {
     pub fn to_uri(&self) -> Result<String, ProtoError> {
         let mut buf = Vec::new();
         ciborium::into_writer(self, &mut buf).map_err(|e| ProtoError::Cbor(e.to_string()))?;
-        Ok(format!("{}{}", TICKET_URI_PREFIX, bs58::encode(buf).into_string()))
+        Ok(format!(
+            "{}{}",
+            TICKET_URI_PREFIX,
+            bs58::encode(buf).into_string()
+        ))
     }
 
     pub fn from_uri(uri: &str) -> Result<Self, ProtoError> {

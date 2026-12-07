@@ -1,0 +1,243 @@
+name: Release packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag matching all manifests (for example v0.1.0)'
+        required: true
+        type: string
+      publish:
+        description: 'Create/update a GitHub draft release and publish the Docker image to GHCR'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  version:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check tag against manifests
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          DO_PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          node scripts/check-release.mjs "$RELEASE_TAG"
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)" || {
+              echo 'The requested tag already points to a different commit; select that tag as the workflow ref.' >&2
+              exit 1
+            }
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "publish=$DO_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/server" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Quality gates
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_tag: ${{ needs.version.outputs.tag }}
+
+  windows:
+    name: Windows x64 NSIS and MSI
+    needs: [version, checks]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '29.3'
+          repo-token: ${{ github.token }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: windows-release
+      - run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Fetch locked Rust dependencies and bundled Windows runtime DLL
+        run: cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Build installers and SHA-256 checksums
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanvox-windows-x64
+          path: dist/releases/windows/*
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Signed Android ARM64 APK and AAB
+    needs: [version, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Install Android platform and native build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake ninja-build pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: android-release
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('apps/desktop/pnpm-lock.yaml', 'scripts/prepare-android.mjs') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Build and verify signed packages
+        shell: pwsh
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./scripts/build-android.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanvox-android-arm64
+          path: dist/releases/android/*
+          if-no-files-found: error
+          retention-days: 14
+
+  docker:
+    name: Docker GHCR image
+    needs: [version, checks, windows, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: needs.version.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: metadata
+        with:
+          images: ${{ needs.version.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.version.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.version.outputs.tag }}
+            type=sha
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          push: ${{ needs.version.outputs.publish == 'true' }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha,scope=server-amd64
+          cache-to: type=gha,mode=max,scope=server-amd64
+          provenance: mode=max
+          sbom: true
+
+  draft:
+    name: Assemble GitHub draft release
+    needs: [version, windows, android, docker]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lanvox-*
+          path: release-assets
+          merge-multiple: true
+      - name: Verify package checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS-windows.txt
+          sha256sum -c SHA256SUMS-android.txt
+      - name: Create or update a draft with verified assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          IMAGE: ${{ needs.version.outputs.image }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Refuse to alter an already published release during a rerun.
+          if gh release view "$RELEASE_TAG" --json isDraft >/tmp/lanvox-release.json 2>/dev/null; then
+            test "$(jq -r .isDraft /tmp/lanvox-release.json)" = true
+          else
+            printf 'Windows x64: NSIS / MSI. Android ARM64: signed APK / AAB.\n\nDocker: `%s:%s`\n\nVerify downloads against the attached SHA-256 checksum files.\n' "$IMAGE" "$VERSION" > /tmp/lanvox-notes.md
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" --title "LanVox $RELEASE_TAG" --notes-file /tmp/lanvox-notes.md
+          fi
+          gh release upload "$RELEASE_TAG" release-assets/* --clobber
