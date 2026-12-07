@@ -32,3 +32,5 @@ keystore.properties
 *.swp
 .DS_Store
 Thumbs.db
+apps/desktop/test-results/
+apps/desktop/playwright-report/

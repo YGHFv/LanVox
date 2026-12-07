@@ -7,6 +7,7 @@ pub mod capture;
 pub mod codec;
 pub mod frame_capture;
 pub mod h264;
+pub mod native_render;
 pub mod pacing;
 pub mod packetizer;
 pub mod probe;
@@ -19,6 +20,9 @@ pub use frame_capture::{
     resize_rgba_to_fit, CapturedFrame, FrameCapturer, SyntheticCapturer, WindowsFrameCapturer,
     MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS,
 };
+#[cfg(windows)]
+pub use native_render::NativeRenderSurface;
+pub use native_render::{NativeFit, NativeSurfaceLayout, NativeSurfaceStatus};
 pub use pacing::{BitrateController, BitrateDecision, FramePacer};
 pub use packetizer::{
     EncodedVideoFrame, VideoDepacketizer, VideoDepacketizerConfig, VideoPacket, VideoPacketizer,
@@ -35,6 +39,10 @@ use thiserror::Error;
 pub enum VideoError {
     #[error("encoded video frame is empty")]
     EmptyFrame,
+    /// Normal rate-control admission: no frame ID or decoder reference advanced.
+    /// Callers should wait for the next capture slot, without requesting an IDR.
+    #[error("video frame skipped by encoder rate control")]
+    FrameSkipped,
     #[error("video frame needs {fragments} fragments; at most 255 are supported")]
     TooManyFragments { fragments: usize },
     #[error("invalid video configuration: {0}")]

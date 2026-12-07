@@ -18,12 +18,13 @@
         "height": 940,
         "minWidth": 380,
         "minHeight": 600,
-        "resizable": true
+        "resizable": true,
+        "visible": false
       }
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-src 'none'",
-      "capabilities": ["default"]
+      "capabilities": ["default", "screen-viewer"]
     }
   },
   "bundle": {

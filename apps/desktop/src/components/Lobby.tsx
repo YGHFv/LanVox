@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import {
   Check,
   ChevronDown,
@@ -17,13 +17,13 @@ import {
   X,
 } from "lucide-react";
 import { type DockerLobbyRoom, type NetworkMode } from "../lib/lanvoxApi";
-import { useLanVoxStore } from "../store/useLanVoxStore";
+import { useLanVoxStore, usePreference } from "../store/useLanVoxStore";
 import { IconButton, Select, Spinner, Tag, modeLabels } from "./ui";
 
 const modes = [
   { id: "easytier", name: "EasyTier", hint: "P2P 主力", icon: Waypoints },
   { id: "tailscale", name: "Tailscale", hint: "tsnet", icon: Globe2 },
-  { id: "docker", name: "纯 Docker SFU", hint: "中心转发", icon: Container },
+  { id: "docker", name: "纯 Docker SFU", hint: "媒体接入待完成", icon: Container },
 ] as const;
 
 function DockerRoomRow({ room }: { room: DockerLobbyRoom }) {
@@ -196,19 +196,15 @@ function DockerServerBar() {
   } = useLanVoxStore();
   const [open, setOpen] = useState(false);
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
-  const [serverUrl, setServerUrl] = useState(dockerServer.serverUrl);
-  const [username, setUsername] = useState(dockerServer.account?.username ?? "");
+  const [serverUrl, setServerUrl] = usePreference("serverUrlDraft");
+  const [username, setUsername] = usePreference("serverUsername");
   const [password, setPassword] = useState("");
   const [validation, setValidation] = useState("");
 
   const [newRoomOpen, setNewRoomOpen] = useState(false);
-  const [newRoomName, setNewRoomName] = useState("");
-  const [newRoomMode, setNewRoomMode] = useState<NetworkMode>("easytier");
+  const [newRoomName, setNewRoomName] = usePreference("persistentRoomName");
+  const [newRoomMode, setNewRoomMode] = usePreference("persistentRoomMode");
   const [newRoomError, setNewRoomError] = useState("");
-
-  useEffect(() => {
-    setServerUrl(dockerServer.serverUrl);
-  }, [dockerServer.serverUrl]);
 
   async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -246,7 +242,6 @@ function DockerServerBar() {
       setNewRoomError(result.message);
       return;
     }
-    setNewRoomName("");
     setNewRoomOpen(false);
   }
 
@@ -432,10 +427,10 @@ function DockerServerBar() {
 
 function CreateRoomPanel() {
   const { displayName, setDisplayName, dockerServer, createRoom, busy, initialized } = useLanVoxStore();
-  const [roomName, setRoomName] = useState("开黑语音房");
-  const [mode, setMode] = useState<NetworkMode>("easytier");
-  const [bootstrap, setBootstrap] = useState("tcp://public.easytier.top:11010");
-  const [sfuAddr, setSfuAddr] = useState("");
+  const [roomName, setRoomName] = usePreference("roomName");
+  const [mode, setMode] = usePreference("networkMode");
+  const [bootstrap, setBootstrap] = usePreference("bootstrap");
+  const [sfuAddr, setSfuAddr] = usePreference("sfuAddr");
   const [validation, setValidation] = useState("");
 
   const dockerRelayActive = dockerServer.connected && dockerServer.autoInjectRelay && Boolean(dockerServer.assistEasyTierRelay);

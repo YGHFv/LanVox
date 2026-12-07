@@ -86,6 +86,53 @@ impl Drop for PeerConnection {
 
 type Connections = Arc<Mutex<BTreeMap<String, PeerConnection>>>;
 
+/// An owned dial operation lets the room release its session mutex before a
+/// network handshake. Shutdown invalidates outstanding dialers through stopped.
+pub(crate) struct VoicePeerConnector {
+    endpoint: Arc<QuicMediaEndpoint>,
+    local_peer_id: String,
+    trusted: Arc<BTreeMap<String, CertificateFingerprint>>,
+    connections: Connections,
+    media: PeerMedia,
+    stopped: Arc<AtomicBool>,
+}
+
+impl VoicePeerConnector {
+    pub(crate) async fn connect_peer(
+        &self,
+        peer_id: &str,
+        remote: SocketAddr,
+    ) -> Result<(), VoiceSessionError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(VoiceSessionError::Stopped);
+        }
+        let expected = self.trusted.get(peer_id).ok_or(VoiceSessionError::Trust(
+            "peer is not in the authenticated allowlist",
+        ))?;
+        let peer = self.endpoint.connect(remote).await?;
+        if self.stopped.load(Ordering::Acquire) {
+            peer.close();
+            return Err(VoiceSessionError::Stopped);
+        }
+        if peer.peer_fingerprint().as_ref() != Some(expected) {
+            peer.close();
+            return Err(VoiceSessionError::Trust(
+                "address authenticated as a different peer",
+            ));
+        }
+        register_peer(
+            &self.local_peer_id,
+            peer_id.to_owned(),
+            peer,
+            true,
+            &self.connections,
+            &self.media,
+            &self.stopped,
+        );
+        Ok(())
+    }
+}
+
 struct InboundVideo {
     peer_id: String,
     packet: VideoPacket,
@@ -479,34 +526,29 @@ impl VoiceSession {
         peer_id: &str,
         remote: SocketAddr,
     ) -> Result<(), VoiceSessionError> {
+        self.peer_connector()?.connect_peer(peer_id, remote).await
+    }
+
+    pub(crate) fn peer_connector(&self) -> Result<VoicePeerConnector, VoiceSessionError> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(VoiceSessionError::Stopped);
         }
-        let expected = self.trusted.get(peer_id).ok_or(VoiceSessionError::Trust(
-            "peer is not in the authenticated allowlist",
-        ))?;
-        let peer = self
-            .endpoint
-            .as_ref()
-            .ok_or(VoiceSessionError::Stopped)?
-            .connect(remote)
-            .await?;
-        if peer.peer_fingerprint().as_ref() != Some(expected) {
-            peer.close();
-            return Err(VoiceSessionError::Trust(
-                "address authenticated as a different peer",
-            ));
-        }
-        register_peer(
-            &self.local_peer_id,
-            peer_id.to_owned(),
-            peer,
-            true,
-            &self.connections,
-            self.media.as_ref().ok_or(VoiceSessionError::Stopped)?,
-            &self.stopped,
-        );
-        Ok(())
+        Ok(VoicePeerConnector {
+            endpoint: self
+                .endpoint
+                .as_ref()
+                .ok_or(VoiceSessionError::Stopped)?
+                .clone(),
+            local_peer_id: self.local_peer_id.clone(),
+            trusted: self.trusted.clone(),
+            connections: self.connections.clone(),
+            media: self
+                .media
+                .as_ref()
+                .ok_or(VoiceSessionError::Stopped)?
+                .clone(),
+            stopped: self.stopped.clone(),
+        })
     }
 
     pub fn disconnect_peer(&self, peer_id: &str) {

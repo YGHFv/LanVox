@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Check,
   Container,
+  Download,
+  FileJson,
   Headphones,
   LogOut,
   Mic,
@@ -9,12 +11,19 @@ import {
   Moon,
   Palette,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sun,
   X,
 } from "lucide-react";
 import { isTauri, lanvoxApi, type NativeAudioDevice } from "../lib/lanvoxApi";
-import { useLanVoxStore, describeError, type SettingsTab, type ThemePreset } from "../store/useLanVoxStore";
+import {
+  MAX_PREFERENCES_FILE_BYTES,
+  parsePreferencesImport,
+  preferenceCacheSummary,
+  type PreferencesProfile,
+} from "../lib/preferences";
+import { useLanVoxStore, usePreference, describeError, type SettingsTab, type ThemePreset } from "../store/useLanVoxStore";
 import { IconButton, Select, Spinner, Tag, type SelectOption } from "./ui";
 
 function SwitchRow({
@@ -22,11 +31,13 @@ function SwitchRow({
   hint,
   checked,
   onChange,
+  disabled = false,
 }: {
   label: string;
   hint: string;
   checked: boolean;
   onChange: (value: boolean) => void;
+  disabled?: boolean;
 }) {
   return (
     <label className="switch-row">
@@ -34,7 +45,7 @@ function SwitchRow({
         <strong>{label}</strong>
         <small>{hint}</small>
       </span>
-      <input type="checkbox" role="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span className="switch-ui" aria-hidden="true" />
     </label>
   );
@@ -309,13 +320,13 @@ function AudioTab() {
       </div>
 
       <div className="settings-group">
-        <h4>AI 降噪</h4>
+        <h4>麦克风降噪</h4>
         <div className="seg-control seg-3" role="radiogroup">
           {(
             [
               { value: "Off", name: "关闭" },
               { value: "RnNoise", name: "RNNoise" },
-              { value: "DeepFilterNet3", name: "DeepFilterNet3" },
+              { value: "DeepFilterNet3", name: "轻量扩展器" },
             ] as const
           ).map((opt) => (
             <button
@@ -331,14 +342,15 @@ function AudioTab() {
             </button>
           ))}
         </div>
+        <p className="muted-sm">RNNoise 使用神经网络降噪；轻量扩展器是兼容旧配置的自适应门限处理，尚未加载 DeepFilterNet3 模型。</p>
       </div>
 
       <div className="settings-group">
         <h4>音频处理</h4>
-        <SwitchRow label="回声消除（AEC）" hint="抑制扬声器外放进入麦克风" checked={preferences.aec} onChange={(aec) => setPreferences({ aec })} />
+        <SwitchRow label="回声消除（AEC，待接入）" hint="当前语音链路未接入回声参考，请使用耳机减少外放回声" checked={false} disabled onChange={() => {}} />
         <SwitchRow label="自动增益（AGC）" hint="平衡说话音量波动" checked={preferences.agc} onChange={(agc) => setPreferences({ agc })} />
-        <SwitchRow label="Opus FEC" hint="弱网丢包前向纠错" checked={preferences.fec} onChange={(fec) => setPreferences({ fec })} />
-        <SwitchRow label="Opus DTX" hint="静音时不发送空闲音频包" checked={preferences.dtx} onChange={(dtx) => setPreferences({ dtx })} />
+        <SwitchRow label="语音 FEC（待接入）" hint="当前编码是 IMA-ADPCM，尚未接入 Opus 或其前向纠错" checked={false} disabled onChange={() => {}} />
+        <SwitchRow label="静音省包" hint="基于语音活动检测抑制静音包，接收端仍使用丢包补偿" checked={preferences.dtx} onChange={(dtx) => setPreferences({ dtx })} />
       </div>
     </div>
   );
@@ -438,12 +450,10 @@ function DockerTab() {
     updateDockerAssistConfig,
   } = useLanVoxStore();
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
-  const [serverUrl, setServerUrl] = useState(dockerServer.serverUrl);
-  const [username, setUsername] = useState(dockerServer.account?.username ?? "");
+  const [serverUrl, setServerUrl] = usePreference("serverUrlDraft");
+  const [username, setUsername] = usePreference("serverUsername");
   const [password, setPassword] = useState("");
   const [validation, setValidation] = useState("");
-
-  useEffect(() => setServerUrl(dockerServer.serverUrl), [dockerServer.serverUrl]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -466,7 +476,7 @@ function DockerTab() {
       <div className="settings-group">
         <h4>自建 Docker 服务器（账户 + 常驻多房 + 辅助组网）</h4>
         <p className="muted-sm">
-          可与 EasyTier、Tailscale 共存：保留多个常驻房间、持久化记忆成员名单、支持成员互邀、私有中继下发与按需 SFU 兜底。
+          可与 EasyTier 配合管理常驻房间、成员和私有引导节点；SFU 媒体接入与自动切流仍待完成。
         </p>
 
         {dockerServer.connected && dockerServer.account ? (
@@ -549,10 +559,11 @@ function DockerTab() {
           onChange={(autoInjectRelay) => updateDockerAssistConfig({ autoInjectRelay })}
         />
         <SwitchRow
-          label="允许 P2P 失败或大房观战回落 SFU"
-          hint={dockerServer.sfuEndpoint ? `兜底节点：${dockerServer.sfuEndpoint}` : "平时走 P2P 直连，不消耗服务器带宽"}
-          checked={dockerServer.sfuFallbackEnabled}
-          onChange={(sfuFallbackEnabled) => updateDockerAssistConfig({ sfuFallbackEnabled })}
+          label="自动回落 SFU（待接入）"
+          hint={dockerServer.sfuEndpoint ? `已配置节点：${dockerServer.sfuEndpoint}；当前尚不切流` : "SFU 媒体协议接入完成后开放"}
+          checked={false}
+          disabled
+          onChange={() => {}}
         />
       </div>
     </div>
@@ -655,17 +666,192 @@ function SecurityTab() {
   );
 }
 
+function PreferencesTab() {
+  const store = useLanVoxStore();
+  const [importText, setImportText] = useState("");
+  const [preview, setPreview] = useState<PreferencesProfile | null>(null);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [readingFile, setReadingFile] = useState(false);
+  const fileVersion = useRef(0);
+  const locked = store.snapshot.connected || Boolean(store.busy) || store.dockerBusy || store.audioPending > 0;
+  const exported = useMemo(() => {
+    try { return { text: store.exportPreferences(), error: "" }; }
+    catch (error) { return { text: "", error: describeError(error) }; }
+  }, [store.preferences, store.displayName]);
+  const exportText = exported.text;
+  const cache = preferenceCacheSummary();
+
+  function editImport(text: string) {
+    fileVersion.current += 1;
+    setImportText(text);
+    setPreview(null);
+    setError("");
+    setStatus("");
+  }
+
+  function validate(text: string) {
+    setError("");
+    setStatus("");
+    setPreview(null);
+    try { setPreview(parsePreferencesImport(text)); }
+    catch (error) { setError(describeError(error)); }
+  }
+
+  async function readFile(file: File | undefined) {
+    if (!file) return;
+    const version = ++fileVersion.current;
+    setError("");
+    setStatus("");
+    setPreview(null);
+    if (file.size > MAX_PREFERENCES_FILE_BYTES) {
+      setError("配置文件不能超过 64 KiB。");
+      return;
+    }
+    setReadingFile(true);
+    try {
+      const text = await file.text();
+      if (version !== fileVersion.current) return;
+      setImportText(text);
+      validate(text);
+    } catch { if (version === fileVersion.current) setError("读取配置文件失败，请重新选择或粘贴配置。"); }
+    finally { setReadingFile(false); }
+  }
+
+  function apply(action: () => void, message: string) {
+    setError("");
+    setStatus("");
+    try {
+      action();
+      setStatus(message);
+      setConfirmReset(false);
+      setPreview(null);
+    } catch (error) { setError(describeError(error)); }
+  }
+
+  function download() {
+    if (exported.error) { setError(exported.error); return; }
+    const url = URL.createObjectURL(new Blob([exportText], { type: "application/json;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "lanvox-preferences-v1.json";
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    // WebView download handling may read the URL after click returns.
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+
+  async function copyConfiguration() {
+    if (exported.error) { setError(exported.error); return; }
+    try {
+      await navigator.clipboard.writeText(exportText);
+      setStatus("已复制配置。");
+      setError("");
+    } catch { setError("剪贴板不可用，请选中上方 JSON 手动复制。"); }
+  }
+
+  return (
+    <div className="settings-stack">
+      <div className="settings-group">
+        <h4>配置导出</h4>
+        <p className="muted-sm">
+          保存昵称、房间与引导节点、音视频和观看偏好。仅导出偏好白名单，不包含登录会话、身份密钥、密码或房票；
+          连接地址的用户凭证、路径、查询参数与片段会移除，私有服务器子路径需在导入后补充。
+        </p>
+        <label className="field">
+          <span>可导出的配置 JSON</span>
+          <textarea value={exportText} readOnly rows={6} spellCheck={false} />
+        </label>
+        {exported.error && <p className="field-error" role="alert">{exported.error}</p>}
+        <div className="server-bar-actions">
+          <button type="button" className="btn btn-subtle btn-sm" disabled={Boolean(exported.error)} onClick={download}>
+            <Download size={12} /> 下载配置 JSON
+          </button>
+          <button type="button" className="btn btn-subtle btn-sm" disabled={Boolean(exported.error)} onClick={() => void copyConfiguration()}>复制配置</button>
+        </div>
+      </div>
+      <div className="settings-group">
+        <h4>配置导入</h4>
+        <p className="muted-sm">选择不超过 64 KiB 的 v1 JSON，或粘贴导出的内容。先校验预览，再替换偏好；不会自动入房或开始共享。</p>
+        {locked && <p className="muted-sm">请先退出房间并等待当前操作完成，再导入、重置或撤销配置。</p>}
+        <label className="field">
+          <span>选择配置文件</span>
+          <input type="file" accept=".json,application/json" disabled={locked || readingFile}
+            onChange={(event) => {
+              void readFile(event.target.files?.[0]);
+              event.target.value = "";
+            }} />
+        </label>
+        <label className="field">
+          <span>待导入配置 JSON</span>
+          <textarea value={importText} rows={6} spellCheck={false} disabled={locked || readingFile}
+            onChange={(event) => editImport(event.target.value)} />
+        </label>
+        <button type="button" className="btn btn-subtle btn-sm" disabled={locked || readingFile || !importText.trim()}
+          onClick={() => validate(importText)}>{readingFile ? <Spinner /> : <FileJson size={12} />} 校验配置</button>
+        {preview && (
+          <div className="connected-box">
+            <div>
+              <strong>校验通过：{preview.displayName || "未填写昵称"}</strong>
+              <small>房间：{preview.preferences.roomName || "未命名"} · {preview.preferences.networkMode} · {preview.preferences.theme === "dark" ? "深色" : "浅色"}主题</small>
+            </div>
+            <button type="button" className="btn btn-primary btn-sm" disabled={locked}
+              onClick={() => apply(() => store.importPreferences(importText), "配置已导入并保存；可以撤销本次替换。")}>应用导入配置</button>
+          </div>
+        )}
+      </div>
+      <div className="settings-group">
+        <h4>本地缓存概览</h4>
+        <p className="muted-sm">仅显示已知配置项的 UTF-8 内容大小，不显示账户令牌和房票。窗口几何由原生插件单独管理。</p>
+        {cache.map((entry) => (
+          <div className="settings-group-head" key={entry.label}><span>{entry.label}</span><small>{entry.bytes.toLocaleString()} B</small></div>
+        ))}
+        <p className="muted-sm">恢复默认只重置昵称及主客户端偏好，保留服务器登录、常驻房列表、独立观看窗口及原生窗口位置。撤销记录仅保留到本次应用关闭。</p>
+        <div className="server-bar-actions">
+          {confirmReset ? (
+            <>
+              <button type="button" className="btn btn-danger-ghost btn-sm" disabled={locked}
+                onClick={() => apply(store.resetPreferences, "偏好已恢复默认；可以撤销本次重置。")}>确认恢复默认偏好</button>
+              <button type="button" className="btn btn-subtle btn-sm" onClick={() => setConfirmReset(false)}>取消重置</button>
+            </>
+          ) : (
+            <button type="button" className="btn btn-danger-ghost btn-sm" disabled={locked} onClick={() => setConfirmReset(true)}>
+              <RotateCcw size={12} /> 恢复默认偏好
+            </button>
+          )}
+          <button type="button" className="btn btn-subtle btn-sm" disabled={locked || !store.canUndoPreferences}
+            onClick={() => apply(store.undoPreferences, "已恢复替换前的偏好。")}>撤销上次配置替换</button>
+        </div>
+      </div>
+      {error && <p className="field-error" role="alert">{error}</p>}
+      {status && <p className="muted-sm" role="status">{status}</p>}
+    </div>
+  );
+}
+
 function OverlayTab() {
   const { preferences, setPreferences } = useLanVoxStore();
   return (
     <div className="settings-stack">
       <div className="settings-group">
+        <h4>共享画面观看</h4>
+        <p className="muted-sm">房间共享区域支持全屏、悬浮小窗和独立置顶窗口。双击画面切换全屏，Esc 返回；独立窗口可拖动、缩放和取消置顶。</p>
+        <SwitchRow label="默认使用悬浮小窗观看" hint="记住观看方式，下次进入房间时恢复"
+          checked={preferences.viewerMode === "mini"}
+          onChange={(enabled) => setPreferences({ viewerMode: enabled ? "mini" : "embedded" })} />
+        <SwitchRow label="显示画面统计" hint="显示帧率、分辨率和丢帧信息"
+          checked={preferences.viewerStats} onChange={(viewerStats) => setPreferences({ viewerStats })} />
+      </div>
+      <div className="settings-group">
         <h4>游戏内悬浮窗（Phase 2）</h4>
         <SwitchRow
-          label="启用非注入式透明悬浮窗"
-          hint="独立顶层透明窗口，不注入游戏进程、不 Hook DX/Vulkan 渲染接口"
-          checked={preferences.overlay}
-          onChange={(overlay) => setPreferences({ overlay })}
+          label="游戏内透明悬浮窗（待接入）"
+          hint="当前可用独立置顶观看窗口；透明游戏叠加界面尚未实现"
+          checked={false}
+          disabled
+          onChange={() => {}}
         />
       </div>
     </div>
@@ -693,6 +879,7 @@ export function SettingsModal() {
     { id: "server", label: "自建 Docker", icon: Container },
     { id: "security", label: "网络与安全", icon: ShieldCheck },
     { id: "overlay", label: "悬浮窗", icon: Monitor },
+    { id: "preferences", label: "配置与缓存", icon: FileJson },
   ];
 
   return (
@@ -732,6 +919,7 @@ export function SettingsModal() {
             {settingsTab === "server" && <DockerTab />}
             {settingsTab === "security" && <SecurityTab />}
             {settingsTab === "overlay" && <OverlayTab />}
+            {settingsTab === "preferences" && <PreferencesTab />}
           </div>
         </div>
       </div>

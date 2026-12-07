@@ -224,18 +224,7 @@ impl EasyTierAdapter {
             .filter(|url| url.starts_with("tcp://") || url.starts_with("udp://"))
             .cloned()
             .collect();
-        // A nonempty node sample can precede Instance::run. Wait for both actual
-        // listeners, not just launcher.running(), before reporting startup success.
-        if !listen_urls
-            .iter()
-            .any(|url| url.starts_with("tcp://0.0.0.0:"))
-            || !listen_urls
-                .iter()
-                .any(|url| url.starts_with("tcp://[::1]:"))
-            || !listen_urls
-                .iter()
-                .any(|url| url.starts_with("udp://0.0.0.0:"))
-        {
+        if !Self::listeners_ready(&listen_urls) {
             return None;
         }
         if !info
@@ -253,6 +242,28 @@ impl EasyTierAdapter {
             mode: NetworkMode::EasyTier,
             privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
             listen_urls,
+        })
+    }
+
+    fn listeners_ready(listen_urls: &[String]) -> bool {
+        // A node sample can precede Instance::run. IPv6 listeners are started
+        // after the IPv4 and loopback listeners: publishing the endpoint early
+        // can mint an invite with only IPv4 hints and strand IPv6-only joiners.
+        // Port zero is configuration, not proof of an actual bound listener.
+        [
+            "tcp://0.0.0.0:",
+            "udp://0.0.0.0:",
+            "tcp://[::1]:",
+            "tcp://[::]:",
+            "udp://[::]:",
+        ]
+        .iter()
+        .all(|prefix| {
+            listen_urls.iter().any(|url| {
+                url.strip_prefix(*prefix)
+                    .and_then(|port| port.parse::<u16>().ok())
+                    .is_some_and(|port| port != 0)
+            })
         })
     }
 
@@ -523,6 +534,44 @@ mod tests {
     use easytier::proto::cli::{PeerConnInfo, PeerConnStats, Route};
     use tokio::time::timeout;
 
+    async fn exchange_udp_probe(
+        sender: &dyn AsyncDatagramSocket,
+        receiver: &dyn AsyncDatagramSocket,
+        target: SocketAddr,
+        expected_source: SocketAddr,
+        payload: &[u8],
+    ) {
+        // EasyTier 2.0.3 rebuilds its IP route maps by clearing and refilling
+        // them. A cached peer snapshot does not exclude that brief empty-map
+        // window; send_msg_ipv4 silently drops UDP when no route is found.
+        // UDP never guarantees the first packet, so retry only this test probe.
+        // Production media retains UDP semantics and is not retransmitted here.
+        timeout(Duration::from_secs(10), async {
+            let mut interval = tokio::time::interval(Duration::from_millis(200));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut attempts = 0;
+            let mut buffer = [0u8; 1201];
+            loop {
+                tokio::select! {
+                    _ = interval.tick(), if attempts < 50 => {
+                        assert_eq!(sender.send_to(payload, target).await.unwrap(), payload.len());
+                        attempts += 1;
+                    }
+                    received = receiver.recv_from(&mut buffer) => {
+                        let (length, source) = received.unwrap();
+                        if source == expected_source && &buffer[..length] == payload {
+                            break;
+                        }
+                        // Delayed/duplicate probes from a prior exchange must
+                        // never satisfy the next payload or 1200-byte check.
+                    }
+                }
+            }
+        })
+        .await
+        .expect("exact UDP probe payload and source arrive within 10 seconds");
+    }
+
     #[test]
     fn config_is_isolated_no_tun_with_ephemeral_listeners() {
         let ticket = RoomTicket::generate(NetworkMode::EasyTier, "config test");
@@ -610,6 +659,24 @@ mod tests {
         );
         adapter.state.write().unwrap().endpoint = None;
         assert!(adapter.ipv6_assist_urls().is_empty());
+    }
+
+    #[test]
+    fn readiness_waits_for_both_public_ipv6_transports_and_actual_ports() {
+        let mut listeners: Vec<String> = [
+            "tcp://0.0.0.0:10001",
+            "udp://0.0.0.0:10002",
+            "tcp://[::1]:10003",
+        ]
+        .map(str::to_owned)
+        .into();
+        assert!(!EasyTierAdapter::listeners_ready(&listeners));
+        listeners.push("tcp://[::]:10004".into());
+        assert!(!EasyTierAdapter::listeners_ready(&listeners));
+        listeners.push("udp://[::]:0".into());
+        assert!(!EasyTierAdapter::listeners_ready(&listeners));
+        *listeners.last_mut().unwrap() = "udp://[::]:10005".into();
+        assert!(EasyTierAdapter::listeners_ready(&listeners));
     }
 
     #[test]
@@ -807,24 +874,23 @@ mod tests {
         })
         .await
         .unwrap();
-        socket
-            .send_to(b"real overlay UDP", remote.local_addr().unwrap())
-            .await
-            .unwrap();
-        let mut buf = [0u8; 1200];
-        let (n, from) = timeout(Duration::from_secs(10), remote.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n], b"real overlay UDP");
-        assert_eq!(from, endpoint.virtual_addr);
-        remote.send_to(b"overlay reply", from).await.unwrap();
-        let (n, from) = timeout(Duration::from_secs(10), socket.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..n], b"overlay reply");
-        assert_eq!(from, client_endpoint.virtual_addr);
+        exchange_udp_probe(
+            socket.as_ref(),
+            remote.as_ref(),
+            client_endpoint.virtual_addr,
+            endpoint.virtual_addr,
+            b"real overlay UDP",
+        )
+        .await;
+        exchange_udp_probe(
+            remote.as_ref(),
+            socket.as_ref(),
+            endpoint.virtual_addr,
+            client_endpoint.virtual_addr,
+            b"overlay reply",
+        )
+        .await;
+        let from = client_endpoint.virtual_addr;
         assert!(socket.send_to(&[0u8; 1201], from).await.is_err());
         assert!(socket
             .send_to(b"bad target", "[::1]:19443".parse().unwrap())
@@ -834,17 +900,34 @@ mod tests {
             .send_to(b"bad port", SocketAddr::new(from.ip(), 0))
             .await
             .is_err());
-        socket.send_to(&[42u8; 1200], from).await.unwrap();
-        let (n, source) = timeout(Duration::from_secs(10), remote.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(n, 1200);
-        assert_eq!(buf, [42u8; 1200]);
-        assert_eq!(source, endpoint.virtual_addr);
+        exchange_udp_probe(
+            socket.as_ref(),
+            remote.as_ref(),
+            from,
+            endpoint.virtual_addr,
+            &[42u8; 1200],
+        )
+        .await;
         let waiting_receive = tokio::spawn({
             let remote = remote.clone();
-            async move { remote.recv_from(&mut [0u8; 32]).await }
+            let expected_source = endpoint.virtual_addr;
+            async move {
+                let mut buffer = [0u8; 1201];
+                loop {
+                    match remote.recv_from(&mut buffer).await {
+                        Ok((length, source)) => {
+                            // A retransmitted probe may still be in flight.
+                            // Consume it and keep waiting for shutdown to wake recv.
+                            assert_eq!(source, expected_source);
+                            assert!(
+                                &buffer[..length] == b"real overlay UDP"
+                                    || (length == 1200 && buffer[..length] == [42u8; 1200])
+                            );
+                        }
+                        Err(error) => return Err::<(), _>(error),
+                    }
+                }
+            }
         });
         tokio::task::yield_now().await;
         timeout(Duration::from_secs(15), client.disconnect())
@@ -881,6 +964,67 @@ mod tests {
         assert!(host.peer_snapshot().await.unwrap().is_empty());
         let _rebound = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, host_port))
             .expect("launcher releases listener on disconnect");
+        host.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_ipv6_udp_bootstrap_exchanges_overlay_datagrams() {
+        let host = EasyTierAdapter::default();
+        let client = EasyTierAdapter::default();
+        let ticket = RoomTicket::generate(NetworkMode::EasyTier, "IPv6 UDP overlay");
+        let host_endpoint = host.connect(&ticket).await.unwrap();
+        assert!(EasyTierAdapter::listeners_ready(&host_endpoint.listen_urls));
+        let listener = host_endpoint
+            .listen_urls
+            .iter()
+            .find(|url| url.starts_with("udp://[::]:"))
+            .unwrap()
+            .replace("[::]", "[::1]");
+        let mut join_ticket = ticket;
+        // No IPv4 or relay bootstrap can mask a broken native IPv6 UDP path.
+        join_ticket.bootstrap_peers = vec![listener];
+        let client_endpoint = client.connect(&join_ticket).await.unwrap();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let host_ready = host
+                    .peer_snapshot()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|peer| peer.virtual_addr == client_endpoint.virtual_addr);
+                let client_ready = client
+                    .peer_snapshot()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|peer| peer.virtual_addr == host_endpoint.virtual_addr);
+                if host_ready && client_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("both portal routes propagate over IPv6 UDP");
+        let sending = host.bind_datagram_socket(MEDIA_PORT).await.unwrap();
+        let receiving = client.bind_datagram_socket(MEDIA_PORT).await.unwrap();
+        exchange_udp_probe(
+            sending.as_ref(),
+            receiving.as_ref(),
+            client_endpoint.virtual_addr,
+            host_endpoint.virtual_addr,
+            b"IPv6 overlay media",
+        )
+        .await;
+        exchange_udp_probe(
+            receiving.as_ref(),
+            sending.as_ref(),
+            host_endpoint.virtual_addr,
+            client_endpoint.virtual_addr,
+            b"IPv6 reply",
+        )
+        .await;
+        client.disconnect().await.unwrap();
         host.disconnect().await.unwrap();
     }
 

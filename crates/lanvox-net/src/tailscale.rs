@@ -1,6 +1,7 @@
 //! Tailscale tsnet control IPC, version 1: one persistent TCP connection to a
 //! numeric loopback address, one UTF-8 JSON object per line, at most 64KiB/line.
-//! Each request has exactly one response, in order (no unsolicited messages).
+//! Each control request has exactly one response, in order. Media uses a separate
+//! authenticated loopback TCP connection and bounded length-prefixed binary frames.
 //! `Connect` -> `Connected`, `Peers` -> `PeerList`, `Disconnect` -> `Disconnected`;
 //! any request may instead return `Error`. Closing TCP must release that client's
 //! sidecar room session, including interrupted/failed handshakes. No room secret
@@ -12,16 +13,18 @@
 //! silently substitute localhost UDP for an unreachable userspace Tailnet IP.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use lanvox_proto::{NetworkMode, RoomTicket};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
 
@@ -47,6 +50,10 @@ pub enum SidecarRequest {
     },
     Disconnect,
     Peers,
+    BindDatagram {
+        token: String,
+        local_port: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +64,11 @@ pub enum SidecarResponse {
         virtual_addr: SocketAddr,
         #[serde(default)]
         listen_urls: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        datagram_token: Option<String>,
+    },
+    DatagramBound {
+        virtual_addr: SocketAddr,
     },
     Disconnected,
     PeerList {
@@ -108,10 +120,13 @@ struct Session {
     task: Option<JoinHandle<Result<(), NetError>>>,
     state: Arc<RwLock<CachedState>>,
     events: broadcast::Sender<PeerTopologyEvent>,
+    datagram_token: Option<String>,
+    lifecycle: Arc<DatagramLifecycle>,
 }
 
 impl Session {
     async fn shutdown(mut self) -> Result<(), NetError> {
+        self.lifecycle.close();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -128,6 +143,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.lifecycle.close();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -242,11 +258,17 @@ impl NetworkAdapter for TailscaleSidecarAdapter {
             peer_id,
             virtual_addr,
             listen_urls,
+            datagram_token,
         } = response
         else {
             return Err(unexpected("Connected", &response));
         };
-        if peer_id.is_empty() || !valid_media_addr(virtual_addr) {
+        if peer_id.is_empty()
+            || !valid_media_addr(virtual_addr)
+            || datagram_token.as_ref().is_some_and(|token| {
+                token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
             return Err(NetError::Backend(
                 "tsnet Connected contains an invalid peer ID or media address".into(),
             ));
@@ -269,8 +291,11 @@ impl NetworkAdapter for TailscaleSidecarAdapter {
         let worker_state = state.clone();
         let events = self.events_tx.clone();
         let peer_id = endpoint.peer_id.clone();
+        let lifecycle = Arc::new(DatagramLifecycle::default());
+        let worker_lifecycle = lifecycle.clone();
         let task = tokio::spawn(async move {
             let result = watch_peers(&mut ipc, &peer_id, stopped, &worker_state, &events).await;
+            worker_lifecycle.close();
             worker_state.write().unwrap().clear(&events);
             // Dropping this TCP stream also releases sidecar resources on errors.
             result
@@ -280,6 +305,8 @@ impl NetworkAdapter for TailscaleSidecarAdapter {
             task: Some(task),
             state,
             events: self.events_tx.clone(),
+            datagram_token,
+            lifecycle,
         });
         Ok(endpoint)
     }
@@ -317,7 +344,19 @@ impl NetworkAdapter for TailscaleSidecarAdapter {
         &self,
         local_port: u16,
     ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
-        let _session = self.session.lock().await;
+        let session = self.session.lock().await;
+        let session = session.as_ref().ok_or(NetError::NotConnected)?;
+        if let Some(token) = &session.datagram_token {
+            return Ok(Arc::new(
+                SidecarDatagramSocket::bind(
+                    &self.sidecar_ipc_addr,
+                    token,
+                    local_port,
+                    session.lifecycle.clone(),
+                )
+                .await?,
+            ));
+        }
         let endpoint = self
             .cached_state()
             .read()
@@ -414,7 +453,7 @@ async fn request_peers(
     Ok(next)
 }
 
-async fn read_line(ipc: &mut BufReader<TcpStream>) -> Result<Vec<u8>, NetError> {
+async fn read_line<R: AsyncBufRead + Unpin>(ipc: &mut R) -> Result<Vec<u8>, NetError> {
     let mut frame = Vec::new();
     loop {
         let chunk = ipc.fill_buf().await?;
@@ -442,7 +481,12 @@ async fn exchange(
     ipc: &mut BufReader<TcpStream>,
     request: &SidecarRequest,
 ) -> Result<SidecarResponse, NetError> {
-    timeout(IPC_TIMEOUT, async {
+    let deadline = if matches!(request, SidecarRequest::Connect { .. }) {
+        Duration::from_secs(35)
+    } else {
+        IPC_TIMEOUT
+    };
+    timeout(deadline, async {
         let mut data = serde_json::to_vec(request).map_err(|e| NetError::Backend(e.to_string()))?;
         data.push(b'\n');
         if data.len() > MAX_FRAME {
@@ -455,7 +499,236 @@ async fn exchange(
             .map_err(|e| NetError::Backend(format!("invalid tsnet sidecar JSON response: {e}")))
     })
     .await
-    .map_err(|_| NetError::Backend("tsnet sidecar IPC request timed out after 2s".into()))?
+    .map_err(|_| {
+        NetError::Backend(format!(
+            "tsnet sidecar IPC request timed out after {}s",
+            deadline.as_secs()
+        ))
+    })?
+}
+
+const MAX_DATAGRAM_BYTES: usize = 65_507;
+const MAX_BINARY_FRAME: usize = MAX_DATAGRAM_BYTES + 20;
+
+#[derive(Default)]
+struct DatagramLifecycle {
+    closed: AtomicBool,
+    changed: Notify,
+}
+
+impl DatagramLifecycle {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+    fn check(&self) -> Result<(), NetError> {
+        if self.closed.load(Ordering::Acquire) {
+            Err(NetError::NotConnected)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct SidecarDatagramSocket {
+    address: SocketAddr,
+    reader: Mutex<BufReader<OwnedReadHalf>>,
+    writer: Mutex<OwnedWriteHalf>,
+    lifecycle: Arc<DatagramLifecycle>,
+    room_lifecycle: Arc<DatagramLifecycle>,
+}
+
+// TCP read/write_all is not cancellation-safe mid-frame. If an operation is
+// dropped after starting I/O, invalidate the session rather than interpret the
+// remaining bytes as a new datagram header on its next use.
+struct IpcFrameOperation<'a> {
+    lifecycle: &'a DatagramLifecycle,
+    complete: bool,
+}
+
+impl Drop for IpcFrameOperation<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.lifecycle.close();
+        }
+    }
+}
+
+impl SidecarDatagramSocket {
+    async fn bind(
+        ipc_address: &str,
+        token: &str,
+        local_port: u16,
+        lifecycle: Arc<DatagramLifecycle>,
+    ) -> Result<Self, NetError> {
+        lifecycle.check()?;
+        timeout(IPC_TIMEOUT, async {
+            let socket = TcpStream::connect(ipc_address).await?;
+            socket.set_nodelay(true)?;
+            let (reader, mut writer) = socket.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut request = serde_json::to_vec(&SidecarRequest::BindDatagram {
+                token: token.into(),
+                local_port,
+            })
+            .map_err(|e| NetError::Backend(e.to_string()))?;
+            request.push(b'\n');
+            writer.write_all(&request).await?;
+            let response: SidecarResponse = serde_json::from_slice(&read_line(&mut reader).await?)
+                .map_err(|_| NetError::Backend("invalid tsnet datagram bind response".into()))?;
+            let SidecarResponse::DatagramBound { virtual_addr } = response else {
+                return Err(unexpected("DatagramBound", &response));
+            };
+            if !valid_media_addr(virtual_addr)
+                || (local_port != 0 && virtual_addr.port() != local_port)
+            {
+                return Err(NetError::Backend(
+                    "invalid tsnet bound datagram address".into(),
+                ));
+            }
+            lifecycle.check()?;
+            Ok(Self {
+                address: virtual_addr,
+                reader: Mutex::new(reader),
+                writer: Mutex::new(writer),
+                lifecycle: Arc::new(DatagramLifecycle::default()),
+                room_lifecycle: lifecycle,
+            })
+        })
+        .await
+        .map_err(|_| NetError::Backend("tsnet datagram bind timed out".into()))?
+    }
+}
+
+// Binary v1: u32 BE body length; version=1, family=4/6, u16 BE port,
+// address octets (4/16), then untouched UDP bytes. No JSON/base64 media copies.
+fn encode_datagram(address: SocketAddr, payload: &[u8]) -> Result<Vec<u8>, NetError> {
+    if !valid_media_addr(address)
+        || payload.len() > MAX_DATAGRAM_BYTES
+        || matches!(address, SocketAddr::V6(a) if a.scope_id() != 0)
+    {
+        return Err(NetError::Backend(
+            "invalid tsnet datagram destination or size".into(),
+        ));
+    }
+    let mut body = Vec::with_capacity(20 + payload.len());
+    body.extend_from_slice(&[1, if address.is_ipv4() { 4 } else { 6 }]);
+    body.extend_from_slice(&address.port().to_be_bytes());
+    match address.ip() {
+        IpAddr::V4(ip) => body.extend_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => body.extend_from_slice(&ip.octets()),
+    }
+    body.extend_from_slice(payload);
+    Ok(body)
+}
+
+fn decode_datagram(body: &[u8]) -> Result<(SocketAddr, &[u8]), NetError> {
+    let invalid = || NetError::Backend("invalid tsnet binary datagram frame".into());
+    if body.len() < 8 || body.len() > MAX_BINARY_FRAME || body[0] != 1 {
+        return Err(invalid());
+    }
+    let port = u16::from_be_bytes([body[2], body[3]]);
+    let (ip, offset) = match body[1] {
+        4 => (
+            IpAddr::V4(Ipv4Addr::from(
+                <[u8; 4]>::try_from(&body[4..8]).map_err(|_| invalid())?,
+            )),
+            8,
+        ),
+        6 if body.len() >= 20 => (
+            IpAddr::V6(Ipv6Addr::from(
+                <[u8; 16]>::try_from(&body[4..20]).map_err(|_| invalid())?,
+            )),
+            20,
+        ),
+        _ => return Err(invalid()),
+    };
+    let address = SocketAddr::new(ip, port);
+    if !valid_media_addr(address) || body.len() - offset > MAX_DATAGRAM_BYTES {
+        return Err(invalid());
+    }
+    Ok((address, &body[offset..]))
+}
+
+#[async_trait]
+impl AsyncDatagramSocket for SidecarDatagramSocket {
+    fn local_addr(&self) -> Result<SocketAddr, NetError> {
+        self.room_lifecycle.check()?;
+        self.lifecycle.check()?;
+        Ok(self.address)
+    }
+
+    async fn send_to(&self, payload: &[u8], destination: SocketAddr) -> Result<usize, NetError> {
+        let body = encode_datagram(destination, payload)?;
+        let changed = self.lifecycle.changed.notified();
+        let room_changed = self.room_lifecycle.changed.notified();
+        tokio::pin!(changed);
+        tokio::pin!(room_changed);
+        changed.as_mut().enable();
+        room_changed.as_mut().enable();
+        self.room_lifecycle.check()?;
+        self.lifecycle.check()?;
+        tokio::select! {
+            biased;
+            _ = &mut changed => Err(NetError::NotConnected),
+            _ = &mut room_changed => Err(NetError::NotConnected),
+            result = async {
+                let mut writer = self.writer.lock().await;
+                // write is cancellation-safe until it returns a byte count.
+                // Only a partially emitted frame invalidates this socket.
+                let header = (body.len() as u32).to_be_bytes();
+                let written = writer.write(&header).await?;
+                if written == 0 { return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()); }
+                let mut operation = IpcFrameOperation { lifecycle: &self.lifecycle, complete: false };
+                writer.write_all(&header[written..]).await?;
+                writer.write_all(&body).await?;
+                operation.complete = true;
+                Ok::<_, NetError>(payload.len())
+            } => {
+                if result.is_err() { self.lifecycle.close(); }
+                result
+            }
+        }
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+        let changed = self.lifecycle.changed.notified();
+        let room_changed = self.room_lifecycle.changed.notified();
+        tokio::pin!(changed);
+        tokio::pin!(room_changed);
+        changed.as_mut().enable();
+        room_changed.as_mut().enable();
+        self.room_lifecycle.check()?;
+        self.lifecycle.check()?;
+        tokio::select! {
+            biased;
+            _ = &mut changed => Err(NetError::NotConnected),
+            _ = &mut room_changed => Err(NetError::NotConnected),
+            result = async {
+                let mut reader = self.reader.lock().await;
+                // An idle recv is routinely cancelled by select! (presence
+                // ticks, for example). read consumes nothing when cancelled.
+                let mut header = [0u8; 4];
+                if reader.read(&mut header[..1]).await? == 0 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                let mut operation = IpcFrameOperation { lifecycle: &self.lifecycle, complete: false };
+                reader.read_exact(&mut header[1..]).await?;
+                let size = u32::from_be_bytes(header) as usize;
+                if !(8..=MAX_BINARY_FRAME).contains(&size) { return Err(NetError::Backend("tsnet binary frame length exceeds bounds".into())); }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).await?;
+                operation.complete = true;
+                let (source, payload) = decode_datagram(&body)?;
+                if payload.len() > buffer.len() { return Err(NetError::Backend("tsnet receive buffer is too small for datagram".into())); }
+                buffer[..payload.len()].copy_from_slice(payload);
+                Ok((payload.len(), source))
+            } => {
+                if result.is_err() { self.lifecycle.close(); }
+                result
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +736,274 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn binary_datagrams_match_go_wire_layout_and_reject_invalid_metadata() {
+        for (literal, family, offset) in [
+            ("100.64.0.2:19443", 4, 8),
+            ("[fd7a:115c:a1e0::2]:19444", 6, 20),
+        ] {
+            let address: SocketAddr = literal.parse().unwrap();
+            let body = encode_datagram(address, &[0, 1, 10, 255]).unwrap();
+            assert_eq!(
+                &body[..4],
+                &[1, family, (address.port() >> 8) as u8, address.port() as u8]
+            );
+            assert_eq!(&body[offset..], &[0, 1, 10, 255]);
+            assert_eq!(
+                decode_datagram(&body).unwrap(),
+                (address, &[0, 1, 10, 255][..])
+            );
+        }
+        for address in [
+            "0.0.0.0:1",
+            "[::]:1",
+            "[ff02::1]:1",
+            "100.64.0.2:0",
+            "[fe80::1%12]:1",
+        ] {
+            assert!(encode_datagram(address.parse().unwrap(), b"payload").is_err());
+        }
+        assert!(encode_datagram(
+            "100.64.0.2:1".parse().unwrap(),
+            &vec![0; MAX_DATAGRAM_BYTES + 1]
+        )
+        .is_err());
+        for body in [
+            vec![],
+            vec![1, 6, 0, 1, 1, 2, 3, 4],
+            vec![2, 4, 0, 1, 1, 2, 3, 4],
+            vec![1, 4, 0, 0, 1, 2, 3, 4],
+        ] {
+            assert!(decode_datagram(&body).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_datagram_frame_is_isolated_from_other_room_sockets() {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ipc_address = listener.local_addr().unwrap().to_string();
+            let token = "ab".repeat(32);
+            let (partial_written, partial_ready) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut partial_written = Some(partial_written);
+                let mut workers = tokio::task::JoinSet::new();
+                for index in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let ready = if index == 0 {
+                        partial_written.take()
+                    } else {
+                        None
+                    };
+                    workers.spawn(async move {
+                        let mut ipc = BufReader::new(socket);
+                        let SidecarRequest::BindDatagram { local_port, .. } =
+                            request(&mut ipc).await
+                        else {
+                            panic!("expected media bind")
+                        };
+                        respond(
+                            &mut ipc,
+                            SidecarResponse::DatagramBound {
+                                virtual_addr: SocketAddr::new(
+                                    "fd7a:115c:a1e0::1".parse().unwrap(),
+                                    local_port,
+                                ),
+                            },
+                        )
+                        .await;
+                        if let Some(ready) = ready {
+                            // Leave a frame incomplete after its first byte.
+                            ipc.get_mut().write_all(&[0]).await.unwrap();
+                            ready.send(()).unwrap();
+                        } else {
+                            let size = ipc.read_u32().await.unwrap() as usize;
+                            let mut body = vec![0; size];
+                            ipc.read_exact(&mut body).await.unwrap();
+                            ipc.get_mut().write_u32(size as u32).await.unwrap();
+                            ipc.get_mut().write_all(&body).await.unwrap();
+                        }
+                        let _ = ipc.read(&mut [0]).await;
+                    });
+                }
+                while let Some(result) = workers.join_next().await {
+                    result.unwrap();
+                }
+            });
+            let room = Arc::new(DatagramLifecycle::default());
+            let media = SidecarDatagramSocket::bind(&ipc_address, &token, 19443, room.clone())
+                .await
+                .unwrap();
+            partial_ready.await.unwrap();
+            let signal = SidecarDatagramSocket::bind(&ipc_address, &token, 19444, room.clone())
+                .await
+                .unwrap();
+            let mut buffer = [0; 64];
+            assert!(
+                timeout(Duration::from_millis(30), media.recv_from(&mut buffer))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                media.local_addr().is_err(),
+                "cancelled partial frame must invalidate its socket"
+            );
+            assert!(
+                room.check().is_ok(),
+                "partial media frame must not close the room"
+            );
+            // Cancelling a receive before any frame bytes arrive is harmless.
+            assert!(
+                timeout(Duration::from_millis(30), signal.recv_from(&mut buffer))
+                    .await
+                    .is_err()
+            );
+            assert!(signal.local_addr().is_ok());
+            let destination = "[fd7a:115c:a1e0::2]:19444".parse().unwrap();
+            signal
+                .send_to(b"presence remains active", destination)
+                .await
+                .unwrap();
+            let (length, source) = signal.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..length], b"presence remains active");
+            assert_eq!(source, destination);
+            drop(media);
+            drop(signal);
+            server.await.unwrap();
+        })
+        .await
+        .expect("isolated media cancellation deadline");
+    }
+
+    #[tokio::test]
+    async fn room_shutdown_wakes_both_independent_datagram_sockets() {
+        timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ipc_address = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let mut workers = tokio::task::JoinSet::new();
+                for _ in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    workers.spawn(async move {
+                        let mut ipc = BufReader::new(socket);
+                        let SidecarRequest::BindDatagram { local_port, .. } =
+                            request(&mut ipc).await
+                        else {
+                            panic!("expected media bind")
+                        };
+                        respond(
+                            &mut ipc,
+                            SidecarResponse::DatagramBound {
+                                virtual_addr: SocketAddr::new(
+                                    "fd7a:115c:a1e0::1".parse().unwrap(),
+                                    local_port,
+                                ),
+                            },
+                        )
+                        .await;
+                        let _ = ipc.read(&mut [0]).await;
+                    });
+                }
+                while let Some(result) = workers.join_next().await {
+                    result.unwrap();
+                }
+            });
+            let room = Arc::new(DatagramLifecycle::default());
+            let token = "ab".repeat(32);
+            let mut receivers = Vec::new();
+            for port in [19443, 19444] {
+                let socket = Arc::new(
+                    SidecarDatagramSocket::bind(&ipc_address, &token, port, room.clone())
+                        .await
+                        .unwrap(),
+                );
+                receivers.push(tokio::spawn(
+                    async move { socket.recv_from(&mut [0; 64]).await },
+                ));
+            }
+            tokio::task::yield_now().await;
+            room.close();
+            for receiver in receivers {
+                assert!(receiver.await.unwrap().is_err());
+            }
+            server.await.unwrap();
+        })
+        .await
+        .expect("room shutdown broadcasts to both sockets");
+    }
+
+    #[tokio::test]
+    async fn binary_bridge_exchanges_datagrams_and_shutdown_wakes_pending_receive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ipc_address = listener.local_addr().unwrap().to_string();
+        let token = "ab".repeat(32);
+        let expected_token = token.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ipc = BufReader::new(socket);
+            assert_eq!(
+                request(&mut ipc).await,
+                SidecarRequest::BindDatagram {
+                    token: expected_token,
+                    local_port: 19443
+                }
+            );
+            respond(
+                &mut ipc,
+                SidecarResponse::DatagramBound {
+                    virtual_addr: "[fd7a:115c:a1e0::1]:19443".parse().unwrap(),
+                },
+            )
+            .await;
+            let size = ipc.read_u32().await.unwrap() as usize;
+            let mut body = vec![0; size];
+            ipc.read_exact(&mut body).await.unwrap();
+            let (address, payload) = decode_datagram(&body).unwrap();
+            assert_eq!(address, "[fd7a:115c:a1e0::2]:19444".parse().unwrap());
+            assert_eq!(payload, b"QUIC datagram");
+            let reply = encode_datagram(address, b"reply").unwrap();
+            ipc.get_mut().write_u32(reply.len() as u32).await.unwrap();
+            ipc.get_mut().write_all(&reply).await.unwrap();
+            let _ = ipc.read(&mut [0]).await;
+        });
+        let lifecycle = Arc::new(DatagramLifecycle::default());
+        let socket = Arc::new(
+            SidecarDatagramSocket::bind(&ipc_address, &token, 19443, lifecycle.clone())
+                .await
+                .unwrap(),
+        );
+        let destination = "[fd7a:115c:a1e0::2]:19444".parse().unwrap();
+        assert_eq!(
+            socket.send_to(b"QUIC datagram", destination).await.unwrap(),
+            13
+        );
+        let mut buffer = [0u8; 64];
+        let (length, source) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..length], b"reply");
+        assert_eq!(source, destination);
+        let pending = tokio::spawn({
+            let socket = socket.clone();
+            async move { socket.recv_from(&mut [0u8; 64]).await }
+        });
+        tokio::task::yield_now().await;
+        lifecycle.close();
+        assert!(timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(socket.local_addr().is_err());
+        assert!(socket.send_to(b"closed", destination).await.is_err());
+        drop(socket);
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     async fn request(ipc: &mut BufReader<TcpStream>) -> SidecarRequest {
         serde_json::from_slice(&read_line(ipc).await.unwrap()).unwrap()
@@ -513,6 +1054,7 @@ mod tests {
                             peer_id: "local".into(),
                             virtual_addr: "100.64.0.1:19443".parse().unwrap(),
                             listen_urls: vec!["tsnet://100.64.0.1:19443".into()],
+                            datagram_token: None,
                         },
                     )
                     .await;
@@ -682,6 +1224,7 @@ mod tests {
                             peer_id: "local".into(),
                             virtual_addr: "100.64.0.1:19443".parse().unwrap(),
                             listen_urls: vec![],
+                            datagram_token: None,
                         },
                     )
                     .await;
@@ -779,6 +1322,7 @@ mod tests {
                         peer_id: "local".into(),
                         virtual_addr: "100.64.0.1:19443".parse().unwrap(),
                         listen_urls: vec![],
+                        datagram_token: None,
                     },
                 )
                 .await;
@@ -828,6 +1372,7 @@ mod tests {
                     peer_id: "local".into(),
                     virtual_addr: "100.64.0.1:19443".parse().unwrap(),
                     listen_urls: vec![],
+                    datagram_token: None,
                 },
             )
             .await;

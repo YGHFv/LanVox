@@ -8,9 +8,9 @@ LanVox 的 Tauri v2 外壳采用标准的桌面 / 移动端共用入口：
 - 桌面 `main.rs` 调用 `lanvox_desktop_lib::run()`；Android 加载 `cdylib`，iOS 可使用 `staticlib`，Rust 测试使用 `rlib`。
 - `tauri-build` 提供 `cfg(mobile)` / `cfg(desktop)`。新增菜单、托盘、桌面窗口操作时，应将对应代码和 import 放在 `#[cfg(not(mobile))]` 下；移动端原生集成使用 `#[cfg(mobile)]`，Android 专用实现使用 `#[cfg(target_os = "android")]`。保持 Tauri 默认运行时启用，不要为了移动端直接关闭 `wry`。
 - `get_platform_info` 是无参数、无副作用的 Tauri command，返回 `os`、`arch`、`is_mobile`、`supports_tun_mode`。Android ARM64 示例为 `{"os":"android","arch":"aarch64","is_mobile":true,"supports_tun_mode":false}`。当前网络内核仅支持 No-TUN，因此桌面端也返回 `supports_tun_mode: false`；这不是操作系统理论能力或授权状态查询。
-- 所有既有命令及 `RoomSnapshotDto` 字段保持原样。桌面窗口保留默认 `1480 × 940`，最小值调整为 `380 × 600`，可拖窄预览响应式界面；这不等于已经实现移动端 UI。
+- 桌面主窗口首次启动按当前显示器工作区最大化，后续恢复窗口尺寸、位置与最大化状态；`1480 × 940` 是配置中的初始几何值，最小值为 `380 × 600`。桌面窗口状态插件不在 Android 加载，Android 配置保持主 WebView 可见启动。移动端使用响应式页面和原生安全边距，不能把桌面窗口几何验证当作手机布局验收。
 
-`lanvox-audio` 已接入 cpal 0.15.3，Android 使用 Oboe，ARM64 跨编译检查通过。0.1.2 已通过受版本控制的 Kotlin 插件实现录音授权、同进程麦克风前台服务和通信音频路由；第 5 节说明实现与真机验收边界。打包发布脚本、正式包名 `com.ygvlive.lanvox`、复用签名密钥及 GitHub Actions 配置以 [RELEASING.md](RELEASING.md) 为准；构建成功不能替代真机音频验收。
+`lanvox-audio` 已接入 cpal 0.15.3，Android 使用 Oboe；此前阶段完成过 ARM64 跨编译检查，本轮验证记录见第 7.1 节。0.1.2 已通过受版本控制的 Kotlin 插件实现录音授权、同进程麦克风前台服务和通信音频路由；第 5 节说明实现与真机验收边界。打包发布脚本、正式包名 `com.ygvlive.lanvox`、复用签名密钥及 GitHub Actions 配置以 [RELEASING.md](RELEASING.md) 为准；构建成功不能替代真机音频验收。
 
 ## 2. 为什么默认免 Root、免 VpnService
 
@@ -166,6 +166,37 @@ Tauri CSP 的 `connect-src` 已保留 `'self'`、`ipc:`、`http://ipc.localhost`
 - Android 对明文 HTTP 有独立限制。局域网开发确需 HTTP 时，使用仅限调试 / 特定域名的 Network Security Config，并检查 WebView 混合内容限制；不要为所有生产域名全局打开 `usesCleartextTraffic`。CSP 中允许 `http:` 本身不会打开 Android 明文访问。
 - 真机上的 `localhost` 是手机自己，不是电脑或 Docker 宿主机。使用设备可达的宿主机地址，发布容器端口并配置防火墙；QUIC / EasyTier 使用的 UDP 也要分别验证。
 
+### 6.1 IPv6 探测、监听提示与网络变化
+
+早期 0.1.2 的 Android IPv6 探测由读取 proc 文件改为原生接口枚举，以避开普通应用不能访问 `/proc/net/if_inet6` 的限制。本轮进一步采用 **Android 默认网络的 `LinkProperties` 作为新鲜权威快照**，避免把同时存在、但并非应用默认出站网络的蜂窝或 IMS 地址当成当前可用路径。
+
+- Kotlin 的 `probeIpv6` 只读取 `ConnectivityManager.activeNetwork`，不遍历 `allNetworks`。取回 `LinkProperties` 后再次确认默认网络没有切换；中途变化或属性不可读时返回错误。
+- 仅候选 IPv6 地址进入 Rust；先排除 loopback、link-local，以及带 `IFA_F_OPTIMISTIC`、`IFA_F_DADFAILED`、`IFA_F_DEPRECATED`、`IFA_F_TENTATIVE` 标志的地址。Rust 再按公网 GUA 规则排除 ULA、特殊用途和文档地址，规范化、去重，最多保留 8 个。
+- 插件在应用 Ready 后每 5 秒监测一次，单次调用限时 2 秒；退出时取消任务。平台快照有效期为 15 秒，后台挂起后不会永久沿用旧值。这是周期监测，不承诺在 Wi-Fi / 蜂窝切换的瞬间完成恢复。
+- **成功的空快照是有效结果**：无默认网络或默认网络没有公网 IPv6 时，记录空值，不能用其他接口的蜂窝 / IMS 地址覆盖。查询异常与超时则清除平台快照，向引擎日志写入去重 warning，并回退原生接口枚举；未初始化或快照超过 15 秒也回退原生枚举。回退枚举可能包含多个接口，因此错误回退不代表已经确认默认路由可达。
+- 所用 `activeNetwork` API 始于 Android API 23，`LinkProperties`、`LinkAddress.flags` 和上述地址标志常量在 API 21 已可用，满足当前 minSdk 24；`ACCESS_NETWORK_STATE` 仍须出现在最终 Manifest 中。
+
+本机拥有公网 IPv6 只说明存在地址，不证明监听端口能被远端拨通。EasyTier 的公网提示只从实际 IPv6 TCP / UDP 监听地址与非零端口生成，不能由 IPv4 wildcard 推断 IPv6 监听；LAN 提示可包含私有 IPv4 与 ULA，link-local 地址不跨设备写入邀请码。配置节点、公网 IPv6、LAN 三组候选公平合并，总量限制为 24，避免多虚拟网卡候选挤掉公网候选。LAN 枚举仍可能纳入虚拟 VPN 接口，尚不是完整的路由可达性排序。
+
+创建者会在监听 endpoint 变化、主动探测、IPv6 辅助开关变化及周期重新探测后更新本地房票与 URI，移除已过期的自动生成地址，保留房间 ID、主密钥和显式配置节点。加入者的本机网络变化不会把远端创建者的房票改写为自己的地址。已经复制出去的邀请码不会自动更新；地址变化后应重新获取创建者当前邀请码。
+
+### 6.2 房间通告与有界拨号
+
+应用入房后使用 UDP 19444 每 750 ms 重发昵称，以及可用的 QUIC 指纹和 UDP 19443 媒体地址。通告由房间 PSK 的 HMAC 校验，匹配当前组网 peer ID 与源 IP，允许 30 秒时钟误差；拒绝未经认证的指纹。没有录音权限时仍可同步昵称。
+
+媒体拨号独立于通告接收：同时最多 4 个拨号，单次握手限时 5 秒，失败使用 750 ms 至 30 秒的指数退避。拨号等待不持有整个房间 session 锁；退出房间会使旧拨号失效。音频初始化失败时保留通告、记录错误并退避重试，不把麦克风问题显示为组网成功后的永久静默状态。
+
+通告每轮读取最新 endpoint，改变 IPv6 端口时保留 scope ID；已认证媒体地址或本地 endpoint 变化会触发媒体会话重建。这些措施改善已发现节点的恢复，不保证底层 overlay 在所有移动网络切换中自动重连。弱网、高延迟、运营商入站限制、路由器和主机防火墙仍需两端实测。
+
+### 6.3 当前可用模式与观看边界
+
+- **EasyTier** 是当前 Android 可使用的内嵌组网路径，可与 Docker 的账户、常驻房及辅助服务共存。
+- **纯 Docker 媒体模式当前明确拒绝连接**：服务端的 LVSF 转发包与客户端的 QUIC 房间媒体协议尚未接通。不能将配置了 SFU 地址或 HTTP 登录成功当作媒体连接成功；拒绝切换时保留原来健康的 EasyTier 会话。恢复该模式前必须补齐双方协议、成员认证、端到端媒体保护和双客户端集成测试。
+- **Android 尚未集成 Tailscale tsnet helper 的打包与启动**。现有适配器需要真实可达的本地 helper IPC，缺失时返回错误；桌面 sidecar 的实现或回环测试不代表 Android 已具备此模式。
+- **全屏观看依次尝试 native → 浏览器 Fullscreen API → CSS 应用内沉浸布局**。Android WebView 拒绝原生或浏览器全屏时仍可使用 CSS 观看；CSS 沉浸布局不保证隐藏系统栏、启用画中画或绕过系统后台限制。桌面独立置顶窗口也不等于 Android 系统小窗。双击、退出控制、系统返回、屏幕旋转与后台恢复仍须逐设备验证。
+
+Activity 使用透明系统栏与原生 WindowInsets，WebView 将安全边距传到 CSS，抽屉背景延伸到系统栏下；深浅主题同步系统栏图标颜色。实际系统栏和安全边距效果由设备系统、WebView 及导航模式共同决定。
+
 ## 7. 验收与其他平台
 
 Windows 回归命令：
@@ -178,15 +209,11 @@ cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
 
 测试覆盖平台信息的序列化 / 编译目标、既有 `RoomSnapshotDto` 字段契约、窄屏最小尺寸与自建服务器 CSP 来源。Tauri 包有独立 `[workspace]`，避免嵌套 git worktree 被外层仓库误认为其工作区成员，不必修改根 `Cargo.toml`。
 
-Android 上线至少补齐以下验收，不能用 Windows 单元测试替代：
+### 7.1 本轮验证记录的边界
 
-- ARM64 真机及 x86_64 模拟器初始化、编译、安装、冷启动，检查 ABI / native library 加载和 `get_platform_info` 返回值。
-- 麦克风允许 / 拒绝 / 撤销、首次入房、退出再加入、静音 / 耳聋切换，确认实际采音与播放，而不只是 UI 状态变化。
-- Android 13+ 通知授权、Android 14+ microphone FGS、切后台 / 锁屏 / 恢复、通知挂断与资源释放。
-- P2P 与自建服务器路径、真实 HTTPS / WSS 请求、Wi-Fi / 蜂窝切换、弱网与断网恢复。
-- 签名 release 的安装 / 更新、权限合并结果、商店 target SDK、所支持 ABI 与 16 KB page-size 等发布要求。
+本轮对连接手机仅进行只读日志和 connectivity 检查，没有安装、升级、启动或操作手机上的 LanVox。只读信息确认手机默认网络为 Wi-Fi，wlan0 存在公网 IPv6；其他蜂窝 / IMS 接口同时存在地址，这正是默认网络筛选需要避免的误判。该信息不能证明新版 App 的手机与电脑已成功组网或交换音视频。
 
-iOS 共用本次库入口，但仍需 **macOS + Xcode** 执行 `tauri ios init` / `dev` / `build`，独立配置签名、`NSMicrophoneUsageDescription`、实际需要的后台音频能力及原生权限生命周期。Android Service 不适用于 iOS；本次改造不表示已完成 iOS 打包或真机验收。
+Kotlin 编译、Android Rust 检查、桌面及根工作区回归由主线程集中执行，具体命令、通过状态和失败边界写入本轮 [实施与验证计划](IMPLEMENTATION-PLAN.md) 及本地归档；本节不预先宣称编译通过、已产出安装包或已完成真机联通。历史上观察到的六分钟发现延迟没有通过真机复测锁定唯一根因，不能仅因增加候选或通过单元测试就宣称已经消除。
 
 ## 官方参考
 
@@ -199,10 +226,16 @@ iOS 共用本次库入口，但仍需 **macOS + Xcode** 执行 `tauri ios init` 
 - Android 前台服务类型与权限：`https://developer.android.com/develop/background-work/services/fgs/service-types`
 - cpal Android 后端版本说明：`https://docs.rs/crate/cpal/0.15.3`、`https://docs.rs/crate/cpal/0.16.0`
 
-## 0.1.2 联通与显示修复
+## 真机验收边界
 
-应用入房后启动 UDP 19444 房间通告，每 750 ms 重发昵称及可用的 QUIC 指纹与 UDP 19443 媒体地址。通告通过房间 PSK 的 HMAC 校验，匹配当前组网 peer ID 和源 IP，允许的时钟误差为 30 秒。没有录音权限仍同步昵称。证书信任列表变化时重建媒体端点，不信任未经认证的节点指纹。双方需要更新。
+Android 上线至少补齐以下验收，不能用 Windows 测试、Kotlin / Rust 编译或只读设备信息替代：
 
-创建房间的邀请码补充真实监听端口对应的私有 LAN IPv4 地址；Android IPv6 探测改为接口枚举，避开普通应用不能读取的 proc 文件。曾观察到的六分钟发现延迟未确定单一根因，LAN 提示增加同网段直连机会。
+- ARM64 真机及 x86_64 模拟器初始化、编译、安装、升级、冷启动，检查 ABI / native library 加载、JNI 初始化及 `get_platform_info` 返回值。
+- 麦克风允许 / 拒绝 / 永久拒绝 / 撤销、系统录音隐私开关、首次入房与退出再加入、静音 / 耳聋 / PTT 切换，确认真实采音与播放。当前远端 mute / deafen / 共享成员状态尚未完整接线，不能把本机控制有效写成远端状态同步完成。
+- Android 13+ 通知授权、Android 14+ microphone FGS、切后台 / 锁屏 / 恢复、通知挂断、来电与焦点丢失、耳机 / 蓝牙路由切换及资源释放。
+- 手机与电脑均为 IPv6、IPv4-only、双栈、同 LAN 与跨网络的两端联通，分别检查真实监听、直连 / 中继、房票候选和已认证媒体；覆盖防火墙拒绝、节点不可达、Wi-Fi / 蜂窝切换、临时 IPv6 轮换、无默认网络、探测异常、15 秒快照过期、弱网与断网恢复。
+- EasyTier 与 Docker 账户 / 常驻房共存、真实 HTTPS / WSS 请求，以及不支持的纯 Docker 媒体和缺少 Android tsnet helper 时的明确失败。两端使用兼容版本，不能以 HTTP 在线或 overlay 成员出现代替音视频双向可用。
+- native / 浏览器 / CSS 全屏回退、应用内小窗、横竖屏、系统返回、系统栏与手势 / 三键导航安全边距；小米 Android 17 等目标设备分别做视觉和交互验收。验证共享停止 / 恢复、远端冻结提示、后台观看与手机实际解码性能。
+- 签名 release 的安装 / 更新、最终合并权限、商店 target SDK、支持 ABI、16 KB ELF / ZIP 对齐及原生依赖完整性；没有新安装包或性能测量时不宣称已经完成发布或延迟 / FPS 目标。
 
-Activity 使用透明系统栏与原生 WindowInsets，WebView 将安全边距传到 CSS，抽屉背景延伸到系统栏下；深浅主题同步系统栏图标颜色。构建检查不替代小米 Android 17 的视觉验证。本轮用户仅允许读取手机日志，未安装或操作手机。
+iOS 共用库入口，但仍需 **macOS + Xcode** 执行 `tauri ios init` / `dev` / `build`，独立配置签名、`NSMicrophoneUsageDescription`、实际需要的后台音频能力及原生权限生命周期。Android Service 不适用于 iOS；本轮改造不表示已完成 iOS 打包或真机验收。

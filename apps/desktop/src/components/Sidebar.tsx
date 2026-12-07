@@ -151,7 +151,7 @@ function VoiceDock({ onOpenSettings }: { onOpenSettings?: () => void }) {
           options={[
             { value: "Off", label: "关闭" },
             { value: "RnNoise", label: "RNNoise" },
-            { value: "DeepFilterNet3", label: "DeepFilterNet3" },
+            { value: "DeepFilterNet3", label: "轻量扩展器" },
           ]}
           onChange={(noiseSuppression) =>
             void setAudio({ noiseSuppression: noiseSuppression as typeof snapshot.noise_suppression })

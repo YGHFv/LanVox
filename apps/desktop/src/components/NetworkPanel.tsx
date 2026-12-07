@@ -1,12 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, ArrowDownToLine, Check, Copy, Globe, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
 import { type EngineLogEntry } from "../lib/lanvoxApi";
+import { loopbackListenUrl, networkDiagnostics } from "../lib/networkDiagnostics";
 import { useLanVoxStore } from "../store/useLanVoxStore";
 import { IconButton, Tag, modeLabels, peerName, virtualIp } from "./ui";
-
-function toLoopbackListenUrl(url: string): string {
-  return url.replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::]:", "://127.0.0.1:");
-}
 
 function LogConsole() {
   const logs = useLanVoxStore((state) => state.snapshot.logs);
@@ -119,11 +116,11 @@ function Ipv6AssistCard({
         <div className="console-btns">
           <Tag tone={assistingLocal || roomIpv6Helpers.length > 0 ? "green" : hasPublicV6 ? "amber" : "neutral"}>
             {assistingLocal
-              ? "本机辅助中"
+              ? "IPv6 地址已通告"
               : roomIpv6Helpers.length > 0
                 ? `${roomIpv6Helpers.length} 位队友辅助`
                 : hasPublicV6
-                  ? "公网 IPv6 就绪"
+                  ? "检测到公网 IPv6"
                   : "仅 IPv4/内网"}
           </Tag>
           <IconButton label="重新探测公网 IPv6" disabled={probing} onClick={() => void handleProbe()}>
@@ -151,10 +148,12 @@ function Ipv6AssistCard({
           {!hasPublicV6
             ? "等待 IPv6 队友协助"
             : preferences.ipv6AssistEnabled
-              ? "已开启自动中继引导"
+              ? "允许共享引导地址"
               : "已在设置中关闭"}
         </strong>
       </div>
+
+      <p className="muted-sm">检测到公网地址不代表对端能入站连接。路由器、防火墙或运营商仍可能阻断；可尝试 TCP / UDP 引导节点或私有中继。</p>
 
       {ipv6AssistStatus.local_assist_urls.length > 0 && preferences.ipv6AssistEnabled && (
         <div className="url-list">
@@ -260,15 +259,16 @@ function AudioTelemetryCard() {
 }
 
 export function NetworkPanel() {
-  const { snapshot, dockerServer, refresh, notify } = useLanVoxStore();
+  const { snapshot, dockerServer, ipv6Capabilities, ipv6AssistStatus, refresh, notify } = useLanVoxStore();
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const direct = snapshot.peers.filter((peer) => peer.is_direct_p2p).length;
-  const avgRtt = snapshot.peers.length
-    ? Math.round(snapshot.peers.reduce((sum, p) => sum + p.rtt_ms, 0) / snapshot.peers.length)
+  const measuredPeers = snapshot.peers.filter((peer) => Number.isFinite(peer.rtt_ms) && peer.rtt_ms > 0);
+  const avgRtt = measuredPeers.length
+    ? Math.round(measuredPeers.reduce((sum, p) => sum + p.rtt_ms, 0) / measuredPeers.length)
     : null;
-  const loopbackUrl = snapshot.listen_urls.length ? toLoopbackListenUrl(snapshot.listen_urls[0]) : null;
+  const loopbackUrl = snapshot.listen_urls.length ? loopbackListenUrl(snapshot.listen_urls[0]) : null;
 
   async function copyText(value: string, label: string) {
     try {
@@ -290,6 +290,13 @@ export function NetworkPanel() {
     }
   }
 
+  async function copyDiagnostics() {
+    try {
+      await navigator.clipboard.writeText(networkDiagnostics(snapshot, ipv6Capabilities, ipv6AssistStatus));
+      notify("已复制网络诊断；含网络地址，请仅向可信人员分享。未包含房票、账号或原始日志。");
+    } catch { notify("无法访问剪贴板，请检查系统权限后重试。"); }
+  }
+
   return (
     <aside className="inspector" aria-label="网络诊断">
       <div className="inspector-head">
@@ -299,10 +306,16 @@ export function NetworkPanel() {
         </IconButton>
       </div>
 
+      <div className="inspector-block">
+        <button type="button" className="link-btn" onClick={() => void copyDiagnostics()}>复制脱敏网络诊断</button>
+        <p className="muted-sm">节点统计表示组网发现状态，语音和画面还需完成认证与媒体连接。</p>
+        {snapshot.connected && snapshot.peers.length === 0 && <p className="telemetry-warn">尚未发现队友。请重新复制最新邀请码；网络切换后旧地址可能失效。</p>}
+      </div>
+
       <div className="stat-strip">
         <div>
           <strong className="mono">{snapshot.peers.length}</strong>
-          <small>节点</small>
+          <small>发现节点</small>
         </div>
         <div>
           <strong className="mono">
@@ -347,7 +360,7 @@ export function NetworkPanel() {
           <span>监听地址</span>
           {loopbackUrl && (
             <button type="button" className="link-btn" onClick={() => void copyText(loopbackUrl, "本机联调地址")}>
-              复制 127.0.0.1
+              复制本机地址
             </button>
           )}
         </div>

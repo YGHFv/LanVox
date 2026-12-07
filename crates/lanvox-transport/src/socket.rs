@@ -116,7 +116,15 @@ impl DatagramIo {
                         }
                         Ok(_) => {} // Unreliable datagrams can be dropped.
                         Err(error) => {
-                            queues.lock().unwrap().fail(net_io(error));
+                            let error = net_io(error);
+                            if recoverable_datagram_error(&error) {
+                                // Windows can report a previous destination's
+                                // ICMP rejection on this shared receive socket.
+                                // It must not disconnect every other room peer.
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                continue;
+                            }
+                            queues.lock().unwrap().fail(error);
                             break;
                         }
                     }
@@ -163,7 +171,15 @@ impl DatagramIo {
                                 return;
                             }
                             Err(error) => {
-                                queues.lock().unwrap().fail(net_io(error));
+                                let error = net_io(error);
+                                if recoverable_datagram_error(&error) {
+                                    // A lost route/address during Wi-Fi handover
+                                    // affects this datagram. QUIC owns recovery
+                                    // and per-connection timeouts, not the pump.
+                                    tokio::task::yield_now().await;
+                                    continue;
+                                }
+                                queues.lock().unwrap().fail(error);
                                 return;
                             }
                         }
@@ -297,6 +313,20 @@ fn net_io(error: NetError) -> io::Error {
     }
 }
 
+fn recoverable_datagram_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +341,99 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn destination_errors_are_recoverable_but_socket_failures_are_not() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::AddrNotAvailable,
+        ] {
+            assert!(recoverable_datagram_error(&kind.into()));
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::InvalidInput,
+        ] {
+            assert!(!recoverable_datagram_error(&kind.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_destination_does_not_poison_shared_quic_socket() {
+        struct FlakySocket {
+            inner: StdUdpDatagramSocket,
+            sends: AtomicUsize,
+            receives: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for FlakySocket {
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                self.inner.local_addr()
+            }
+            async fn send_to(&self, buf: &[u8], target: SocketAddr) -> Result<usize, NetError> {
+                if self.sends.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(io::Error::from(io::ErrorKind::NetworkUnreachable).into());
+                }
+                self.inner.send_to(buf, target).await
+            }
+            async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+                if self.receives.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionReset).into());
+                }
+                self.inner.recv_from(buf).await
+            }
+        }
+        let backend = Arc::new(FlakySocket {
+            inner: StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+            sends: AtomicUsize::new(0),
+            receives: AtomicUsize::new(0),
+        });
+        let io = DatagramIo::new(backend).unwrap();
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let transmit = Transmit {
+            destination: target.local_addr().unwrap(),
+            ecn: None,
+            contents: b"still-alive",
+            segment_size: None,
+            src_ip: None,
+        };
+        // First send and first receive fail; the next packet must traverse the
+        // same two pumps. No replacement endpoint/socket is constructed.
+        io.try_send(&transmit).unwrap();
+        io.try_send(&transmit).unwrap();
+        let mut buf = [0; 16];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            target.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf[..len], b"still-alive");
+        target
+            .send_to(b"reply", io.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut reply = [0; 16];
+        let mut bufs = [IoSliceMut::new(&mut reply)];
+        let mut meta = [RecvMeta::default()];
+        let count = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            poll_fn(|cx| io.poll_recv(cx, &mut bufs, &mut meta)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(&reply[..meta[0].len], b"reply");
     }
 
     #[tokio::test]

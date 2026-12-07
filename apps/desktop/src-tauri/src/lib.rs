@@ -470,6 +470,7 @@ impl ScreenShareManager {
         forwarder: Option<VideoPacketForwarder>,
     ) -> Result<VideoTelemetry, String> {
         self.stop();
+        let software_h264 = config.preferred_codecs.contains(&VideoCodec::H264);
         let mut pipeline = if config.preferred_codecs.contains(&VideoCodec::H264) {
             let encoder = lanvox_video::h264::H264ScreenEncoder::new(&config)
                 .map_err(|e| e.to_string())?
@@ -485,6 +486,9 @@ impl ScreenShareManager {
             ScreenSharePipeline::new(capturer, config, lanvox_core::VIDEO_MEDIA_STREAM_ID as u8)
         }
         .map_err(|e| e.to_string())?;
+        if software_h264 {
+            pipeline.set_codec_backends("software_openh264", "software_lanvox_screen_h264");
+        }
         pipeline
             .set_max_payload_bytes(QUIC_VIDEO_MAX_PAYLOAD_BYTES)
             .map_err(|e| e.to_string())?;
@@ -517,7 +521,9 @@ impl ScreenShareManager {
 #[derive(Default)]
 struct AppState {
     engine: Arc<LanVoxEngine>,
-    screen_share: Mutex<ScreenShareManager>,
+    screen_share: Arc<Mutex<ScreenShareManager>>,
+    #[cfg(windows)]
+    native_viewer: Arc<native_viewer::NativeViewerManager>,
     #[cfg(target_os = "android")]
     voice_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -922,19 +928,225 @@ fn get_video_preview_frame(state: State<'_, AppState>) -> Option<VideoPreviewFra
     state.get_video_preview_frame()
 }
 
+fn fit_viewer_frame(
+    frame: &CapturedFrame,
+    max_width: u32,
+    max_height: u32,
+) -> Option<VideoPreviewFrameDto> {
+    let fitted = resize_rgba_to_fit(
+        frame,
+        max_width.clamp(320, 1920),
+        max_height.clamp(180, 1080),
+    )
+    .ok()?;
+    VideoPreviewFrameDto::compressed(&fitted)
+}
+
+/// Viewer resolution follows its surface instead of enlarging a 360p thumbnail.
+/// The timestamp gate also avoids JPEG work and IPC transfer for repeated polls.
+#[tauri::command(async)]
+fn get_video_viewer_frame(
+    state: State<'_, AppState>,
+    peer_id: Option<String>,
+    max_width: u32,
+    max_height: u32,
+    last_timestamp_us: Option<u64>,
+) -> impl Future<Output = Option<VideoPreviewFrameDto>> + Send + 'static {
+    let engine = Arc::clone(&state.engine);
+    let local_frame = if peer_id.is_none() {
+        (|| {
+            let manager = state.screen_share.lock().unwrap_or_else(|e| e.into_inner());
+            let session = manager.session.as_ref()?;
+            let shared = session.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let frame = shared.pipeline.latest_preview_frame()?;
+            if Some(frame.timestamp_us) == last_timestamp_us {
+                return None;
+            }
+            Some(frame.clone())
+        })()
+    } else {
+        None
+    };
+    async move {
+        let frame = if let Some(peer_id) = peer_id {
+            let frame = engine.remote_video_preview(&peer_id).await?;
+            if Some(frame.timestamp_us) == last_timestamp_us {
+                return None;
+            }
+            frame
+        } else {
+            local_frame?
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            fit_viewer_frame(&frame, max_width, max_height)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn native_viewer_start(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    source: String,
+    layout: lanvox_video::NativeSurfaceLayout,
+) -> Result<native_viewer::NativeViewerStatus, String> {
+    let label = window.label().to_string();
+    if label != "screen-viewer" {
+        return Err("native viewer is restricted to screen-viewer".into());
+    }
+    let parent = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    let manager = Arc::clone(&state.native_viewer);
+    let engine = Arc::clone(&state.engine);
+    let screen = Arc::clone(&state.screen_share);
+    let runtime = tokio::runtime::Handle::current();
+    let loader: native_viewer::FrameLoader = Box::new(move |source, last| {
+        if source == "local" {
+            let manager = screen.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(session) = manager.session.as_ref() else {
+                return Ok(None);
+            };
+            let shared = session
+                .shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let frame = shared.pipeline.latest_preview_frame();
+            Ok(frame
+                .filter(|frame| Some(frame.timestamp_us) != last)
+                .map(|frame| Arc::new(frame.clone())))
+        } else {
+            let frame = runtime
+                .block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        engine.remote_video_preview(source),
+                    )
+                    .await
+                })
+                .map_err(|_| "remote viewer frame lookup timed out".to_string())?;
+            Ok(frame
+                .filter(|frame| Some(frame.timestamp_us) != last)
+                .map(Arc::new))
+        }
+    });
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.start(&label, parent, source, layout, loader)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn native_viewer_update(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    source: String,
+    layout: lanvox_video::NativeSurfaceLayout,
+) -> Result<native_viewer::NativeViewerStatus, String> {
+    let label = window.label().to_string();
+    let manager = Arc::clone(&state.native_viewer);
+    tauri::async_runtime::spawn_blocking(move || manager.update(&label, source, layout))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn native_viewer_stop(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let label = window.label().to_string();
+    let manager = Arc::clone(&state.native_viewer);
+    tauri::async_runtime::spawn_blocking(move || manager.stop(&label))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn native_viewer_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<native_viewer::NativeViewerStatus>, String> {
+    let label = window.label().to_string();
+    let manager = Arc::clone(&state.native_viewer);
+    tauri::async_runtime::spawn_blocking(move || manager.status(&label))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(LanVoxEngine::default());
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(
+        tauri_plugin_window_state::Builder::default()
+            .with_state_flags(
+                tauri_plugin_window_state::StateFlags::SIZE
+                    | tauri_plugin_window_state::StateFlags::POSITION
+                    | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+            )
+            .build(),
+    );
+
+    builder
         .plugin(mobile::init())
         .manage(AppState {
             engine: engine.clone(),
-            screen_share: Mutex::default(),
+            screen_share: Arc::default(),
+            #[cfg(windows)]
+            native_viewer: Arc::default(),
             #[cfg(target_os = "android")]
             voice_monitor: Mutex::default(),
         })
         .setup(move |app| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if let Some(window) = app.get_webview_window("main") {
+                // First launch fills the current display's work area. Afterwards the
+                // window-state plugin restores the last normal/maximized geometry.
+                let saved_main = app
+                    .path()
+                    .app_config_dir()
+                    .ok()
+                    .and_then(|dir| std::fs::read(dir.join(".window-state.json")).ok())
+                    .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+                    .is_some_and(|data| data.get("main").is_some());
+                if !saved_main {
+                    let _ = window.maximize();
+                } else if !window.is_maximized().unwrap_or(false) {
+                    // A disconnected monitor or smaller work area must not leave
+                    // the restored window unreachable.
+                    if let Ok(Some(monitor)) = window.current_monitor() {
+                        let area = monitor.work_area();
+                        if let (Ok(size), Ok(pos)) = (window.outer_size(), window.outer_position())
+                        {
+                            if size.width > area.size.width
+                                || size.height > area.size.height
+                                || pos.x < area.position.x
+                                || pos.y < area.position.y
+                                || i64::from(pos.x) + i64::from(size.width)
+                                    > i64::from(area.position.x) + i64::from(area.size.width)
+                                || i64::from(pos.y) + i64::from(size.height)
+                                    > i64::from(area.position.y) + i64::from(area.size.height)
+                            {
+                                let _ = window.set_size(tauri::PhysicalSize::new(
+                                    size.width.min(area.size.width).saturating_sub(16),
+                                    size.height.min(area.size.height).saturating_sub(48),
+                                ));
+                                let _ = window.center();
+                            }
+                        }
+                    }
+                }
+                let _ = window.show();
+            }
             let handle = app.app_handle().clone();
             let mut rx = engine.subscribe_snapshots();
             tauri::async_runtime::spawn(async move {
@@ -951,7 +1163,31 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if window.label() == "screen-viewer" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let manager = Arc::clone(&window.state::<AppState>().native_viewer);
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = manager.stop("screen-viewer");
+                });
+            }
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::CloseRequested { .. })
+            {
+                if let Some(viewer) = window.app_handle().get_webview_window("screen-viewer") {
+                    let _ = viewer.close();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            native_viewer_start,
+            #[cfg(windows)]
+            native_viewer_update,
+            #[cfg(windows)]
+            native_viewer_stop,
+            #[cfg(windows)]
+            native_viewer_status,
             create_room,
             start_room_voice,
             mobile::set_mobile_theme,
@@ -972,6 +1208,7 @@ pub fn run() {
             stop_screen_share,
             get_video_telemetry,
             get_video_preview_frame,
+            get_video_viewer_frame,
             probe_ipv6_capabilities,
             get_ipv6_assist_status,
             set_ipv6_assist_enabled,
@@ -985,6 +1222,8 @@ pub fn run() {
         .run(|app, event| {
             // Tauri exits the process directly, bypassing managed-state Drop.
             if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(windows)]
+                let _ = app.state::<AppState>().native_viewer.stop("screen-viewer");
                 app.state::<AppState>().stop_screen_share();
             }
         });
@@ -1270,6 +1509,27 @@ mod tests {
             rgba: Vec::new(),
         };
         assert!(VideoPreviewFrameDto::fitted(&invalid).is_none());
+    }
+
+    #[test]
+    fn viewer_frame_scales_with_surface_and_bounds_untrusted_dimensions() {
+        let frame = SyntheticCapturer::new(1920, 1080)
+            .unwrap()
+            .capture_frame()
+            .unwrap();
+        let mini = fit_viewer_frame(&frame, 640, 360).unwrap();
+        let fullscreen = fit_viewer_frame(&frame, 1920, 1080).unwrap();
+        let bounded = fit_viewer_frame(&frame, u32::MAX, u32::MAX).unwrap();
+        let minimum = fit_viewer_frame(&frame, 0, 0).unwrap();
+        assert_eq!((mini.width, mini.height), (640, 360));
+        assert_eq!((fullscreen.width, fullscreen.height), (1920, 1080));
+        assert_eq!((bounded.width, bounded.height), (1920, 1080));
+        assert_eq!((minimum.width, minimum.height), (320, 180));
+        assert_eq!(fullscreen.timestamp_us, frame.timestamp_us);
+        assert!(fullscreen.rgba_base64.is_empty());
+        assert!(
+            decode_test_base64(fullscreen.jpeg_base64.as_ref().unwrap()).starts_with(&[0xff, 0xd8])
+        );
     }
 
     #[test]
@@ -1924,6 +2184,24 @@ mod tests {
         assert_eq!(window["minHeight"], 600);
         assert!(window["width"].as_u64().unwrap() >= 380);
         assert!(window["height"].as_u64().unwrap() >= 600);
+        let enabled = config["app"]["security"]["capabilities"]
+            .as_array()
+            .unwrap();
+        assert!(enabled.iter().any(|value| value == "screen-viewer"));
+        let viewer: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/viewer.json")).unwrap();
+        let permissions = viewer["permissions"].as_array().unwrap();
+        for permission in [
+            "core:window:allow-close",
+            "core:window:allow-destroy",
+            "core:window:allow-set-fullscreen",
+            "core:window:allow-set-always-on-top",
+        ] {
+            assert!(
+                permissions.iter().any(|value| value == permission),
+                "missing viewer permission: {permission}"
+            );
+        }
 
         let csp = config["app"]["security"]["csp"].as_str().unwrap();
         let connect_src = csp
@@ -1989,3 +2267,5 @@ mod tests {
     }
 }
 mod mobile;
+#[cfg(windows)]
+mod native_viewer;

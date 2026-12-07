@@ -24,6 +24,9 @@ const RECORD_HEADER_LEN: usize = 7;
 pub const MAX_SCREEN_CODEC_PAYLOAD_BYTES: usize = 36 * 1024 * 1024;
 
 pub trait VideoEncoder: Send {
+    /// `FrameSkipped` is a normal rate-control decision, not an encoding failure.
+    /// It must not consume a transport frame ID or advance decoder references.
+    /// A pending `force_keyframe` request remains pending until a frame is emitted.
     fn encode(
         &mut self,
         frame: &CapturedFrame,

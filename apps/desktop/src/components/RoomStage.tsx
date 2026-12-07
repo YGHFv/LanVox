@@ -5,6 +5,9 @@ import {
   CheckCircle2,
   Expand,
   Maximize2,
+  PictureInPicture2,
+  ExternalLink,
+  Eye,
   Mic,
   MicOff,
   Monitor,
@@ -24,10 +27,13 @@ import {
   isTauri,
   lanvoxApi,
   type CaptureSourceDescriptor,
-  type VideoPreviewFrame,
   type VideoTelemetry,
+  type VideoStageTiming,
 } from "../lib/lanvoxApi";
-import { useLanVoxStore, type Preferences } from "../store/useLanVoxStore";
+import { useLanVoxStore, usePreference, type Preferences } from "../store/useLanVoxStore";
+import { VideoCanvas } from "./VideoCanvas";
+import { openViewerWindow } from "../lib/viewerWindow";
+import { useViewerFullscreen } from "../lib/useViewerFullscreen";
 import { NetworkPanel } from "./NetworkPanel";
 import { CopyInvite, IconButton, Select, Tag, peerName } from "./ui";
 
@@ -40,7 +46,7 @@ interface PreviewCaptureSource {
 }
 
 const fallbackPreviewSources: PreviewCaptureSource[] = [
-  { id: "win-game-1", kind: "window", title: "游戏窗口（WGC 优先捕获）", resolution: "1920 × 1080" },
+  { id: "win-game-1", kind: "window", title: "游戏窗口（演示）", resolution: "1920 × 1080" },
   { id: "win-game-2", kind: "window", title: "当前前台应用窗口", resolution: "2560 × 1440" },
   { id: "mon-primary", kind: "monitor", title: "主显示器 1（DXGI Desktop）", resolution: "2560 × 1440", primary: true },
   { id: "mon-secondary", kind: "monitor", title: "副显示器 2", resolution: "1920 × 1080" },
@@ -56,83 +62,44 @@ function mapNativeSource(src: CaptureSourceDescriptor): PreviewCaptureSource {
   };
 }
 
-async function drawRgbaPreview(canvas: HTMLCanvasElement, frame: VideoPreviewFrame) {
-  if (frame.jpeg_base64) {
-    const image = new Image();
-    image.src = `data:image/jpeg;base64,${frame.jpeg_base64}`;
-    await image.decode();
-    if (canvas.width !== frame.width) canvas.width = frame.width;
-    if (canvas.height !== frame.height) canvas.height = frame.height;
-    canvas.getContext("2d")?.drawImage(image, 0, 0);
-    return;
+function timingLabel(timing: VideoStageTiming | undefined): string {
+  if (!timing || !timing.samples || timing.last_ms === null || timing.ewma_ms === null) return "未测量";
+  return `${timing.last_ms.toFixed(1)} / ${timing.ewma_ms.toFixed(1)} ms`;
+}
+
+function codecBackendLabel(backend: string | undefined): string {
+  switch (backend) {
+    case "software_openh264": return "OpenH264 软件";
+    case "software_lanvox_screen": return "LVSC 软件";
+    case "software_lanvox_screen_h264": return "LVSC/H.264 软件";
+    default: return "后端未标记";
   }
-  if (!frame.width || !frame.height || !frame.rgba_base64) return;
-  const binary = atob(frame.rgba_base64);
-  const expected = frame.width * frame.height * 4;
-  if (binary.length !== expected) return;
-  const bytes = new Uint8ClampedArray(expected);
-  for (let i = 0; i < expected; i += 1) bytes[i] = binary.charCodeAt(i);
-  if (canvas.width !== frame.width) canvas.width = frame.width;
-  if (canvas.height !== frame.height) canvas.height = frame.height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.putImageData(new ImageData(bytes, frame.width, frame.height), 0, 0);
 }
 
 function ScreenStage() {
   const { preferences, videoCapabilities, remoteVideoPeers, setPreferences, notify } = useLanVoxStore();
-  const [immersive, setImmersive] = useState(false);
+  const stageRef = useRef<HTMLElement>(null);
+  const { fullscreen, toggleFullscreen } = useViewerFullscreen(stageRef);
+  const mini = preferences.viewerMode === "mini" && !fullscreen;
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [sourceKind, setSourceKind] = useState<"window" | "monitor">("window");
-  const [sources, setSources] = useState<PreviewCaptureSource[]>(fallbackPreviewSources);
+  const [sourceKind, setSourceKind] = usePreference("sourceKind");
+  const [sources, setSources] = useState<PreviewCaptureSource[]>(isTauri ? [] : fallbackPreviewSources);
   const [sourcesLoading, setSourcesLoading] = useState(false);
   const [usingNativeSources, setUsingNativeSources] = useState(false);
   const [selectedSource, setSelectedSource] = useState<PreviewCaptureSource | null>(null);
   const [sharing, setSharing] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [videoTelemetry, setVideoTelemetry] = useState<VideoTelemetry>(emptyVideoTelemetry);
-  const [hasPreviewFrame, setHasPreviewFrame] = useState(false);
   const [liveFrames, setLiveFrames] = useState(0);
   const [watchPeerId, setWatchPeerId] = useState<string | null>(null);
-  const [hasRemoteFrame, setHasRemoteFrame] = useState(false);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const remoteCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const watchedPeer = watchPeerId ? remoteVideoPeers.find((p) => p.peer_id === watchPeerId) ?? null : null;
 
   useEffect(() => {
     if (watchPeerId && !remoteVideoPeers.some((p) => p.peer_id === watchPeerId)) {
       setWatchPeerId(null);
-      setHasRemoteFrame(false);
     }
   }, [watchPeerId, remoteVideoPeers]);
-
-  useEffect(() => {
-    if (!watchPeerId || !isTauri) return;
-    let disposed = false;
-    let inFlight = false;
-    const pollRemote = async () => {
-      if (inFlight || disposed) return;
-      inFlight = true;
-      try {
-        const frame = await lanvoxApi.getRemoteVideoPreview(watchPeerId);
-        if (!disposed && frame && remoteCanvasRef.current) {
-          await drawRgbaPreview(remoteCanvasRef.current, frame);
-          setHasRemoteFrame(true);
-        }
-      } catch {
-        /* ignore transient remote preview poll failure */
-      } finally {
-        inFlight = false;
-      }
-    };
-    void pollRemote();
-    const timer = setInterval(() => void pollRemote(), 33);
-    return () => {
-      disposed = true;
-      clearInterval(timer);
-    };
-  }, [watchPeerId]);
 
   useEffect(() => {
     return () => {
@@ -153,16 +120,9 @@ function ScreenStage() {
       if (inFlight || disposed) return;
       inFlight = true;
       try {
-        const [telemetry, frame] = await Promise.all([
-          lanvoxApi.getVideoTelemetry(),
-          lanvoxApi.getVideoPreviewFrame(),
-        ]);
+        const telemetry = await lanvoxApi.getVideoTelemetry();
         if (disposed) return;
         setVideoTelemetry(telemetry);
-        if (frame && canvasRef.current) {
-          await drawRgbaPreview(canvasRef.current, frame);
-          setHasPreviewFrame(true);
-        }
       } catch {
         /* keep current frame on transient poll error */
       } finally {
@@ -170,7 +130,7 @@ function ScreenStage() {
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 33);
+    const timer = setInterval(() => void poll(), 600);
     return () => {
       disposed = true;
       clearInterval(timer);
@@ -184,12 +144,17 @@ function ScreenStage() {
       const [maxWidth, maxHeight] = settings.resolution === "1440p" ? [2560, 1440] : [1920, 1080];
       const targetFps = Number(settings.fps);
       const telemetry = await lanvoxApi.startScreenShare(source.id, maxWidth, maxHeight, targetFps);
+      setSelectedSource(source);
       setVideoTelemetry(telemetry);
-      setHasPreviewFrame(false);
       setLiveFrames(0);
       setSharing(true);
       notify(`已开始共享「${source.title}」`);
     } catch (error) {
+      // Replacing a source can stop the old native pipeline before failing.
+      // Reflect that state instead of leaving a stale LIVE indicator behind.
+      const current = await lanvoxApi.getVideoTelemetry().catch(() => emptyVideoTelemetry());
+      setVideoTelemetry(current);
+      setSharing(current.active);
       notify(`启动屏幕共享失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setShareBusy(false);
@@ -198,7 +163,6 @@ function ScreenStage() {
 
   async function endShare() {
     setSharing(false);
-    setHasPreviewFrame(false);
     setLiveFrames(0);
     try {
       setVideoTelemetry(await lanvoxApi.stopScreenShare());
@@ -208,18 +172,10 @@ function ScreenStage() {
     notify("已停止屏幕共享");
   }
 
-  useEffect(() => {
-    if (!immersive) return;
-    const handle = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setImmersive(false);
-    };
-    window.addEventListener("keydown", handle);
-    return () => window.removeEventListener("keydown", handle);
-  }, [immersive]);
-
   async function loadCaptureSources() {
     if (!isTauri) {
       setSources(fallbackPreviewSources);
+      setSelectedSource((current) => current ?? fallbackPreviewSources.find((item) => item.kind === preferences.sourceKind && item.title === preferences.sourceTitle) ?? null);
       setUsingNativeSources(false);
       return;
     }
@@ -227,19 +183,30 @@ function ScreenStage() {
     try {
       const nativeList = await lanvoxApi.listCaptureSources();
       if (nativeList.length > 0) {
-        setSources(nativeList.map(mapNativeSource));
+        const mapped = nativeList.map(mapNativeSource);
+        setSources(mapped);
+        // OS window handles are transient. Restore by kind + title after a fresh
+        // enumeration, and require a new explicit start before capturing.
+        if (!selectedSource && preferences.sourceTitle) {
+          setSelectedSource(mapped.find((item) => item.kind === preferences.sourceKind && item.title === preferences.sourceTitle) ?? null);
+        }
         setUsingNativeSources(true);
       } else {
         setSources([]);
         setUsingNativeSources(true);
       }
     } catch {
-      setSources(fallbackPreviewSources);
+      setSources([]);
       setUsingNativeSources(false);
+      notify("无法读取系统共享源，请刷新后重试。");
     } finally {
       setSourcesLoading(false);
     }
   }
+
+  useEffect(() => {
+    void loadCaptureSources();
+  }, []);
 
   useEffect(() => {
     if (pickerOpen) void loadCaptureSources();
@@ -248,7 +215,13 @@ function ScreenStage() {
   const filteredSources = sources.filter((s) => s.kind === sourceKind);
 
   return (
-    <section className={`panel stage-panel ${immersive ? "is-immersive" : ""}`} aria-label="屏幕共享">
+    <>
+      {mini && <div className="stage-mini-placeholder">
+        <PictureInPicture2 size={24} />
+        <strong>共享画面已移至悬浮小窗</strong>
+        <button className="btn btn-subtle btn-sm" onClick={() => setPreferences({ viewerMode: "embedded" })}>返回房间内观看</button>
+      </div>}
+      <section ref={stageRef} className={`panel stage-panel ${fullscreen ? "is-immersive" : ""} ${mini ? "is-mini" : ""} ${preferences.viewerStats ? "" : "hide-video-stats"}`} aria-label="屏幕共享">
       <div className="stage-head">
         <span className="stage-title">
           <Monitor size={14} /> 屏幕共享
@@ -259,9 +232,7 @@ function ScreenStage() {
                 ? "预览推流中"
                 : selectedSource
                   ? "源已就绪"
-                  : videoCapabilities?.supports_wgc
-                    ? "WGC 就绪"
-                    : "Phase 2"}
+                  : "选择共享源"}
           </Tag>
         </span>
         <div className="stage-head-right">
@@ -272,10 +243,7 @@ function ScreenStage() {
                 role="tab"
                 aria-selected={!watchPeerId}
                 className={`stage-watch-pill ${!watchPeerId ? "is-active" : ""}`}
-                onClick={() => {
-                  setWatchPeerId(null);
-                  setHasRemoteFrame(false);
-                }}
+                onClick={() => setWatchPeerId(null)}
               >
                 我的共享
               </button>
@@ -286,10 +254,7 @@ function ScreenStage() {
                   role="tab"
                   aria-selected={watchPeerId === rp.peer_id}
                   className={`stage-watch-pill ${watchPeerId === rp.peer_id ? "is-active" : ""}`}
-                  onClick={() => {
-                    setWatchPeerId(rp.peer_id);
-                    setHasRemoteFrame(false);
-                  }}
+                  onClick={() => setWatchPeerId(rp.peer_id)}
                 >
                   {peerName(rp.peer_id)}
                 </button>
@@ -299,30 +264,33 @@ function ScreenStage() {
           <span className="mono muted">
             {preferences.resolution} · {preferences.fps} FPS · {preferences.codec}
           </span>
-          <IconButton label={immersive ? "退出全屏" : "展开画面"} onClick={() => setImmersive((v) => !v)}>
-            {immersive ? <Maximize2 size={14} /> : <Expand size={14} />}
+          <IconButton label={preferences.viewerFit === "contain" ? "填满窗口（裁剪边缘）" : "适应画面（完整显示）"}
+            onClick={() => setPreferences({ viewerFit: preferences.viewerFit === "contain" ? "cover" : "contain" })}>
+            <Monitor size={14} />
+          </IconButton>
+          <IconButton label={preferences.viewerStats ? "隐藏画面统计" : "显示画面统计"} aria-pressed={preferences.viewerStats}
+            onClick={() => setPreferences({ viewerStats: !preferences.viewerStats })}><Eye size={14} /></IconButton>
+          {isTauri && <IconButton label="独立置顶窗口观看" onClick={() => {
+            void openViewerWindow(watchPeerId ?? "local", watchedPeer ? peerName(watchedPeer.peer_id) : selectedSource?.title ?? "我的共享")
+              .catch((error: unknown) => notify(`打开观看窗口失败：${String(error)}`));
+          }}><ExternalLink size={14} /></IconButton>}
+          <IconButton label={mini ? "返回房间内观看" : "悬浮小窗观看"} disabled={fullscreen}
+            onClick={() => setPreferences({ viewerMode: mini ? "embedded" : "mini" })}><PictureInPicture2 size={14} /></IconButton>
+          <IconButton label={fullscreen ? "退出全屏" : "全屏观看"} onClick={() => {
+            void toggleFullscreen().catch((error: unknown) => notify(`全屏切换失败：${String(error)}`));
+          }}>
+            {fullscreen ? <Maximize2 size={14} /> : <Expand size={14} />}
           </IconButton>
         </div>
       </div>
 
-      <div className="stage-viewport">
+      <div className="stage-viewport" onDoubleClick={(event) => {
+        if ((event.target as HTMLElement).closest("button, input, select")) return;
+        void toggleFullscreen().catch((error: unknown) => notify(`全屏切换失败：${String(error)}`));
+      }}>
         {watchedPeer ? (
           <div className="stage-live-wrap">
-            <canvas
-              ref={remoteCanvasRef}
-              className="stage-live-canvas"
-              style={{ display: hasRemoteFrame ? "block" : "none" }}
-            />
-            {!hasRemoteFrame && (
-              <div className="source-ready-box">
-                <Monitor size={28} className="text-green" />
-                <strong>正在缓冲 {peerName(watchedPeer.peer_id)} 的共享画面…</strong>
-                <small className="mono">
-                  {watchedPeer.width > 0 ? `${watchedPeer.width}×${watchedPeer.height}` : "等待关键帧"} · 已解码{" "}
-                  {watchedPeer.frames_decoded} 帧
-                </small>
-              </div>
-            )}
+            <VideoCanvas key={watchedPeer.peer_id} source={watchedPeer.peer_id} fit={preferences.viewerFit} />
             <div className="stage-live-bar">
               <div className="stage-live-metrics mono">
                 <span className="dot green" />
@@ -334,6 +302,13 @@ function ScreenStage() {
                   </span>
                 )}
                 <span>解码 #{watchedPeer.frames_decoded}</span>
+                <span title={`本机解码最近值 / EWMA，${watchedPeer.decode_timing?.samples ?? 0} 次调用；不含网络和绘制时间`}>
+                  解码 {timingLabel(watchedPeer.decode_timing)}
+                </span>
+                <span>{codecBackendLabel(watchedPeer.decoder_backend)}解码</span>
+                <span title="当前观看途径：CPU RGBA → JPEG 压缩 → Tauri IPC → WebView Canvas；并非零拷贝原生渲染">
+                  JPEG IPC → Canvas
+                </span>
                 {watchedPeer.dropped_frames > 0 && (
                   <span className="text-amber">丢帧 {watchedPeer.dropped_frames}</span>
                 )}
@@ -343,10 +318,7 @@ function ScreenStage() {
                 <button
                   type="button"
                   className="btn btn-subtle btn-sm"
-                  onClick={() => {
-                    setWatchPeerId(null);
-                    setHasRemoteFrame(false);
-                  }}
+                  onClick={() => setWatchPeerId(null)}
                 >
                   返回本地画面
                 </button>
@@ -400,11 +372,12 @@ function ScreenStage() {
                       type="button"
                       className={`source-card ${active ? "is-active" : ""}`}
                       onClick={() => {
-                        setSelectedSource(src);
+                        setPreferences({ sourceTitle: src.title, sourceKind: src.kind });
                         setPickerOpen(false);
                         if (sharing) {
                           void beginShare(src);
                         } else {
+                          setSelectedSource(src);
                           notify(
                             `已选择共享源「${src.title}」，编码参数 ${preferences.resolution} ${preferences.fps}FPS ${preferences.codec}`,
                           );
@@ -429,14 +402,8 @@ function ScreenStage() {
           </div>
         ) : selectedSource && sharing ? (
           <div className="stage-live-wrap">
-            {isTauri && (
-              <canvas
-                ref={canvasRef}
-                className="stage-live-canvas"
-                style={{ display: hasPreviewFrame ? "block" : "none" }}
-              />
-            )}
-            {(!isTauri || !hasPreviewFrame) && (
+            {isTauri && <VideoCanvas source="local" fit={preferences.viewerFit} />}
+            {!isTauri && (
               <div className="source-ready-box">
                 <Monitor size={28} className="text-green" />
                 <strong>正在共享：{selectedSource.title}</strong>
@@ -462,6 +429,18 @@ function ScreenStage() {
                     : `${preferences.fps} FPS`}
                 </span>
                 {isTauri && <span>{videoTelemetry.bitrate_kbps} kbps</span>}
+                {isTauri && <>
+                  <span title={`本机采集、校验与初始缩放最近值 / EWMA，${videoTelemetry.capture_timing?.samples ?? 0} 次调用；不含传输和绘制时间`}>
+                    采集/缩放 {timingLabel(videoTelemetry.capture_timing)}
+                  </span>
+                  <span title={`本机编码最近值 / EWMA，${videoTelemetry.encode_timing?.samples ?? 0} 次调用（含重试和失败）；不代表端到端延迟`}>
+                    编码 {timingLabel(videoTelemetry.encode_timing)}
+                  </span>
+                  <span>{codecBackendLabel(videoTelemetry.encoder_backend)}编码</span>
+                  <span title="当前预览途径：CPU RGBA → JPEG 压缩 → Tauri IPC → WebView Canvas；并非零拷贝原生渲染">
+                    JPEG IPC → Canvas
+                  </span>
+                </>}
                 <span>
                   帧 #{isTauri ? videoTelemetry.encoded_frames : liveFrames}
                 </span>
@@ -489,7 +468,7 @@ function ScreenStage() {
             <strong>已选定：{selectedSource.title}</strong>
             <small className="mono">
               {selectedSource.resolution} → 目标 {preferences.resolution} · {preferences.fps} FPS · {preferences.codec} ·{" "}
-              {preferences.loopback === "process" ? "仅游戏进程音频" : "排除 LanVox 回声"}
+              麦克风语音 · 进程内录待接入
             </small>
             <div className="source-ready-actions">
               <button
@@ -509,6 +488,7 @@ function ScreenStage() {
                 onClick={() => {
                   void endShare();
                   setSelectedSource(null);
+                  setPreferences({ sourceTitle: "" });
                 }}
               >
                 取消选源
@@ -522,9 +502,9 @@ function ScreenStage() {
             <small>
               {videoCapabilities
                 ? `已探测采集能力：${videoCapabilities.capture_backends.join(" / ") || "CPU"} · ${
-                    videoCapabilities.supports_process_loopback ? "支持进程内录" : "标准系统回环"
+                    "麦克风语音"
                   } · 上限 ${videoCapabilities.max_fps} FPS`
-                : "原生 WGC 窗口采集与 D3D11 零拷贝编码底座正在接入"}
+                  : "正在检测屏幕采集能力…"}
             </small>
             <button type="button" className="btn btn-subtle btn-sm" onClick={() => setPickerOpen(true)}>
               选择共享窗口 / 屏幕
@@ -579,10 +559,11 @@ function ScreenStage() {
           />
         </div>
         <div className="toolbar-field toolbar-grow">
-          <span>进程内录</span>
+          <span>进程内录（待接入）</span>
           <Select
             compact
             ariaLabel="进程内录"
+            disabled
             value={preferences.loopback}
             options={[
               { value: "process", label: "仅游戏进程" },
@@ -592,7 +573,9 @@ function ScreenStage() {
           />
         </div>
       </div>
+      {fullscreen && <div className="viewer-hint">双击画面切换全屏 · Esc 退出全屏</div>}
     </section>
+    </>
   );
 }
 

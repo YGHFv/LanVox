@@ -27,25 +27,17 @@ import {
   type VideoCapabilities,
 } from "../lib/lanvoxApi";
 
-export type ThemePreset = "dark" | "light";
-export type SettingsTab = "audio" | "appearance" | "server" | "security" | "overlay";
-
-export interface Preferences {
-  theme: ThemePreset;
-  inputDevice: string;
-  outputDevice: string;
-  inputGain: number;
-  aec: boolean;
-  agc: boolean;
-  fec: boolean;
-  dtx: boolean;
-  overlay: boolean;
-  resolution: "1080p" | "1440p";
-  fps: "60" | "120";
-  codec: "H.264";
-  loopback: "process" | "exclude";
-  ipv6AssistEnabled: boolean;
-}
+import {
+  defaultPreferences,
+  createPreferencesExport,
+  parsePreferencesImport,
+  readCachedProfile,
+  type Preferences,
+  type PreferencesProfile,
+  type ThemePreset,
+} from "../lib/preferences";
+export type { Preferences, ThemePreset } from "../lib/preferences";
+export type SettingsTab = "audio" | "appearance" | "server" | "security" | "overlay" | "preferences";
 
 export interface DockerAssistState {
   connected: boolean;
@@ -62,23 +54,6 @@ export interface DockerAssistState {
   activeRoomId: string | null;
   simulated: boolean;
 }
-
-const defaultPreferences: Preferences = {
-  theme: "dark",
-  inputDevice: "default",
-  outputDevice: "default",
-  inputGain: 100,
-  aec: true,
-  agc: true,
-  fec: true,
-  dtx: true,
-  overlay: false,
-  resolution: "1080p",
-  fps: "60",
-  codec: "H.264",
-  loopback: "process",
-  ipv6AssistEnabled: true,
-};
 
 const defaultDockerAssist: DockerAssistState = {
   connected: false,
@@ -164,18 +139,11 @@ function saveServerRooms(serverUrl: string, rooms: DockerLobbyRoom[]) {
   }
 }
 
-function savedProfile(): { displayName: string; preferences: Preferences } {
+function savedProfile(): PreferencesProfile {
   try {
-    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:preferences:v1") ?? "null");
-    if (typeof raw !== "object" || raw === null) throw new Error("No saved preferences");
-    const profile = raw as { displayName?: unknown; preferences?: Partial<Preferences> };
-    const theme: ThemePreset = profile.preferences?.theme === "light" ? "light" : "dark";
-    return {
-      displayName: typeof profile.displayName === "string" ? profile.displayName.slice(0, 32) : "Player One",
-      preferences: { ...defaultPreferences, ...profile.preferences, theme, codec: "H.264" },
-    };
+    return readCachedProfile(localStorage.getItem("lanvox:preferences:v1"));
   } catch {
-    return { displayName: "Player One", preferences: defaultPreferences };
+    return { displayName: "Player One", preferences: { ...defaultPreferences } };
   }
 }
 
@@ -225,6 +193,11 @@ interface LanVoxStore {
   volumes: Record<string, number>;
   setDisplayName: (name: string) => void;
   setPreferences: (patch: Partial<Preferences>) => void;
+  exportPreferences: () => string;
+  importPreferences: (text: string) => void;
+  resetPreferences: () => void;
+  undoPreferences: () => void;
+  canUndoPreferences: boolean;
   probeIpv6: () => Promise<void>;
   setSettingsOpen: (open: boolean, tab?: SettingsTab) => void;
   setSettingsTab: (tab: SettingsTab) => void;
@@ -264,6 +237,7 @@ interface LanVoxStore {
 
 const profile = savedProfile();
 const initialDocker = savedDockerAssist();
+if (!profile.preferences.serverUrlDraft) profile.preferences.serverUrlDraft = initialDocker.serverUrl;
 applyTheme(profile.preferences.theme);
 
 let audioQueue: Promise<void> = Promise.resolve();
@@ -283,6 +257,29 @@ export function describeError(error: unknown): string {
 }
 
 export const useLanVoxStore = create<LanVoxStore>((set, get) => {
+  let previousProfile: PreferencesProfile | null = null;
+  const replaceProfile = (next: PreferencesProfile, allowUndo = true) => {
+    const current = get();
+    if (current.snapshot.connected || current.busy || current.dockerBusy || current.audioPending) {
+      throw new Error("请先退出房间并等待当前操作完成，再导入或重置配置。");
+    }
+    // Persist first: quota/privacy-mode errors must not leave a half-applied profile.
+    try { localStorage.setItem("lanvox:preferences:v1", JSON.stringify(next)); }
+    catch { throw new Error("无法保存配置，请检查存储空间或浏览器存储权限；原配置未改变。"); }
+    if (allowUndo) {
+      previousProfile = { displayName: current.displayName, preferences: { ...current.preferences } };
+    }
+    if (profileSyncTimer) clearTimeout(profileSyncTimer);
+    set({
+      displayName: next.displayName,
+      netGraphOpen: next.preferences.netGraphOpen,
+      pttEnabled: next.preferences.pttEnabled,
+      pttPressed: false,
+      canUndoPreferences: previousProfile !== null,
+    });
+    get().setPreferences(next.preferences);
+    void get().setAudio({ noiseSuppression: next.preferences.noiseSuppression });
+  };
   const accept = (snapshot: RoomSnapshot) => {
     set({ snapshot: { ...snapshot, logs: snapshot.logs.slice(-300) }, initialized: true });
   };
@@ -533,10 +530,22 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     notice: null,
     settingsOpen: false,
     settingsTab: "audio",
-    netGraphOpen: true,
-    pttEnabled: false,
+    netGraphOpen: profile.preferences.netGraphOpen,
+    pttEnabled: profile.preferences.pttEnabled,
     pttPressed: false,
     volumes: {},
+    canUndoPreferences: false,
+
+    exportPreferences: () => createPreferencesExport({ displayName: get().displayName, preferences: get().preferences }),
+    importPreferences: (text) => replaceProfile(parsePreferencesImport(text)),
+    resetPreferences: () => replaceProfile({ displayName: "Player One", preferences: { ...defaultPreferences } }),
+    undoPreferences: () => {
+      if (!previousProfile) return;
+      const profile = previousProfile;
+      replaceProfile(profile, false);
+      previousProfile = null;
+      set({ canUndoPreferences: false });
+    },
 
     setDisplayName: (displayName) => {
       set({ displayName });
@@ -598,19 +607,20 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
     probeIpv6: async () => {
       try {
-        const [caps, status] = await Promise.all([
-          lanvoxApi.probeIpv6Capabilities(),
-          lanvoxApi.getIpv6AssistStatus(),
-        ]);
+        const caps = await lanvoxApi.probeIpv6Capabilities();
+        const status = await lanvoxApi.getIpv6AssistStatus();
         set({ ipv6Capabilities: caps, ipv6AssistStatus: status });
-      } catch {
-        /* ignore probe errors */
+      } catch (error) {
+        get().notify(`IPv6 探测失败：${describeError(error)}`);
       }
     },
     setSettingsOpen: (settingsOpen, tab) =>
       set((state) => ({ settingsOpen, settingsTab: tab ?? state.settingsTab })),
     setSettingsTab: (settingsTab) => set({ settingsTab }),
-    setNetGraphOpen: (netGraphOpen) => set({ netGraphOpen }),
+    setNetGraphOpen: (netGraphOpen) => {
+      set({ netGraphOpen });
+      get().setPreferences({ netGraphOpen });
+    },
     setVolume: (peerId, volume) => {
       const clamped = Math.min(200, Math.max(0, Math.round(volume)));
       set({ volumes: { ...get().volumes, [peerId]: clamped } });
@@ -627,6 +637,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           ...options,
           displayName: get().displayName.trim() || options.username,
         });
+        get().setPreferences({ serverUsername: session.account.username, serverUrlDraft: session.serverUrl });
         const current = get().dockerServer;
         const initialRooms = session.simulated
           ? (loadSavedServerRooms(session.serverUrl) ?? session.lobbyRooms.map((item) => normalizeLobbyRoom(item)))
@@ -990,6 +1001,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           }
           unlisten = stop;
           await fetchSnapshot();
+          if (!disposed) await get().setAudio({ noiseSuppression: prefs.noiseSuppression });
 
           // Revalidate saved live Docker server session if present
           const saved = get().dockerServer;
@@ -1215,6 +1227,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
               noiseSuppression: patch.noiseSuppression ?? snapshot.noise_suppression,
             }),
           );
+          if (patch.noiseSuppression) get().setPreferences({ noiseSuppression: patch.noiseSuppression });
         } catch (error) {
           set({ error: `音频设置失败：${describeError(error)}` });
         } finally {
@@ -1228,6 +1241,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     setPtt: async (pttEnabled) => {
       if (pttEnabled) mutedBeforePtt = get().snapshot.muted;
       set({ pttEnabled, pttPressed: false });
+      get().setPreferences({ pttEnabled });
       await get().setAudio({ muted: pttEnabled ? true : mutedBeforePtt });
     },
 
@@ -1240,3 +1254,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
   };
 });
+
+export function usePreference<K extends keyof Preferences>(key: K): [Preferences[K], (value: Preferences[K]) => void] {
+  const value = useLanVoxStore((state) => state.preferences[key]);
+  return [value, (next) => useLanVoxStore.getState().setPreferences({ [key]: next })];
+}

@@ -20,13 +20,48 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_WIRE_FRAME_BYTES: usize = 36 + 7 + 4 + MEDIA_HEADER_LEN;
 
+/// Local processing time, never an end-to-end/network latency estimate. Empty
+/// measurements are `None`, distinguishable from a completed sub-millisecond
+/// operation. The EWMA uses alpha=0.2 and retains constant memory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StageTiming {
+    pub samples: u64,
+    pub last_ms: Option<f64>,
+    pub ewma_ms: Option<f64>,
+}
+
+impl StageTiming {
+    pub(crate) fn observe(&mut self, duration: Duration) {
+        self.observe_ms(duration.as_secs_f64() * 1000.0);
+    }
+
+    fn observe_ms(&mut self, milliseconds: f64) {
+        if !milliseconds.is_finite() || milliseconds < 0.0 {
+            return;
+        }
+        let previous = self
+            .ewma_ms
+            .filter(|value| value.is_finite() && *value >= 0.0);
+        let average = previous.map_or(milliseconds, |value| value + 0.2 * (milliseconds - value));
+        self.samples = self.samples.saturating_add(1);
+        self.last_ms = Some(milliseconds);
+        self.ewma_ms = Some(if average.is_finite() {
+            average
+        } else {
+            milliseconds
+        });
+    }
+}
+
 /// Counters are cumulative for this pipeline's lifetime, including stop/start.
 /// `packets_sent` means handed to the caller for transport, not OS send receipts.
 /// Receive packets count datagrams offered while active, including duplicates and
-/// rejected packets. Drops count missed capture slots, failed/budget-discarded
+/// rejected packets. Drops count missed capture slots, codec rate-control skips, failed/budget-discarded
 /// outbound frames, expired/capacity-evicted inbound assemblies and failed/stale
 /// completed frames, never early polling or individual malformed datagrams.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoTelemetry {
     pub active: bool,
     pub source_id: Option<String>,
@@ -47,6 +82,15 @@ pub struct VideoTelemetry {
     pub packets_sent: u64,
     pub packets_received: u64,
     pub frames_decoded: u64,
+    /// Capture, RGBA validation and any pre-encode resize, measured together.
+    pub capture_timing: StageTiming,
+    /// Each encoder invocation, including failed calls and internal resize retries.
+    pub encode_timing: StageTiming,
+    /// Each completed encoded frame offered to the local decoder, including failures.
+    pub decode_timing: StageTiming,
+    /// Caller-supplied components remain unknown until explicitly identified.
+    pub encoder_backend: String,
+    pub decoder_backend: String,
     /// Last failure, retained until `clear_error` or `start`.
     pub last_error: Option<String>,
 }
@@ -122,13 +166,15 @@ impl ScreenSharePipeline {
         config: VideoEncoderConfig,
         stream_id: u8,
     ) -> Result<Self, VideoError> {
-        Self::with_components(
+        let mut pipeline = Self::with_components(
             capturer,
             Box::new(LanVoxScreenCodec::new()),
             Box::new(LanVoxScreenCodec::new()),
             config,
             stream_id,
-        )
+        )?;
+        pipeline.set_codec_backends("software_lanvox_screen", "software_lanvox_screen");
+        Ok(pipeline)
     }
 
     /// Injection point for hardware encoders/decoders and deterministic capture.
@@ -165,6 +211,8 @@ impl ScreenSharePipeline {
             telemetry: VideoTelemetry {
                 active: true,
                 target_fps: config.target_fps,
+                encoder_backend: "external_unknown".into(),
+                decoder_backend: "external_unknown".into(),
                 ..VideoTelemetry::default()
             },
             preview: None,
@@ -184,6 +232,13 @@ impl ScreenSharePipeline {
     pub fn set_source(&mut self, source: &CaptureSourceDescriptor) {
         self.telemetry.source_id = Some(source.id.clone());
         self.telemetry.source_title = Some(source.title.clone());
+    }
+
+    /// Identify injected codec implementations without guessing from wire codec
+    /// names. The caller knows whether a plugin actually uses CPU or hardware.
+    pub fn set_codec_backends(&mut self, encoder: &str, decoder: &str) {
+        self.telemetry.encoder_backend = encoder.into();
+        self.telemetry.decoder_backend = decoder.into();
     }
 
     pub fn set_max_payload_bytes(&mut self, limit: usize) -> Result<(), VideoError> {
@@ -353,17 +408,41 @@ impl ScreenSharePipeline {
         &mut self,
         now: Instant,
     ) -> Result<Option<Vec<VideoPacket>>, VideoError> {
-        let mut frame = self.capturer.capture_frame()?;
-        frame.validate()?;
-        if frame.width > self.encode_max_width || frame.height > self.encode_max_height {
-            frame = resize_rgba_to_fit(&frame, self.encode_max_width, self.encode_max_height)?;
-        }
+        let capture_started = Instant::now();
+        let capture_result = (|| {
+            let mut frame = self.capturer.capture_frame()?;
+            frame.validate()?;
+            if frame.width > self.encode_max_width || frame.height > self.encode_max_height {
+                frame = resize_rgba_to_fit(&frame, self.encode_max_width, self.encode_max_height)?;
+            }
+            Ok::<_, VideoError>(frame)
+        })();
+        self.telemetry
+            .capture_timing
+            .observe(capture_started.elapsed());
+        let mut frame = capture_result?;
         let codec = self.encoder.codec();
         let capacity =
             SendBudget::capacity(self.target_bitrate_kbps(), self.max_wire_frame_bytes());
         let mut force = self.force_next_keyframe;
         let encoded = loop {
-            let encoded = self.encoder.encode(&frame, force)?;
+            let encode_started = Instant::now();
+            let encode_result = self.encoder.encode(&frame, force);
+            self.telemetry
+                .encode_timing
+                .observe(encode_started.elapsed());
+            let encoded = match encode_result {
+                Ok(encoded) => encoded,
+                Err(VideoError::FrameSkipped) => {
+                    // No reference was advanced. Do not retry this capture or
+                    // turn normal rate control into an IDR/encoding-error storm.
+                    // Preserve a PLI/start request (or an unsent resize retry).
+                    self.force_next_keyframe |= force;
+                    self.telemetry.dropped_frames = self.telemetry.dropped_frames.saturating_add(1);
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
             if encoded.codec != codec || encoded.payload.is_empty() || (force && !encoded.keyframe)
             {
                 return Err(VideoError::InvalidEncodedFrame(
@@ -476,10 +555,15 @@ impl ScreenSharePipeline {
             self.telemetry.dropped_frames = self.telemetry.dropped_frames.saturating_add(1);
             return Ok(None); // Late frames must not roll the decoder back or cause PLI storms.
         }
-        match self.decoder.decode(&encoded).and_then(|frame| {
+        let decode_started = Instant::now();
+        let decode_result = self.decoder.decode(&encoded).and_then(|frame| {
             frame.validate()?;
             Ok(frame)
-        }) {
+        });
+        self.telemetry
+            .decode_timing
+            .observe(decode_started.elapsed());
+        match decode_result {
             Ok(frame) => {
                 self.last_decoded_id = Some(encoded.frame_id);
                 self.telemetry.frames_decoded = self.telemetry.frames_decoded.saturating_add(1);
@@ -543,6 +627,42 @@ mod tests {
             7,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn stage_timing_uses_bounded_ewma_rejects_invalid_samples_and_saturates_count() {
+        let mut timing = StageTiming::default();
+        assert_eq!(timing.last_ms, None);
+        assert_eq!(timing.ewma_ms, None);
+        timing.observe(Duration::from_millis(10));
+        timing.observe(Duration::from_millis(20));
+        assert_eq!(timing.samples, 2);
+        assert_eq!(timing.last_ms, Some(20.0));
+        assert_eq!(timing.ewma_ms, Some(12.0));
+        let valid = timing.clone();
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            timing.observe_ms(invalid);
+        }
+        assert_eq!(timing, valid);
+        timing.samples = u64::MAX;
+        timing.observe(Duration::ZERO);
+        assert_eq!(timing.samples, u64::MAX);
+        assert_eq!(timing.last_ms, Some(0.0));
+        assert_eq!(timing.ewma_ms, Some(9.6));
+    }
+
+    #[test]
+    fn legacy_video_telemetry_defaults_only_new_measurements_to_unmeasured() {
+        let legacy = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+            [("encoded_frames", 17_u64), ("frames_decoded", 9)].into_iter(),
+        );
+        let telemetry = VideoTelemetry::deserialize(legacy).unwrap();
+        assert_eq!(telemetry.encoded_frames, 17);
+        assert_eq!(telemetry.frames_decoded, 9);
+        assert_eq!(telemetry.capture_timing, StageTiming::default());
+        assert_eq!(telemetry.encode_timing, StageTiming::default());
+        assert_eq!(telemetry.decode_timing, StageTiming::default());
+        assert!(telemetry.encoder_backend.is_empty());
     }
 
     fn deliver(
@@ -610,6 +730,12 @@ mod tests {
             (320, 180, 20)
         );
         assert_eq!(stats.encoded_frames, 21);
+        assert_eq!(stats.capture_timing.samples, 21);
+        assert_eq!(stats.encode_timing.samples, 21);
+        assert_eq!(stats.decode_timing.samples, 0);
+        assert_eq!(stats.encoder_backend, "software_lanvox_screen");
+        assert!(stats.capture_timing.last_ms.unwrap().is_finite());
+        assert!(stats.encode_timing.ewma_ms.unwrap().is_finite());
         assert_eq!(stats.keyframes_sent, 1);
         assert_eq!(stats.dropped_frames, 0);
         assert_eq!(stats.packets_sent, sent);
@@ -620,6 +746,10 @@ mod tests {
         );
         let received = receiver.telemetry_at(start + Duration::from_secs(1));
         assert_eq!(received.frames_decoded, 21);
+        assert_eq!(received.decode_timing.samples, 21);
+        assert_eq!(received.capture_timing.samples, 0);
+        assert!(received.decode_timing.last_ms.unwrap().is_finite());
+        assert!(received.decode_timing.ewma_ms.unwrap().is_finite());
         assert_eq!(received.packets_received, sent * 2);
         assert_eq!(received.dropped_frames, 0);
         assert!(received.last_error.is_none());
@@ -842,6 +972,116 @@ mod tests {
         }
     }
 
+    struct FailedEncoder;
+
+    struct SkippingEncoder {
+        codec: LanVoxScreenCodec,
+        forced: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl VideoEncoder for SkippingEncoder {
+        fn encode(
+            &mut self,
+            frame: &CapturedFrame,
+            force_keyframe: bool,
+        ) -> Result<crate::EncodedVideoFrame, VideoError> {
+            let call = {
+                let mut forced = self.forced.lock().unwrap();
+                let call = forced.len();
+                forced.push(force_keyframe);
+                call
+            };
+            if matches!(call, 1 | 2 | 4) {
+                return Err(VideoError::FrameSkipped);
+            }
+            self.codec.encode(frame, force_keyframe)
+        }
+
+        fn codec(&self) -> VideoCodec {
+            VideoCodec::LanVoxScreen
+        }
+    }
+
+    #[test]
+    fn codec_skips_do_not_retry_or_force_keys_and_preserve_pending_key_requests() {
+        let forced = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sender = ScreenSharePipeline::with_components(
+            Box::new(SyntheticCapturer::new(320, 180).unwrap()),
+            Box::new(SkippingEncoder {
+                codec: LanVoxScreenCodec::new(),
+                forced: forced.clone(),
+            }),
+            Box::new(LanVoxScreenCodec::new()),
+            config(),
+            7,
+        )
+        .unwrap();
+        let mut receiver = pipeline();
+        let start = Instant::now();
+        for call in 0..6_u64 {
+            if call == 4 {
+                sender.request_keyframe();
+            }
+            let now = start + Duration::from_millis(call * 50);
+            let result = sender.poll_outbound_at(now).unwrap();
+            if matches!(call, 1 | 2 | 4) {
+                assert!(result.is_none());
+            } else {
+                let packets = result.unwrap();
+                assert_eq!(packets[0].header.flags.is_key_frame(), call != 3);
+                assert!(deliver(&mut receiver, &packets, now).is_some());
+            }
+            assert_eq!(forced.lock().unwrap().len(), (call + 1) as usize);
+            assert!(sender.telemetry_at(now).last_error.is_none());
+        }
+        assert_eq!(
+            *forced.lock().unwrap(),
+            [true, false, false, false, true, true]
+        );
+        let stats = sender.telemetry_at(start + Duration::from_millis(250));
+        assert_eq!(stats.encoded_frames, 3);
+        assert_eq!(stats.dropped_frames, 3);
+        assert_eq!(stats.keyframes_sent, 2);
+        assert_eq!(stats.encode_timing.samples, 6);
+        assert_eq!(receiver.telemetry_at(start).frames_decoded, 3);
+        assert_eq!(receiver.telemetry_at(start).dropped_frames, 0);
+    }
+
+    impl VideoEncoder for FailedEncoder {
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            _force_keyframe: bool,
+        ) -> Result<crate::EncodedVideoFrame, VideoError> {
+            Err(VideoError::InvalidEncodedFrame("injected encode failure"))
+        }
+
+        fn codec(&self) -> VideoCodec {
+            VideoCodec::LanVoxScreen
+        }
+    }
+
+    #[test]
+    fn injected_encoder_failure_records_processing_time_without_publishing_a_frame() {
+        let mut sender = ScreenSharePipeline::with_components(
+            Box::new(SyntheticCapturer::new(320, 180).unwrap()),
+            Box::new(FailedEncoder),
+            Box::new(LanVoxScreenCodec::new()),
+            config(),
+            7,
+        )
+        .unwrap();
+        assert!(sender.poll_outbound().is_err());
+        let stats = sender.telemetry();
+        assert_eq!(stats.encoder_backend, "external_unknown");
+        assert_eq!(stats.capture_timing.samples, 1);
+        assert_eq!(stats.encode_timing.samples, 1);
+        assert!(stats.encode_timing.last_ms.unwrap().is_finite());
+        assert_eq!(stats.encoded_frames, 0);
+        assert_eq!(stats.packets_sent, 0);
+        assert_eq!(stats.dropped_frames, 1);
+    }
+
     #[test]
     fn capture_errors_are_visible_and_never_counted_as_encoded_or_sent_frames() {
         let mut sender = ScreenSharePipeline::new(Box::new(FailedCapture), config(), 7).unwrap();
@@ -850,6 +1090,9 @@ mod tests {
         assert!(stats.last_error.unwrap().contains("injected"));
         assert_eq!(stats.dropped_frames, 1);
         assert_eq!(stats.encoded_frames, 0);
+        assert_eq!(stats.capture_timing.samples, 1);
+        assert_eq!(stats.encode_timing.samples, 0);
+        assert!(stats.capture_timing.last_ms.unwrap().is_finite());
         assert_eq!(stats.packets_sent, 0);
         sender.clear_error();
         assert!(sender.telemetry().last_error.is_none());

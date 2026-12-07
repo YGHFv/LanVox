@@ -5,7 +5,7 @@ pub mod voice_session;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lanvox_audio::{AudioChannels, AudioControls, AudioDeviceSelection, AudioPipelineConfig};
 use lanvox_net::{LocalEndpoint, NetError, NetworkAdapter, PeerNodeInfo, PeerTopologyEvent};
@@ -166,6 +166,10 @@ struct EngineState {
     ipv6_assist_enabled: bool,
     cached_ipv6_caps: Ipv6Capabilities,
     active_ipv6_helper_count: usize,
+    // Only the local creator owns advertised listener hints. Guests must keep
+    // the remote creator's invite intact when their own interfaces change.
+    host_bootstrap_base: Option<Vec<String>>,
+    host_hint_probe_at: Instant,
     logs: VecDeque<EngineLogEntry>,
 }
 
@@ -183,6 +187,8 @@ impl EngineState {
             ipv6_assist_enabled: true,
             cached_ipv6_caps: Ipv6Capabilities::default(),
             active_ipv6_helper_count: 0,
+            host_bootstrap_base: None,
+            host_hint_probe_at: Instant::now(),
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
         }
     }
@@ -260,8 +266,43 @@ impl EngineState {
         }
     }
 
+    fn refresh_host_ticket_hints(&mut self) -> bool {
+        let (Some(base), Some(endpoint), Some(ticket)) = (
+            self.host_bootstrap_base.as_ref(),
+            self.endpoint.as_ref(),
+            self.ticket.as_ref(),
+        ) else {
+            return false;
+        };
+        let public = self.local_ipv6_assist_urls(endpoint);
+        let lan = if ticket.mode == NetworkMode::EasyTier {
+            lanvox_net::local_lan_bootstrap_urls(&endpoint.listen_urls)
+        } else {
+            Vec::new()
+        };
+        let merged = merge_host_bootstrap_candidates(base, &public, &lan);
+        if merged == ticket.bootstrap_peers {
+            return false;
+        }
+        let mut updated = ticket.clone();
+        updated.bootstrap_peers = merged;
+        // Preserve the last coherent ticket+URI pair if serialization fails.
+        let Ok(uri) = updated.to_uri() else {
+            self.log("error", "Could not refresh host listener hints");
+            return false;
+        };
+        self.ticket = Some(updated);
+        self.ticket_uri = Some(uri);
+        self.log(
+            "info",
+            "Embedded host listener addresses into the invite ticket",
+        );
+        true
+    }
+
     fn clear_room(&mut self) {
         self.active_ipv6_helper_count = 0;
+        self.host_bootstrap_base = None;
         self.ticket = None;
         self.ticket_uri = None;
         self.endpoint = None;
@@ -354,6 +395,30 @@ impl EngineState {
         let _ = tx.send(snapshot.clone());
         snapshot
     }
+}
+
+fn merge_host_bootstrap_candidates(
+    configured: &[String],
+    public_ipv6: &[String],
+    lan: &[String],
+) -> Vec<String> {
+    // Round-robin groups before applying the global 24-peer budget. Many
+    // virtual LAN interfaces or configured relays cannot starve public IPv6.
+    let sources = [configured, public_ipv6, lan];
+    let count = sources
+        .iter()
+        .map(|source| source.len())
+        .max()
+        .unwrap_or(0)
+        .min(24);
+    let candidates: Vec<_> = (0..count)
+        .flat_map(|index| {
+            sources
+                .iter()
+                .filter_map(move |source| source.get(index).cloned())
+        })
+        .collect();
+    lanvox_net::merge_bootstrap_peers_with_ipv6_assist(&candidates, &[])
 }
 
 struct RoomSession {
@@ -465,11 +530,28 @@ impl LanVoxEngine {
         &self.config
     }
 
+    /// Platform bridges can surface a failed native probe without mistaking it
+    /// for a successful scan that found no IPv6. Callers must omit credentials.
+    pub fn record_network_warning(&self, message: impl Into<String>) {
+        let mut state = self.state.write().unwrap();
+        state.log("warn", message);
+        state.publish(&self.snapshots_tx);
+    }
+
     /// Enumerates local interfaces only: no sockets or reachability probes.
     pub async fn probe_ipv6_capabilities(&self) -> Ipv6Capabilities {
         let caps = lanvox_net::probe_local_ipv6();
-        self.state.write().unwrap().cached_ipv6_caps = caps.clone();
+        self.apply_ipv6_capabilities(caps.clone());
         caps
+    }
+
+    fn apply_ipv6_capabilities(&self, caps: Ipv6Capabilities) {
+        let mut state = self.state.write().unwrap();
+        state.cached_ipv6_caps = caps;
+        state.host_hint_probe_at = Instant::now();
+        if state.refresh_host_ticket_hints() {
+            state.publish(&self.snapshots_tx);
+        }
     }
 
     pub async fn ipv6_assist_status(&self) -> Ipv6AssistStatus {
@@ -481,6 +563,7 @@ impl LanVoxEngine {
         if state.ipv6_assist_enabled != enabled {
             state.ipv6_assist_enabled = enabled;
             state.log("info", format!("IPv6 client assistance enabled={enabled}"));
+            state.refresh_host_ticket_hints();
             state.publish(&self.snapshots_tx);
         }
         state.ipv6_assist_status()
@@ -538,12 +621,13 @@ impl LanVoxEngine {
 
     async fn connect_ticket(
         &self,
-        mut ticket: RoomTicket,
+        ticket: RoomTicket,
         display_name: String,
         embed_local_ipv6: bool,
         helper_count: usize,
     ) -> Result<RoomSnapshot, CoreError> {
-        let mut ticket_uri = ticket.to_uri()?;
+        let ticket_uri = ticket.to_uri()?;
+        let host_bootstrap_base = embed_local_ipv6.then(|| ticket.bootstrap_peers.clone());
         // Serialize the entire switch, including backend startup/shutdown. The
         // state lock itself is never held across an await.
         let mut session = self.session.lock().await;
@@ -584,33 +668,6 @@ impl LanVoxEngine {
         };
         if embed_local_ipv6 {
             self.probe_ipv6_capabilities().await;
-            let mut urls = if ticket.mode == NetworkMode::EasyTier {
-                lanvox_net::local_lan_bootstrap_urls(&endpoint.listen_urls)
-            } else {
-                Vec::new()
-            };
-            // LAN hints are independent of the optional public IPv6 assistance.
-            urls.extend(self.state.read().unwrap().local_ipv6_assist_urls(&endpoint));
-            if !urls.is_empty() {
-                let merged = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(
-                    &[ticket.bootstrap_peers.clone(), urls].concat(),
-                    &[],
-                );
-                if merged != ticket.bootstrap_peers {
-                    ticket.bootstrap_peers = merged;
-                    ticket_uri = match ticket.to_uri() {
-                        Ok(uri) => uri,
-                        Err(error) => {
-                            self.stop_session(&mut session).await?;
-                            return Err(error.into());
-                        }
-                    };
-                    self.state.write().unwrap().log(
-                        "info",
-                        "Embedded host listener addresses into the invite ticket",
-                    );
-                }
-            }
         }
         let peers = adapter.peer_snapshot().await.unwrap_or_default();
         let snapshot = {
@@ -625,6 +682,9 @@ impl LanVoxEngine {
             state.ticket = Some(ticket);
             state.ticket_uri = Some(ticket_uri);
             state.endpoint = Some(endpoint.clone());
+            state.host_bootstrap_base = host_bootstrap_base;
+            state.host_hint_probe_at = Instant::now();
+            state.refresh_host_ticket_hints();
             let member = PeerMemberState {
                 peer_id: endpoint.peer_id.clone(),
                 display_name,
@@ -1005,12 +1065,14 @@ impl LanVoxEngine {
         peer_id: &str,
         address: std::net::SocketAddr,
     ) -> Result<(), CoreError> {
-        let room = self.session.lock().await;
-        let voice = room
-            .as_ref()
-            .and_then(|room| room.voice.as_ref())
-            .ok_or(VoiceSessionError::Stopped)?;
-        voice.connect_peer(peer_id, address).await?;
+        let connector = {
+            let room = self.session.lock().await;
+            room.as_ref()
+                .and_then(|room| room.voice.as_ref())
+                .ok_or(VoiceSessionError::Stopped)?
+                .peer_connector()?
+        };
+        connector.connect_peer(peer_id, address).await?;
         Ok(())
     }
 
@@ -1053,6 +1115,12 @@ impl LanVoxEngine {
     ) {
         let endpoint = adapter.local_endpoint().await;
         let peers = adapter.peer_snapshot().await;
+        let reprobe = {
+            let state = state.read().unwrap();
+            state.host_bootstrap_base.is_some()
+                && state.host_hint_probe_at.elapsed() >= Duration::from_secs(5)
+        };
+        let capabilities = reprobe.then(lanvox_net::probe_local_ipv6);
         let mut state = state.write().unwrap();
         let mut changed = false;
         if let Some(endpoint) = endpoint {
@@ -1073,6 +1141,13 @@ impl LanVoxEngine {
                 state.endpoint = Some(endpoint);
                 changed = true;
             }
+        }
+        if let Some(capabilities) = capabilities {
+            state.cached_ipv6_caps = capabilities;
+            state.host_hint_probe_at = Instant::now();
+        }
+        if changed || reprobe {
+            changed |= state.refresh_host_ticket_hints();
         }
         if let Some(peers) = peers {
             changed |= state.replace_peers(peers);

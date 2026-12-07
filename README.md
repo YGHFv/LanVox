@@ -4,7 +4,13 @@
 
 完整技术架构与落地执行方案见：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+桌面窗口自适应、配置记忆与共享观看优化及 GitHub 参考见：[docs/DESKTOP-EXPERIENCE.md](docs/DESKTOP-EXPERIENCE.md)。
+
 Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[docs/RELEASING.md](docs/RELEASING.md)。Android 包名为 `com.ygvlive.lanvox`。
+
+当前实现与验证边界见：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)。目前可用主路径是 EasyTier 用户态组网与双向 QUIC 媒体，Windows 使用 DXGI/GDI CPU 采集、OpenH264 软件编码，独立观看窗口支持 GDI CPU 显示，其他观看界面使用 JPEG IPC/Canvas。语音当前使用 IMA-ADPCM 与 RNNoise。
+
+Tailscale helper 已接入真实 tsnet 控制与用户态 UDP 桥，需要单独启动和授权，尚需真实 Tailnet 与 Android 集成验收。纯 Docker 媒体模式因 LVSF/QUIC 尚未互通而明确拒绝入房；Docker 账号/房间管理可与 EasyTier 配合使用。下列硬件媒体、拓扑切流及音频特性仍是路线图目标，不代表已完成或已测得对应时延。
 
 ## 核心特性规划
 - **默认无 TUN 用户态组网**：零管理员权限、零系统路由污染、零宿主机端口暴露（可选开启带 WFP 白名单的游戏局域网联机 TUN 模式）。
@@ -29,7 +35,7 @@ LanVox/
 │   ├── lanvox-core/           # 房间状态机、SuperNode 选举调度器、核心引擎入口
 │   └── lanvox-server/         # Docker 自建服务端（信令 + SFU + 邀请码 CLI）
 ├── sidecars/
-│   └── tsnet-helper/          # Tailscale tsnet Go 轻量 Sidecar 骨架
+│   └── tsnet-helper/          # Tailscale tsnet 控制与用户态 UDP Sidecar
 ├── apps/
 │   └── desktop/               # Tauri v2 + React + TypeScript 桌面端骨架
 └── deploy/
@@ -42,7 +48,7 @@ LanVox/
 ### 环境要求
 - Rust `1.92.0`（与打包 CI 一致）
 - Node.js `22` 与 pnpm `10.28.0`（桌面前端开发）
-- Go `1.22+`（仅编译 `sidecars/tsnet-helper` 时需要）
+- Go `1.27.4`（仅编译 `sidecars/tsnet-helper` 时需要，版本与锁定的 Tailscale 依赖一致）
 
 ### 编译与测试核心 Rust Workspace
 ```powershell

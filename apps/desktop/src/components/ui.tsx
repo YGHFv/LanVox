@@ -294,8 +294,8 @@ export const modeLabels = {
 
 export function topologyLabel(mode: string): string {
   const value = mode.toLowerCase();
-  if (value.includes("docker") || value.includes("sfu")) return "Docker SFU";
-  if (value.includes("super") || value.includes("relay")) return "SuperNode 中继";
+  if (value.includes("docker") || value.includes("sfu")) return "建议 SFU（尚未切流）";
+  if (value.includes("super") || value.includes("relay")) return "建议 SuperNode（尚未切流）";
   if (value.includes("mesh") || value.includes("direct")) return "Mesh 直连";
   return mode || "待连接";
 }

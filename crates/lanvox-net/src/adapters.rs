@@ -1,10 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use lanvox_proto::{NetworkMode, RoomTicket};
-use tokio::net::UdpSocket;
+use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::{broadcast, Mutex};
+use tokio::time::timeout;
 
 #[cfg(feature = "easytier-core")]
 pub use crate::easytier::EasyTierAdapter;
@@ -69,13 +71,105 @@ pub fn create_adapter(mode: NetworkMode) -> Result<Arc<dyn NetworkAdapter>, NetE
             }
         }
         NetworkMode::Tailscale => Ok(Arc::new(TailscaleSidecarAdapter::new("127.0.0.1:19444"))),
-        NetworkMode::Docker => Ok(Arc::new(DockerDirectAdapter::new())),
+        NetworkMode::Docker => Err(NetError::Backend(
+            "Docker-only media is not connected in this build: the server's LVSF relay and the client's QUIC room protocol are incompatible. Use EasyTier with the optional Docker account/room service; no media session was opened."
+                .into(),
+        )),
     }
 }
 
 struct DockerSession {
     endpoint: LocalEndpoint,
     relay: PeerNodeInfo,
+}
+
+const SFU_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn valid_relay_address(address: SocketAddr) -> bool {
+    address.port() != 0
+        && !address.ip().is_unspecified()
+        && !address.ip().is_multicast()
+        && !matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast())
+}
+
+/// Resolve an explicit host:port authority without accepting URL decorations.
+/// IPv6 literals must be bracketed. A UDP connect checks local route/family
+/// support without sending packets; it cannot prove that the remote SFU accepts
+/// QUIC or that an intervening firewall permits it.
+async fn resolve_sfu_address(authority: &str) -> Result<SocketAddr, NetError> {
+    if authority.len() > 261 || authority.contains('%') {
+        return Err(NetError::Backend(
+            "Docker sfu_addr requires an unscoped host:port or [IPv6]:port".into(),
+        ));
+    }
+    let (hostname, port_text) = authority.rsplit_once(':').ok_or_else(|| {
+        NetError::Backend("Docker sfu_addr requires host:port or [IPv6]:port".into())
+    })?;
+    let port = port_text
+        .parse::<u16>()
+        .ok()
+        .filter(|port| {
+            *port != 0
+                && port_text.len() <= 5
+                && port_text.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .ok_or_else(|| NetError::Backend("Docker sfu_addr requires a nonzero port".into()))?;
+    if let Ok(address) = authority.parse::<SocketAddr>() {
+        return valid_relay_address(address)
+            .then_some(address)
+            .ok_or_else(|| {
+                NetError::Backend("Docker sfu_addr requires a unicast IP and nonzero port".into())
+            });
+    }
+    let host_without_root = hostname.strip_suffix('.').unwrap_or(hostname);
+    if hostname.len() > 253
+        || host_without_root.is_empty()
+        || !host_without_root.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(NetError::Backend(
+            "Docker sfu_addr accepts only host:port or [IPv6]:port, without scheme, credentials, path, query, or fragment".into(),
+        ));
+    }
+    let resolved = timeout(SFU_DNS_TIMEOUT, lookup_host((hostname, port)))
+        .await
+        .map_err(|_| NetError::Backend("Docker SFU DNS lookup timed out after 5 seconds".into()))?
+        .map_err(|error| NetError::Backend(format!("Docker SFU DNS lookup failed: {error}")))?;
+    let mut addresses: Vec<_> = resolved
+        .filter(|address| valid_relay_address(*address))
+        .take(32)
+        .collect();
+    // Prefer native IPv6 when the OS has a route. An AAAA record on an IPv4-only
+    // host must not prevent the usable A record from being considered.
+    addresses.sort_unstable_by_key(|address| (!address.is_ipv6(), *address));
+    addresses.dedup();
+    for address in addresses {
+        let local = if address.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let Ok(socket) = UdpSocket::bind(local).await else {
+            continue;
+        };
+        if socket.connect(address).await.is_ok()
+            && socket
+                .local_addr()
+                .is_ok_and(|local| !local.ip().is_unspecified())
+        {
+            return Ok(address);
+        }
+    }
+    Err(NetError::Backend(
+        "Docker SFU DNS returned no unicast endpoint with a usable local route".into(),
+    ))
 }
 
 /// 模式 C：直连自建 Docker SFU/信令服务端适配器。
@@ -116,18 +210,9 @@ impl NetworkAdapter for DockerDirectAdapter {
             });
         }
         let sfu = ticket.sfu_addr.as_deref().ok_or_else(|| {
-            NetError::Backend("Docker room ticket is missing sfu_addr (expected IP:port)".into())
+            NetError::Backend("Docker room ticket is missing sfu_addr (expected host:port)".into())
         })?;
-        let sfu: SocketAddr = sfu.parse().map_err(|error| {
-            NetError::Backend(format!(
-                "invalid Docker sfu_addr {sfu:?}; expected IP:port: {error}"
-            ))
-        })?;
-        if sfu.port() == 0 || sfu.ip().is_unspecified() || sfu.ip().is_multicast() {
-            return Err(NetError::Backend(
-                "Docker sfu_addr requires a unicast IP and nonzero port".into(),
-            ));
-        }
+        let sfu = resolve_sfu_address(sfu).await?;
         let mut session = self.session.lock().await;
         if session.is_some() {
             return Err(NetError::Backend(
@@ -223,6 +308,16 @@ mod tests {
     use super::*;
     use tokio::time::{timeout, Duration};
 
+    #[test]
+    fn production_factory_rejects_unwired_docker_media_without_a_fake_session() {
+        let error = match create_adapter(NetworkMode::Docker) {
+            Ok(_) => panic!("incompatible LVSF/QUIC protocols must not report a session"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("LVSF"));
+        assert!(error.to_string().contains("EasyTier"));
+    }
+
     #[tokio::test]
     async fn docker_validates_tickets_and_tracks_session_lifecycle() {
         let adapter = DockerDirectAdapter::default();
@@ -247,6 +342,20 @@ mod tests {
             "127.0.0.1:0",
             "0.0.0.0:19443",
             "224.0.0.1:19443",
+            "[::]:19443",
+            "[ff02::1]:19443",
+            "https://localhost:19443",
+            "user@localhost:19443",
+            "localhost:19443/path",
+            "localhost:19443?query",
+            "localhost:19443#fragment",
+            "localhost:+19443",
+            "localhost:0",
+            "localhost:65536",
+            "localhost: 19443",
+            "localhost\n:19443",
+            "[localhost]:19443",
+            "::1:19443",
         ] {
             ticket.sfu_addr = Some(address.into());
             assert!(matches!(
@@ -321,5 +430,68 @@ mod tests {
             adapter.bind_datagram_socket(0).await,
             Err(NetError::NotConnected)
         ));
+    }
+
+    #[tokio::test]
+    async fn docker_resolves_localhost_and_rejects_invalid_dns_authorities() {
+        let resolved = resolve_sfu_address("localhost:19443").await.unwrap();
+        assert!(resolved.ip().is_loopback());
+        assert_eq!(resolved.port(), 19443);
+        let adapter = DockerDirectAdapter::new();
+        let mut ticket = RoomTicket::generate(NetworkMode::Docker, "local DNS");
+        ticket.sfu_addr = Some("localhost:19443".into());
+        let endpoint = adapter.connect(&ticket).await.unwrap();
+        let peers = adapter.peer_snapshot().await.unwrap();
+        assert_eq!(endpoint.virtual_addr.ip(), peers[0].virtual_addr.ip());
+        assert!(peers[0].virtual_addr.ip().is_loopback());
+        let socket = adapter.bind_datagram_socket(0).await.unwrap();
+        assert_eq!(
+            socket.local_addr().unwrap().ip(),
+            endpoint.virtual_addr.ip()
+        );
+        drop(socket);
+        adapter.disconnect().await.unwrap();
+        for authority in [
+            "localhost",
+            ":19443",
+            "-host:19443",
+            "host-:19443",
+            "host..invalid:19443",
+            "localhost:000001",
+            "localhost.:0",
+            "[fe80::1%12]:19443",
+        ] {
+            assert!(resolve_sfu_address(authority).await.is_err(), "{authority}");
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_ipv6_literal_exchanges_real_loopback_udp() {
+        let relay = UdpSocket::bind("[::1]:0").await.unwrap();
+        let adapter = DockerDirectAdapter::new();
+        let mut ticket = RoomTicket::generate(NetworkMode::Docker, "native IPv6");
+        ticket.sfu_addr = Some(relay.local_addr().unwrap().to_string());
+        adapter.connect(&ticket).await.unwrap();
+        let socket = adapter.bind_datagram_socket(0).await.unwrap();
+        assert_eq!(socket.local_addr().unwrap().ip(), Ipv6Addr::LOCALHOST);
+        socket
+            .send_to(b"IPv6 SFU", relay.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut buffer = [0u8; 32];
+        let (length, source) = timeout(Duration::from_secs(2), relay.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..length], b"IPv6 SFU");
+        relay.send_to(b"IPv6 reply", source).await.unwrap();
+        let (length, source) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buffer[..length], b"IPv6 reply");
+        assert_eq!(source, relay.local_addr().unwrap());
+        drop(socket);
+        adapter.disconnect().await.unwrap();
     }
 }

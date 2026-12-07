@@ -9,7 +9,9 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioDeviceInfo
+import android.net.ConnectivityManager
 import android.os.Build
+import android.system.OsConstants
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -21,8 +23,11 @@ import app.tauri.annotation.Permission
 import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
+import app.tauri.plugin.JSObject
 import app.tauri.PermissionState
 import app.tauri.plugin.Plugin
+import java.net.Inet6Address
 
 @InvokeArg
 class ThemeArgs { var dark: Boolean = true }
@@ -54,6 +59,38 @@ class LanVoxPlugin(private val host: Activity) : Plugin(host) {
               s.setProperty('--native-safe-left', '${bars.left / density}px');
               s.setProperty('--native-safe-right', '${bars.right / density}px'); }
         })()""", null)
+    }
+
+    @Command
+    fun probeIpv6(invoke: Invoke) {
+        try {
+            val connectivity = host.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            // Only the default network is usable by the app's unbound sockets.
+            // allNetworks also includes inactive cellular/IMS interfaces.
+            val network = connectivity.activeNetwork
+            val addresses = if (network == null) emptyList() else {
+                val properties = connectivity.getLinkProperties(network)
+                    ?: throw IllegalStateException("默认网络的 LinkProperties 暂不可用")
+                val unusable = OsConstants.IFA_F_OPTIMISTIC or OsConstants.IFA_F_DADFAILED or
+                    OsConstants.IFA_F_DEPRECATED or OsConstants.IFA_F_TENTATIVE
+                val result = properties.linkAddresses.mapNotNull { link ->
+                    val address = link.address
+                    if (address is Inet6Address && link.flags and unusable == 0 &&
+                        !address.isLoopbackAddress && !address.isLinkLocalAddress) {
+                        address.hostAddress?.substringBefore('%')
+                    } else null
+                }.distinct()
+                if (connectivity.activeNetwork != network) {
+                    throw IllegalStateException("IPv6 探测期间默认网络已切换")
+                }
+                result
+            }
+            // Rust applies the strict public-GUA policy, excludes ULA and
+            // special-use prefixes, and caps/deduplicates this snapshot.
+            invoke.resolve(JSObject().put("addresses", JSArray(addresses)))
+        } catch (error: Exception) {
+            invoke.reject("无法读取 Android 默认网络 IPv6：${error.message}")
+        }
     }
 
     @Command

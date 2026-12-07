@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::session::StageTiming;
+
 use crate::{
     CapturedFrame, LanVoxScreenCodec, VideoCodec, VideoDecoder, VideoDepacketizer, VideoError,
     VideoPacket,
@@ -20,6 +22,7 @@ const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_secs(1);
 /// Drops count lost partial assemblies and completed frames that fail decoding,
 /// not individual malformed/late datagrams. Dimensions describe the last preview.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemotePeerVideoStats {
     pub peer_id: String,
     pub width: u32,
@@ -30,6 +33,9 @@ pub struct RemotePeerVideoStats {
     /// Recovery is still needed, even if a PLI has already been taken. Cleared by
     /// a successful decode; unanswered requests can be retried once per second.
     pub keyframe_requested: bool,
+    /// Local decoder calls only; sender timestamps never enter this measurement.
+    pub decode_timing: StageTiming,
+    pub decoder_backend: String,
 }
 
 #[derive(Debug)]
@@ -49,6 +55,7 @@ impl RemotePeerVideo {
         Self {
             stats: RemotePeerVideoStats {
                 peer_id: peer_id.into(),
+                decoder_backend: "software_lanvox_screen_h264".into(),
                 ..RemotePeerVideoStats::default()
             },
             depacketizer: VideoDepacketizer::new(stream_id, VideoCodec::LanVoxScreen),
@@ -99,7 +106,10 @@ impl RemotePeerVideo {
         let Some(encoded) = encoded else {
             return Ok(false);
         };
-        match self.decoder.decode(&encoded) {
+        let decode_started = Instant::now();
+        let decode_result = self.decoder.decode(&encoded);
+        self.stats.decode_timing.observe(decode_started.elapsed());
+        match decode_result {
             Ok(frame) => {
                 self.last_decoded_id = Some(encoded.frame_id);
                 // A recovery keyframe also supersedes old incomplete frames.
@@ -293,6 +303,18 @@ mod tests {
     use crate::{
         FrameCapturer, SyntheticCapturer, VideoEncoder, VideoPacketizer, MAX_IN_FLIGHT_VIDEO_FRAMES,
     };
+
+    #[test]
+    fn legacy_remote_stats_default_to_unmeasured_decode_time() {
+        let legacy = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+            [("frames_decoded", 5_u64), ("packets_received", 19)].into_iter(),
+        );
+        let stats = RemotePeerVideoStats::deserialize(legacy).unwrap();
+        assert_eq!(stats.frames_decoded, 5);
+        assert_eq!(stats.packets_received, 19);
+        assert_eq!(stats.decode_timing, StageTiming::default());
+        assert!(stats.decoder_backend.is_empty());
+    }
 
     struct Sender {
         capturer: SyntheticCapturer,
@@ -698,6 +720,11 @@ mod tests {
         let mut sender = Sender::new(7, 65, 33, 1);
         let (preview, key) = sender.next(false);
         deliver(&mut registry, "alpha", &key, start);
+        assert_eq!(stats(&registry, "alpha").decode_timing.samples, 1);
+        assert_eq!(
+            stats(&registry, "alpha").decoder_backend,
+            "software_lanvox_screen_h264"
+        );
         let mut corrupt = sender.next(false).1;
         corrupt[0].payload[0] ^= 1; // Corrupt codec magic, not the media datagram.
         assert!(matches!(
@@ -706,10 +733,17 @@ mod tests {
         ));
         assert_eq!(registry.latest_frame("alpha"), Some(&preview));
         assert_eq!(stats(&registry, "alpha").frames_decoded, 1);
+        assert_eq!(stats(&registry, "alpha").decode_timing.samples, 2);
+        assert!(stats(&registry, "alpha")
+            .decode_timing
+            .last_ms
+            .unwrap()
+            .is_finite());
         assert_eq!(stats(&registry, "alpha").dropped_frames, 1);
         assert_eq!(registry.take_keyframe_requests_at(start), ["alpha"]);
         let (recovered, key) = sender.next(true);
         deliver(&mut registry, "alpha", &key, start);
+        assert_eq!(stats(&registry, "alpha").decode_timing.samples, 3);
         assert_eq!(registry.latest_frame("alpha"), Some(&recovered));
         assert!(registry
             .take_keyframe_requests_at(start + Duration::from_secs(2))

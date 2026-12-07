@@ -3,6 +3,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev --host 0.0.0.0"
   },
+  "app": { "windows": [{ "label": "main", "title": "LanVox", "visible": true }] },
   "bundle": {
     "android": {
       "minSdkVersion": 24

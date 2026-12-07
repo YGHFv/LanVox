@@ -91,6 +91,8 @@ export interface RemotePeerVideoStats {
   frames_decoded: number;
   dropped_frames: number;
   keyframe_requested: boolean;
+  decode_timing: VideoStageTiming;
+  decoder_backend: string;
 }
 
 export interface DockerServerSession {
@@ -207,6 +209,27 @@ export interface VideoCapabilities {
   supports_process_loopback: boolean;
 }
 
+export interface VideoStageTiming {
+  samples: number;
+  last_ms: number | null;
+  ewma_ms: number | null;
+}
+
+export function emptyVideoStageTiming(): VideoStageTiming {
+  return { samples: 0, last_ms: null, ewma_ms: null };
+}
+
+function normalizeVideoStageTiming(value: Partial<VideoStageTiming> | null | undefined): VideoStageTiming {
+  const duration = (sample: unknown): number | null =>
+    typeof sample === "number" && Number.isFinite(sample) && sample >= 0 ? sample : null;
+  return {
+    samples: typeof value?.samples === "number" && Number.isFinite(value.samples) && value.samples >= 0
+      ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(value.samples)) : 0,
+    last_ms: duration(value?.last_ms),
+    ewma_ms: duration(value?.ewma_ms),
+  };
+}
+
 export interface VideoTelemetry {
   active: boolean;
   source_id: string | null;
@@ -222,6 +245,11 @@ export interface VideoTelemetry {
   packets_sent: number;
   packets_received: number;
   frames_decoded: number;
+  capture_timing: VideoStageTiming;
+  encode_timing: VideoStageTiming;
+  decode_timing: VideoStageTiming;
+  encoder_backend: string;
+  decoder_backend: string;
   last_error: string | null;
 }
 
@@ -249,7 +277,32 @@ export function emptyVideoTelemetry(): VideoTelemetry {
     packets_sent: 0,
     packets_received: 0,
     frames_decoded: 0,
+    capture_timing: emptyVideoStageTiming(),
+    encode_timing: emptyVideoStageTiming(),
+    decode_timing: emptyVideoStageTiming(),
+    encoder_backend: "unknown",
+    decoder_backend: "unknown",
     last_error: null,
+  };
+}
+
+export function normalizeVideoTelemetry(telemetry: VideoTelemetry): VideoTelemetry {
+  return {
+    ...emptyVideoTelemetry(),
+    ...telemetry,
+    capture_timing: normalizeVideoStageTiming(telemetry.capture_timing),
+    encode_timing: normalizeVideoStageTiming(telemetry.encode_timing),
+    decode_timing: normalizeVideoStageTiming(telemetry.decode_timing),
+    encoder_backend: typeof telemetry.encoder_backend === "string" ? telemetry.encoder_backend : "unknown",
+    decoder_backend: typeof telemetry.decoder_backend === "string" ? telemetry.decoder_backend : "unknown",
+  };
+}
+
+export function normalizeRemoteVideoStats(stats: RemotePeerVideoStats): RemotePeerVideoStats {
+  return {
+    ...stats,
+    decode_timing: normalizeVideoStageTiming(stats.decode_timing),
+    decoder_backend: typeof stats.decoder_backend === "string" ? stats.decoder_backend : "unknown",
   };
 }
 
@@ -1003,12 +1056,12 @@ export const lanvoxApi = {
     targetFps: number,
   ): Promise<VideoTelemetry> {
     if (isTauri) {
-      return invoke<VideoTelemetry>("start_screen_share", {
+      return normalizeVideoTelemetry(await invoke<VideoTelemetry>("start_screen_share", {
         sourceId,
         maxWidth,
         maxHeight,
         targetFps,
-      });
+      }));
     }
     return {
       ...emptyVideoTelemetry(),
@@ -1024,12 +1077,12 @@ export const lanvoxApi = {
   },
 
   async stopScreenShare(): Promise<VideoTelemetry> {
-    if (isTauri) return invoke<VideoTelemetry>("stop_screen_share", {});
+    if (isTauri) return normalizeVideoTelemetry(await invoke<VideoTelemetry>("stop_screen_share", {}));
     return emptyVideoTelemetry();
   },
 
   async getVideoTelemetry(): Promise<VideoTelemetry> {
-    if (isTauri) return invoke<VideoTelemetry>("get_video_telemetry", {});
+    if (isTauri) return normalizeVideoTelemetry(await invoke<VideoTelemetry>("get_video_telemetry", {}));
     return emptyVideoTelemetry();
   },
 
@@ -1038,8 +1091,15 @@ export const lanvoxApi = {
     return null;
   },
 
+  async getVideoViewerFrame(source: string, maxWidth: number, maxHeight: number, lastTimestampUs: number | null): Promise<VideoPreviewFrame | null> {
+    if (!isTauri) return null;
+    return invoke<VideoPreviewFrame | null>("get_video_viewer_frame", {
+      peerId: source === "local" ? null : source, maxWidth, maxHeight, lastTimestampUs,
+    });
+  },
+
   async listRemoteVideoPeers(): Promise<RemotePeerVideoStats[]> {
-    if (isTauri) return invoke<RemotePeerVideoStats[]>("list_remote_video_peers", {});
+    if (isTauri) return (await invoke<RemotePeerVideoStats[]>("list_remote_video_peers", {})).map(normalizeRemoteVideoStats);
     return [];
   },
 

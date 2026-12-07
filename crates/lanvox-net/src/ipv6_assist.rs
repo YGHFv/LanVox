@@ -7,6 +7,10 @@
 #[cfg(any(windows, target_os = "linux", target_os = "android", test))]
 use std::collections::BTreeSet;
 use std::net::Ipv6Addr;
+#[cfg(any(target_os = "android", test))]
+use std::sync::{OnceLock, RwLock};
+#[cfg(any(target_os = "android", test))]
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +70,48 @@ impl Ipv6Capabilities {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+const PLATFORM_IPV6_MAX_AGE: Duration = Duration::from_secs(15);
+#[cfg(any(target_os = "android", test))]
+static PLATFORM_IPV6: OnceLock<RwLock<Option<(Instant, Ipv6Capabilities)>>> = OnceLock::new();
+
+/// Supply Android's current activeNetwork LinkProperties addresses. A fresh
+/// platform snapshot is authoritative: getifaddrs may include inactive mobile
+/// or IMS interfaces. An empty Vec records offline/no-GUA state. Only strictly
+/// filtered GUA addresses are retained, and snapshots expire after 15 seconds.
+#[cfg(any(target_os = "android", test))]
+pub fn set_platform_ipv6_addresses(addresses: Vec<Ipv6Addr>) -> Ipv6Capabilities {
+    let capabilities = Ipv6Capabilities::from_addrs(addresses);
+    let mut snapshot = PLATFORM_IPV6
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *snapshot = Some((Instant::now(), capabilities.clone()));
+    capabilities
+}
+
+/// Invalidate a failed Android platform query. This differs from a successful
+/// empty/offline result, which must be recorded with the setter above.
+#[cfg(any(target_os = "android", test))]
+pub fn clear_platform_ipv6_addresses() {
+    *PLATFORM_IPV6
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[cfg(any(target_os = "android", test))]
+fn with_platform_ipv6_snapshot(
+    native: Ipv6Capabilities,
+    snapshot: Option<&(Instant, Ipv6Capabilities)>,
+    now: Instant,
+) -> Ipv6Capabilities {
+    snapshot
+        .filter(|(updated, _)| now.saturating_duration_since(*updated) <= PLATFORM_IPV6_MAX_AGE)
+        .map(|(_, capabilities)| capabilities.clone())
+        .unwrap_or(native)
+}
+
 /// Enumerate preferred local public IPv6 addresses without network I/O.
 /// Missing/unsupported platform facilities return an empty capability snapshot.
 pub fn probe_local_ipv6() -> Ipv6Capabilities {
@@ -87,7 +133,12 @@ pub fn probe_local_ipv6() -> Ipv6Capabilities {
                 std::net::IpAddr::V6(ip) => Some(ip),
                 _ => None,
             });
-        Ipv6Capabilities::from_addrs(addresses)
+        let native = Ipv6Capabilities::from_addrs(addresses);
+        let snapshot = PLATFORM_IPV6
+            .get_or_init(|| RwLock::new(None))
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        with_platform_ipv6_snapshot(native, snapshot.as_ref(), Instant::now())
     }
     #[cfg(target_os = "linux")]
     {
@@ -117,29 +168,38 @@ pub fn validate_ipv6_assist_url(url: &str) -> Result<String, NetError> {
 
 /// Use actual, nonzero listener ports, expanding only IPv6 wildcards. An IPv4
 /// wildcard is not evidence of an IPv6 listener and must never be advertised as one.
-/// Listener/address order is retained, with at most eight unique URLs returned.
+/// Interleave listeners for each address so a host with many public addresses
+/// does not spend the entire hint budget on TCP and silently lose UDP (or the
+/// reverse). At most eight unique URLs are returned.
 pub fn synthesize_ipv6_assist_urls(
     listen_urls: &[String],
     global_ipv6_addrs: &[Ipv6Addr],
 ) -> Vec<String> {
     let mut urls = Vec::new();
-    for listener in listen_urls {
-        let Some((scheme, host, port)) = parse_ipv6_transport_url(listener) else {
-            continue;
-        };
-        let addresses = if host.is_unspecified() {
-            global_ipv6_addrs
-        } else {
-            std::slice::from_ref(&host)
-        };
-        for addr in addresses
-            .iter()
-            .filter(|addr| is_global_unicast_ipv6(**addr))
-        {
+    for address_index in 0..MAX_ASSIST_URLS {
+        let mut found_candidate = false;
+        for listener in listen_urls {
+            let Some((scheme, host, port)) = parse_ipv6_transport_url(listener) else {
+                continue;
+            };
+            let addr = if host.is_unspecified() {
+                global_ipv6_addrs
+                    .iter()
+                    .filter(|addr| is_global_unicast_ipv6(**addr))
+                    .nth(address_index)
+                    .copied()
+            } else {
+                (address_index == 0 && is_global_unicast_ipv6(host)).then_some(host)
+            };
+            let Some(addr) = addr else { continue };
+            found_candidate = true;
             push_unique(&mut urls, format!("{scheme}://[{addr}]:{port}"));
             if urls.len() == MAX_ASSIST_URLS {
                 return urls;
             }
+        }
+        if !found_candidate {
+            break;
         }
     }
     urls
@@ -786,6 +846,64 @@ mod tests {
     }
 
     #[test]
+    fn fresh_active_network_snapshot_wins_and_expiry_restores_native_probe() {
+        let now = Instant::now();
+        let native = Ipv6Capabilities::from_addrs([addr("240e::1")]);
+        let fallback = (now, Ipv6Capabilities::from_addrs([addr("240e::2")]));
+        assert_eq!(
+            with_platform_ipv6_snapshot(native.clone(), Some(&fallback), now),
+            fallback.1
+        );
+        assert_eq!(
+            with_platform_ipv6_snapshot(Ipv6Capabilities::default(), Some(&fallback), now),
+            fallback.1
+        );
+        assert_eq!(
+            with_platform_ipv6_snapshot(
+                native.clone(),
+                Some(&fallback),
+                now + PLATFORM_IPV6_MAX_AGE + Duration::from_secs(1)
+            ),
+            native
+        );
+        assert_eq!(
+            with_platform_ipv6_snapshot(Ipv6Capabilities::default(), None, now),
+            Ipv6Capabilities::default()
+        );
+    }
+
+    #[test]
+    fn platform_updates_filter_addresses_record_offline_and_allow_invalidation() {
+        let filtered = set_platform_ipv6_addresses(vec![
+            addr("240e::1"),
+            addr("240e::1"),
+            addr("fd00::1"),
+            addr("fe80::1"),
+            addr("2001:db8::1"),
+        ]);
+        assert_eq!(filtered.global_ipv6_addrs, strings(&["240e::1"]));
+        assert_eq!(
+            set_platform_ipv6_addresses(Vec::new()),
+            Ipv6Capabilities::default()
+        );
+        {
+            let snapshot = PLATFORM_IPV6.get().unwrap().read().unwrap();
+            assert!(snapshot.is_some());
+            assert_eq!(
+                with_platform_ipv6_snapshot(
+                    Ipv6Capabilities::from_addrs([addr("240e::2")]),
+                    snapshot.as_ref(),
+                    Instant::now()
+                ),
+                Ipv6Capabilities::default(),
+                "fresh offline state must hide stale native IMS addresses"
+            );
+        }
+        clear_platform_ipv6_addresses();
+        assert!(PLATFORM_IPV6.get().unwrap().read().unwrap().is_none());
+    }
+
+    #[test]
     fn assist_url_validation_canonicalizes_supported_endpoints() {
         for (input, expected) in [
             ("udp://[240e::1]:1", "udp://[240e::1]:1"),
@@ -896,10 +1014,10 @@ mod tests {
             synthesize_ipv6_assist_urls(&listeners, &addresses),
             strings(&[
                 "udp://[240e::1]:54321",
-                "udp://[240e::2]:54321",
                 "tcp://[240e::1]:12345",
-                "tcp://[240e::2]:12345",
                 "tcp://[2606:4700::1111]:9876",
+                "udp://[240e::2]:54321",
+                "tcp://[240e::2]:12345",
             ])
         );
         assert_eq!(
@@ -938,6 +1056,22 @@ mod tests {
             synthesize_ipv6_assist_urls(&concrete, &[]).len(),
             MAX_ASSIST_URLS
         );
+    }
+
+    #[test]
+    fn synthesis_preserves_tcp_and_udp_when_address_budget_is_full() {
+        let addresses: Vec<_> = (1..=8)
+            .map(|suffix| Ipv6Addr::new(0x240e, 0, 0, 0, 0, 0, 0, suffix))
+            .collect();
+        let urls = synthesize_ipv6_assist_urls(
+            &strings(&["tcp://[::]:10001", "udp://[::]:10002"]),
+            &addresses,
+        );
+        assert_eq!(urls.len(), MAX_ASSIST_URLS);
+        for suffix in 1..=4 {
+            assert!(urls.contains(&format!("tcp://[240e::{suffix}]:10001")));
+            assert!(urls.contains(&format!("udp://[240e::{suffix}]:10002")));
+        }
     }
 
     #[test]

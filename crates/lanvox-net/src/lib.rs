@@ -9,6 +9,8 @@ pub use lan_bootstrap::local_lan_bootstrap_urls;
 pub mod tailscale;
 #[cfg(feature = "easytier-core")]
 pub use easytier_datagram::OVERLAY_DATAGRAM_MTU;
+#[cfg(target_os = "android")]
+pub use ipv6_assist::{clear_platform_ipv6_addresses, set_platform_ipv6_addresses};
 pub use ipv6_assist::{
     is_global_unicast_ipv6, merge_bootstrap_peers_with_ipv6_assist, probe_local_ipv6,
     synthesize_ipv6_assist_urls, validate_ipv6_assist_url, Ipv6Capabilities,

@@ -17,6 +17,208 @@ struct TestAdapter {
     connected_tickets: RwLock<Vec<RoomTicket>>,
 }
 
+#[tokio::test]
+async fn unreachable_voice_dial_does_not_hold_room_session_lock() {
+    let mut backend = TestAdapter::new(NetworkMode::EasyTier, 16);
+    backend.listen_urls.clear();
+    let engine = Arc::new(LanVoxEngine::new(
+        Arc::new(backend),
+        EngineConfig::default(),
+    ));
+    engine
+        .create_room(
+            "retry".into(),
+            NetworkMode::EasyTier,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+    engine
+        .start_voice_session(
+            &identity,
+            vec![TrustedVoicePeer {
+                peer_id: "remote".into(),
+                fingerprint: [7; 32],
+            }],
+            VoiceSessionConfig {
+                local_port: 0,
+                ..VoiceSessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Keep this UDP port open without replying so there is no ICMP refusal and
+    // the QUIC handshake stays pending while the lock assertion runs.
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = sink.local_addr().unwrap();
+    let dial_engine = engine.clone();
+    let dial = tokio::spawn(async move { dial_engine.connect_voice_peer("remote", remote).await });
+    let mut initial = [0_u8; 2048];
+    timeout(Duration::from_secs(3), sink.recv_from(&mut initial))
+        .await
+        .expect("QUIC initial is sent before checking the room mutex")
+        .unwrap();
+    assert!(
+        !dial.is_finished(),
+        "black-hole peer should still be handshaking"
+    );
+    let guard = timeout(Duration::from_millis(250), engine.session.lock())
+        .await
+        .expect("pending peer dial must not block room controls or leave");
+    drop(guard);
+    engine.leave_room().await.unwrap();
+    assert!(
+        timeout(Duration::from_secs(3), dial)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "shutdown invalidates an owned dialer"
+    );
+}
+
+#[test]
+fn host_hint_budget_keeps_public_ipv6_and_lan_candidates_with_many_relays() {
+    let configured: Vec<_> = (1..=24)
+        .map(|port| format!("tcp://relay.example:{port}"))
+        .collect();
+    let public: Vec<_> = (1..=8)
+        .map(|port| format!("udp://[240e::1]:{port}"))
+        .collect();
+    let lan: Vec<_> = (1..=8)
+        .map(|port| format!("tcp://192.168.1.2:{port}"))
+        .collect();
+    let merged = merge_host_bootstrap_candidates(&configured, &public, &lan);
+    assert_eq!(merged.len(), 24);
+    assert!(
+        public.iter().all(|candidate| merged.contains(candidate)),
+        "configured relays must not crowd out public IPv6"
+    );
+    assert!(
+        lan.iter().all(|candidate| merged.contains(candidate)),
+        "both local families keep a fair budget"
+    );
+    assert!(merged.contains(&configured[0]));
+}
+
+#[tokio::test]
+async fn only_creator_refreshes_local_invite_hints_and_probe_updates_its_uri() {
+    // This synthetic non-EasyTier adapter isolates the shared host-ticket
+    // refresh path from EasyTier's real OS LAN enumeration. LAN/GUA candidate
+    // fairness is tested separately with deterministic inputs above.
+    let mut backend = TestAdapter::new(NetworkMode::Tailscale, 16);
+    backend.listen_urls = vec!["tcp://[240e::1]:4001".into()];
+    let adapter = Arc::new(backend);
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    let created = engine
+        .create_room(
+            "host".into(),
+            NetworkMode::Tailscale,
+            "local".into(),
+            vec!["tcp://relay.example:1000".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    let credentials = created.ticket.unwrap();
+    assert!(credentials
+        .bootstrap_peers
+        .contains(&"tcp://[240e::1]:4001".into()));
+    adapter
+        .endpoint
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .listen_urls = vec!["udp://[::]:4002".into()];
+    // Setting a capability snapshot uses the exact same path as a native probe.
+    engine.apply_ipv6_capabilities(Ipv6Capabilities {
+        has_public_ipv6: true,
+        global_ipv6_addrs: vec!["240e::2".into()],
+        can_assist_peers: true,
+    });
+    LanVoxEngine::refresh_adapter(
+        adapter.as_ref(),
+        &engine.state,
+        &engine.snapshots_tx,
+        8_000,
+        false,
+    )
+    .await;
+    let updated = engine.snapshot();
+    let ticket = updated.ticket.as_ref().unwrap();
+    assert_eq!(ticket.room_id, credentials.room_id);
+    assert_eq!(ticket.master_secret, credentials.master_secret);
+    assert_eq!(
+        ticket.bootstrap_peers,
+        ["tcp://relay.example:1000", "udp://[240e::2]:4002"]
+    );
+    assert_eq!(
+        RoomTicket::from_uri(updated.ticket_uri.as_deref().unwrap()).unwrap(),
+        *ticket
+    );
+    engine.set_ipv6_assist_enabled(false).await;
+    assert_eq!(
+        engine.snapshot().ticket.unwrap().bootstrap_peers,
+        ["tcp://relay.example:1000"]
+    );
+    engine.set_ipv6_assist_enabled(true).await;
+    assert_eq!(
+        engine.snapshot().ticket.unwrap().bootstrap_peers,
+        ticket.bootstrap_peers
+    );
+    let probed = engine.probe_ipv6_capabilities().await;
+    let after_probe = engine.snapshot();
+    let expected = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(
+        &["tcp://relay.example:1000".into()],
+        &lanvox_net::synthesize_ipv6_assist_urls(
+            &["udp://[::]:4002".into()],
+            &probed
+                .global_ipv6_addrs
+                .iter()
+                .map(|value| value.parse().unwrap())
+                .collect::<Vec<_>>(),
+        ),
+    );
+    assert_eq!(
+        after_probe.ticket.as_ref().unwrap().bootstrap_peers,
+        expected
+    );
+    assert_eq!(
+        RoomTicket::from_uri(after_probe.ticket_uri.as_deref().unwrap()).unwrap(),
+        after_probe.ticket.unwrap()
+    );
+    // Rejoin as a guest: local interface updates and advertising preferences
+    // must never replace the remote creator's endpoint in a received ticket.
+    engine.join_room(&credentials).await.unwrap();
+    engine.apply_ipv6_capabilities(Ipv6Capabilities {
+        has_public_ipv6: true,
+        global_ipv6_addrs: vec!["240e::3".into()],
+        can_assist_peers: true,
+    });
+    adapter
+        .endpoint
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .listen_urls = vec!["tcp://[240e::4]:4004".into()];
+    LanVoxEngine::refresh_adapter(
+        adapter.as_ref(),
+        &engine.state,
+        &engine.snapshots_tx,
+        8_000,
+        false,
+    )
+    .await;
+    engine.set_ipv6_assist_enabled(false).await;
+    assert_eq!(engine.snapshot().ticket, Some(credentials));
+    engine.leave_room().await.unwrap();
+}
+
 impl TestAdapter {
     fn new(mode: NetworkMode, capacity: usize) -> Self {
         let (events, _) = broadcast::channel(capacity);
@@ -884,7 +1086,7 @@ fn member_states_still_use_lww_versions() {
 }
 
 #[tokio::test]
-async fn real_easy_tier_rooms_push_live_snapshots_and_switch_to_docker() {
+async fn real_easy_tier_rooms_preserve_session_when_incompatible_docker_switch_is_rejected() {
     let host = LanVoxEngine::default();
     let guest = LanVoxEngine::default();
     let mut host_events = host.subscribe_snapshots();
@@ -934,6 +1136,32 @@ async fn real_easy_tier_rooms_push_live_snapshots_and_switch_to_docker() {
             .is_direct_p2p
     );
     assert!(live.room_state.members.contains_key(&guest_id));
+    // Reject the incompatible production backend before shutting down an
+    // existing healthy overlay, while its remote peer is still present.
+    let before_rejected_switch = host.snapshot();
+    let error = host
+        .create_room(
+            "Docker room".into(),
+            NetworkMode::Docker,
+            "Alice".into(),
+            vec![],
+            Some("127.0.0.1:19443".into()),
+        )
+        .await
+        .expect_err("LVSF relay cannot be used as a QUIC room endpoint");
+    assert!(
+        matches!(error, CoreError::Net(NetError::Backend(ref message))
+        if message.contains("LVSF") && message.contains("QUIC"))
+    );
+    let preserved = host.snapshot();
+    assert_eq!(preserved, before_rejected_switch);
+    assert_eq!(
+        preserved.local_endpoint.as_ref().unwrap().mode,
+        NetworkMode::EasyTier
+    );
+    assert!(preserved.peers.iter().any(|peer| peer.peer_id == guest_id));
+    assert!(preserved.room_state.members.contains_key(&guest_id));
+    assert!(!preserved.room_state.members.contains_key("docker-sfu"));
     guest.leave_room().await.unwrap();
     timeout(Duration::from_secs(40), async {
         loop {
@@ -952,43 +1180,5 @@ async fn real_easy_tier_rooms_push_live_snapshots_and_switch_to_docker() {
     })
     .await
     .expect("real overlay departure pushes room snapshot");
-    let switched = host
-        .create_room(
-            "Docker room".into(),
-            NetworkMode::Docker,
-            "Alice".into(),
-            vec![],
-            Some("127.0.0.1:19443".into()),
-        )
-        .await
-        .unwrap();
-    let endpoint = switched.local_endpoint.as_ref().unwrap();
-    assert_eq!(endpoint.mode, NetworkMode::Docker);
-    assert_eq!(switched.peers.len(), 1);
-    let sfu = &switched.peers[0];
-    assert_eq!(sfu.peer_id, "docker-sfu");
-    assert!(!sfu.is_direct_p2p);
-    assert_eq!(sfu.virtual_addr, "127.0.0.1:19443".parse().unwrap());
-    assert_eq!(switched.room_state.members.len(), 2);
-    assert_eq!(
-        switched.room_state.members[&endpoint.peer_id].display_name,
-        "Alice"
-    );
-    assert!(
-        !switched.room_state.members["docker-sfu"]
-            .metrics
-            .is_direct_p2p
-    );
-    assert!(!switched.room_state.members.contains_key(&guest_id));
-    assert_eq!(
-        switched.topology.topology,
-        MediaTopology::DockerSfu {
-            sfu_addr: "127.0.0.1:19443".into()
-        }
-    );
-    assert_eq!(
-        switched.room_state.active_topology,
-        switched.topology.topology
-    );
     host.leave_room().await.unwrap();
 }

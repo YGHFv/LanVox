@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Core desktop window and room snapshot event permissions for LanVox.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:webview:allow-create-webview-window", "core:window:allow-set-focus"]
 }

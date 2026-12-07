@@ -983,14 +983,45 @@ textarea,
   font-size: 12px;
 }
 
-.stage-panel { overflow: hidden; }
+.stage-panel { overflow: hidden; container-type: inline-size; flex-shrink: 0; }
+.stage-head { gap: 8px; flex-wrap: wrap; }
+.stage-head-right { flex-wrap: wrap; justify-content: flex-end; }
+.stage-watch-tabs { max-width: 100%; overflow-x: auto; }
+.video-surface { position: relative; width: 100%; height: 100%; min-height: 0; overflow: hidden; background: #08090b; }
+.video-surface .stage-live-canvas { display: block; width: 100%; height: 100%; border: 0; border-radius: 0; }
+.video-status { position: absolute; inset: 0; display: grid; place-items: center; padding: 20px; color: #cdd1dc; background: #08090b99; text-align: center; font-size: 12px; pointer-events: none; }
+.stage-viewport:has(.stage-live-wrap) { padding: 0; }
+.stage-panel.is-mini { position: fixed; right: 20px; bottom: 86px; z-index: 55; width: min(560px, calc(100vw - 24px)); height: 360px; min-width: 300px; min-height: 240px; max-width: calc(100vw - 24px); max-height: calc(100dvh - 110px); display: flex; flex-direction: column; resize: both; box-shadow: 0 16px 64px #0008; }
+.stage-panel.is-mini .stage-viewport { flex: 1; min-height: 0; max-height: none; aspect-ratio: auto; }
+.stage-panel.is-mini .stage-toolbar, .stage-panel.is-mini .stage-head-right > .mono, .stage-panel.is-mini .stage-title .tag, .stage-panel.is-mini .stage-live-metrics { display: none; }
+.stage-panel.is-mini .stage-head { padding: 8px; }
+.stage-panel.is-mini .stage-head-right { gap: 4px; }
+.stage-panel.is-mini .stage-live-bar { padding: 4px 8px; justify-content: flex-end; }
+.stage-mini-placeholder { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--text-muted); border: 1px dashed var(--border-strong); border-radius: 8px; }
+.stage-panel.hide-video-stats .stage-live-metrics { display: none; }
+.stage-panel.hide-video-stats .stage-live-bar { justify-content: flex-end; }
+.viewer-hint { flex-shrink: 0; padding: 7px 12px; text-align: center; font-size: 11px; color: var(--text-muted); background: var(--bg-surface); }
+.standalone-viewer { display: flex; flex-direction: column; height: 100dvh; background: var(--bg-panel); color: var(--text); }
+.standalone-viewer .stage-head { flex-shrink: 0; padding: 8px; }
+.standalone-viewer .stage-head > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; font-size: 12px; }
+.standalone-picture { flex: 1; min-height: 0; }
+@container (max-width: 600px) { .stage-head-right > .mono { display: none; } .stage-watch-tabs { flex-basis: 100%; } }
+@media (max-width: 600px) { .stage-panel.is-mini { right: 12px; bottom: 90px; width: calc(100vw - 24px); } .stage-live-bar { flex-wrap: wrap; } }
 .stage-panel.is-immersive {
   position: fixed;
-  inset: 14px;
+  inset: 0;
   z-index: 80;
   display: flex;
   flex-direction: column;
+  border-radius: 0;
+  width: 100vw;
+  height: 100dvh;
+  min-width: 0;
+  max-width: none;
+  max-height: none;
+  resize: none;
 }
+[data-viewer-css-fullscreen="true"] { position: fixed !important; inset: 0 !important; z-index: 90 !important; width: 100vw !important; height: 100dvh !important; max-width: none !important; max-height: none !important; }
 .stage-head {
   display: flex;
   align-items: center;
@@ -1002,6 +1033,7 @@ textarea,
 .stage-head-right { display: flex; align-items: center; gap: 10px; font-size: 12px; }
 
 .stage-viewport {
+  width: 100%;
   aspect-ratio: 16 / 9;
   max-height: 440px;
   background: var(--bg-viewport);
@@ -1011,7 +1043,7 @@ textarea,
   justify-content: center;
   padding: 24px;
 }
-.stage-panel.is-immersive .stage-viewport { flex: 1; max-height: none; aspect-ratio: auto; }
+.stage-panel.is-immersive .stage-viewport { flex: 1; min-height: 0; max-height: none; aspect-ratio: auto; }
 .stage-placeholder { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
 .stage-placeholder strong { font-size: 14px; font-weight: 500; color: #e6e8ec; }
 .stage-placeholder small { font-size: 12px; color: #9499a6; margin-bottom: 4px; }

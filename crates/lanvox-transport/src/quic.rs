@@ -778,28 +778,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_udp_quic_hello_ping_pong_and_priority_media() {
+    async fn real_ipv4_and_ipv6_udp_quic_hello_ping_pong_and_priority_media() {
         timeout(Duration::from_secs(30), async {
-            let alice = QuicIdentity::generate().unwrap();
-            let bob = QuicIdentity::generate().unwrap();
-            let a = QuicMediaEndpoint::bind_udp(
-                "127.0.0.1:0".parse().unwrap(),
-                &alice,
-                vec![bob.fingerprint()],
-            )
-            .await
-            .unwrap();
-            let b = QuicMediaEndpoint::bind_udp(
-                "127.0.0.1:0".parse().unwrap(),
-                &bob,
-                vec![alice.fingerprint()],
-            )
-            .await
-            .unwrap();
-            exercise(&a, &b, alice.fingerprint(), bob.fingerprint()).await;
-            a.close();
-            b.close();
-            tokio::join!(a.wait_idle(), b.wait_idle());
+            for address in ["127.0.0.1:0", "[::1]:0"] {
+                let alice = QuicIdentity::generate().unwrap();
+                let bob = QuicIdentity::generate().unwrap();
+                let a = QuicMediaEndpoint::bind_udp(
+                    address.parse().unwrap(),
+                    &alice,
+                    vec![bob.fingerprint()],
+                )
+                .await
+                .unwrap();
+                let b = QuicMediaEndpoint::bind_udp(
+                    address.parse().unwrap(),
+                    &bob,
+                    vec![alice.fingerprint()],
+                )
+                .await
+                .unwrap();
+                exercise(&a, &b, alice.fingerprint(), bob.fingerprint()).await;
+                a.close();
+                b.close();
+                tokio::join!(a.wait_idle(), b.wait_idle());
+            }
         })
         .await
         .expect("real UDP integration deadline");
