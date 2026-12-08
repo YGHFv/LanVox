@@ -26,6 +26,7 @@ import {
 } from "../lib/preferences";
 import { useLanVoxStore, usePreference, describeError, type SettingsTab, type ThemePreset } from "../store/useLanVoxStore";
 import { IconButton, Select, Spinner, Tag, type SelectOption } from "./ui";
+import { PTT_KEYS, pttStatusLabel, type PttScope } from "../lib/ptt";
 
 function SwitchRow({
   label,
@@ -167,7 +168,8 @@ function MicLevelTester({ deviceId, inputGain }: { deviceId: string; inputGain: 
 }
 
 function AudioTab() {
-  const { snapshot, preferences, setPreferences, setAudio, audioPending, notify } = useLanVoxStore();
+  const { snapshot, preferences, setPreferences, setAudio, audioPending, notify,
+    pttEnabled, setPtt, pttStatus, pttPending, applyPtt } = useLanVoxStore();
   const [browserDevices, setBrowserDevices] = useState<MediaDeviceInfo[]>([]);
   const [nativeDevices, setNativeDevices] = useState<NativeAudioDevice[]>([]);
   const [deviceBusy, setDeviceBusy] = useState(false);
@@ -347,10 +349,37 @@ function AudioTab() {
       </div>
 
       <div className="settings-group">
+        <h4>按键说话</h4>
+        <SwitchRow label="按住发言（PTT）" hint="关闭后切换为自由说话；手动静音仍然有效" checked={pttEnabled}
+          disabled={pttPending || audioPending > 0} onChange={(enabled) => void setPtt(enabled)} />
+        <div className="field-row-2">
+          <div className="field">
+            <span>按键作用范围</span>
+            <Select ariaLabel="按键作用范围" value={preferences.pttScope}
+              options={[{ value: "local", label: "窗口内（Space / 触摸）" }, { value: "windows_global", label: "Windows 全局快捷键" }]}
+              onChange={(scope) => setPreferences({ pttScope: scope as PttScope })} />
+          </div>
+          {preferences.pttScope === "windows_global" && <div className="field">
+            <span>全局发言组合键</span>
+            <Select ariaLabel="全局发言组合键" value={preferences.pttKey}
+              options={PTT_KEYS.map((key) => ({ value: key, label: key }))}
+              onChange={(pttKey) => setPreferences({ pttKey })} />
+          </div>}
+        </div>
+        <p role="status" aria-label="按键说话配置状态" className="muted-sm">{pttStatusLabel(pttStatus)}</p>
+        {preferences.pttScope === "windows_global" && <>
+          <p className="muted-sm">仅 Windows 原生客户端支持。失焦后仍可按住发言；锁屏、休眠或切换设备后需完全松键再按。无法保证安全桌面或受保护游戏中的快捷键。</p>
+          <button type="button" className="btn btn-subtle btn-sm" disabled={pttPending} onClick={() => void applyPtt()}>
+            <RefreshCw size={13} /> 重新应用快捷键
+          </button>
+        </>}
+      </div>
+
+      <div className="settings-group">
         <h4>音频处理</h4>
         <SwitchRow label="回声消除（AEC，待接入）" hint="当前语音链路未接入回声参考，请使用耳机减少外放回声" checked={false} disabled onChange={() => {}} />
         <SwitchRow label="自动增益（AGC）" hint="平衡说话音量波动" checked={preferences.agc} onChange={(agc) => setPreferences({ agc })} />
-        <SwitchRow label="语音 FEC（待接入）" hint="当前编码是 IMA-ADPCM，尚未接入 Opus 或其前向纠错" checked={false} disabled onChange={() => {}} />
+        <p className="muted-sm">Opus 与前向纠错由每条已认证连接自动协商；兼容旧客户端时使用 IMA-ADPCM。实际编码与恢复次数可在房间和网络诊断中查看。</p>
         <SwitchRow label="静音省包" hint="基于语音活动检测抑制静音包，接收端仍使用丢包补偿" checked={preferences.dtx} onChange={(dtx) => setPreferences({ dtx })} />
       </div>
     </div>
@@ -778,11 +807,11 @@ function PreferencesTab() {
     finally { setReadingFile(false); }
   }
 
-  function apply(action: () => void, message: string) {
+  async function apply(action: () => void | Promise<void>, message: string) {
     setError("");
     setStatus("");
     try {
-      action();
+      await action();
       setStatus(message);
       setConfirmReset(false);
       setPreview(null);

@@ -484,7 +484,7 @@ textarea,
 .dock-user { display: flex; align-items: center; gap: 8px; }
 .dock-user-meta { min-width: 0; flex: 1; }
 .dock-user-meta strong { display: block; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.dock-user-meta small { display: block; font-size: 11px; color: var(--text-dim); }
+.dock-user-meta small { display: block; font-size: 11px; color: var(--text-dim); overflow-wrap: anywhere; }
 .dock-controls { display: flex; align-items: center; gap: 6px; }
 .ptt-btn {
   flex: 1;
@@ -1134,6 +1134,8 @@ textarea,
   cursor: pointer;
 }
 .ptt-bar.is-pressed { border-color: var(--green); background: var(--bg-ptt-pressed); color: var(--ptt-pressed-text); }
+.ptt-bar[role="status"] { height: auto; min-height: 36px; padding: 8px 12px; cursor: default; overflow-wrap: anywhere; }
+.ptt-bar[role="status"] svg { flex-shrink: 0; }
 
 /* Network Inspector */
 .inspector {

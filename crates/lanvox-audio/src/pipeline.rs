@@ -1,7 +1,7 @@
 //! Hardware-free runtime shared by CPAL, QUIC and the deterministic harness.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,9 +13,9 @@ use crate::dsp::{CaptureDsp, MicrophoneLevel};
 use crate::jitter::{JitterBuffer, JitterOutput, JitterStats};
 use crate::mixer::AudioMixer;
 use crate::{
-    AudioDeviceSelection, AudioError, AudioFrame, AudioPipelineConfig, CodecKind,
-    DeviceAudioStream, EncodedAudioFrame, EncodedAudioVariants, NoiseSuppressionMode, VoiceCodec,
-    FRAME_DURATION_MS, FRAME_SAMPLES, SAMPLE_RATE_HZ,
+    AudioDeviceSelection, AudioError, AudioFrame, AudioPipelineConfig, AudioTransmitGate,
+    AudioTransmitStamp, CodecKind, DeviceAudioStream, EncodedAudioFrame, EncodedAudioVariants,
+    NoiseSuppressionMode, VoiceCodec, FRAME_DURATION_MS, FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
 
 const QUEUE_FRAMES: usize = 6;
@@ -102,6 +102,9 @@ pub struct AudioControls {
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     operation: Option<AudioOperationGate>,
+    transmit: Option<AudioTransmitGate>,
+    transmit_lifetime: Option<Arc<AtomicBool>>,
+    capture_revision: Arc<AtomicU64>,
 }
 
 impl AudioControls {
@@ -120,6 +123,9 @@ impl AudioControls {
             muted: Arc::new(AtomicBool::new(false)),
             deafened: Arc::new(AtomicBool::new(false)),
             operation: None,
+            transmit: None,
+            transmit_lifetime: None,
+            capture_revision: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -129,6 +135,78 @@ impl AudioControls {
             operation: Some(gate),
             ..self.clone()
         }
+    }
+
+    pub fn with_transmit_gate(&self, gate: AudioTransmitGate) -> Self {
+        Self {
+            transmit: Some(gate),
+            ..self.clone()
+        }
+    }
+
+    /// One actual native/virtual voice instance. A replacement must receive a
+    /// fresh identity even when its room and operation remain unchanged.
+    pub fn for_voice_instance(&self) -> Self {
+        Self {
+            transmit_lifetime: Some(Arc::new(AtomicBool::new(true))),
+            ..self.clone()
+        }
+    }
+
+    pub fn transmit_lifetime(&self) -> Option<Arc<AtomicBool>> {
+        self.transmit_lifetime.clone()
+    }
+    pub fn retire_transmit(&self) {
+        if let Some(alive) = &self.transmit_lifetime {
+            alive.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn capture_stamp(&self) -> Option<CaptureStamp> {
+        if !self.media_permitted()
+            || self.muted.load(Ordering::Acquire)
+            || self.deafened.load(Ordering::Acquire)
+            || self
+                .transmit_lifetime
+                .as_ref()
+                .is_some_and(|alive| !alive.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let revision = self.capture_revision.load(Ordering::SeqCst);
+        if revision == u64::MAX {
+            return None;
+        }
+        let gate = match &self.transmit {
+            Some(gate) => Some(gate.capture_stamp_at(Instant::now())?),
+            None => None,
+        };
+        let stamp = CaptureStamp {
+            gate,
+            revision,
+            lineage: self.capture_revision.clone(),
+            lifetime: self.transmit_lifetime.clone(),
+        };
+        self.permits_capture(&stamp).then_some(stamp)
+    }
+
+    pub(crate) fn permits_capture(&self, stamp: &CaptureStamp) -> bool {
+        self.media_permitted()
+            && !self.muted.load(Ordering::Acquire)
+            && !self.deafened.load(Ordering::Acquire)
+            && self
+                .transmit_lifetime
+                .as_ref()
+                .is_none_or(|alive| alive.load(Ordering::Acquire))
+            && stamp.revision != u64::MAX
+            && Arc::ptr_eq(&stamp.lineage, &self.capture_revision)
+            && same_lifetime(&stamp.lifetime, &self.transmit_lifetime)
+            && self.capture_revision.load(Ordering::SeqCst) == stamp.revision
+            && match (&self.transmit, &stamp.gate) {
+                (Some(gate), Some(stamp)) => gate.permits_at(stamp, Instant::now()),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     pub fn media_permitted(&self) -> bool {
@@ -145,6 +223,14 @@ impl AudioControls {
 
     pub fn set_audio_state(&self, muted: bool, deafened: bool, suppression: NoiseSuppressionMode) {
         let mut state = self.state.write().unwrap();
+        if state.muted != muted || state.deafened != deafened {
+            // Saturation permanently closes capture instead of wrapping ABA.
+            let _ = self.capture_revision.fetch_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |revision| Some(revision.saturating_add(1)),
+            );
+        }
         state.muted = muted;
         state.deafened = deafened;
         state.suppression = suppression;
@@ -169,7 +255,7 @@ impl AudioControls {
         state.dtx_enabled = dtx_enabled;
     }
     pub fn is_muted(&self) -> bool {
-        !self.media_permitted() || self.muted.load(Ordering::Acquire)
+        self.capture_stamp().is_none()
     }
     pub fn is_deafened(&self) -> bool {
         !self.media_permitted() || self.deafened.load(Ordering::Acquire)
@@ -249,13 +335,50 @@ enum Incoming {
     Remove(String, Option<AudioReceiveSource>),
 }
 
+#[derive(Clone)]
+pub(crate) struct CaptureStamp {
+    gate: Option<AudioTransmitStamp>,
+    revision: u64,
+    lineage: Arc<AtomicU64>,
+    lifetime: Option<Arc<AtomicBool>>,
+}
+fn same_lifetime(a: &Option<Arc<AtomicBool>>, b: &Option<Arc<AtomicBool>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+impl CaptureStamp {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && Arc::ptr_eq(&self.lineage, &other.lineage)
+            && same_lifetime(&self.lifetime, &other.lifetime)
+            && match (&self.gate, &other.gate) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+struct CapturedAudio {
+    frame: AudioFrame,
+    stamp: CaptureStamp,
+}
+
+/// A codec result retains its original capture permission through every queue.
+pub struct AuthorizedEncodedAudio {
+    pub variants: EncodedAudioVariants,
+    stamp: CaptureStamp,
+}
+
 /// All queues are bounded. Device callbacks never acquire the control/telemetry
 /// locks and never run codecs or neural inference. Each queue has one consumer.
 #[derive(Clone)]
 pub struct AudioChannels {
-    capture: Arc<ArrayQueue<AudioFrame>>,
+    capture: Arc<ArrayQueue<CapturedAudio>>,
     playback: Arc<ArrayQueue<PlaybackFrame>>,
-    encoded: Arc<ArrayQueue<EncodedAudioVariants>>,
+    encoded: Arc<ArrayQueue<AuthorizedEncodedAudio>>,
     incoming: Arc<ArrayQueue<Incoming>>,
     controls: AudioControls,
     opus_available: bool,
@@ -274,8 +397,13 @@ impl AudioChannels {
     }
 
     pub fn push_capture(&self, frame: AudioFrame) {
-        if self.controls.media_permitted() {
-            self.capture.force_push(frame);
+        if let Some(stamp) = self.controls.capture_stamp() {
+            self.push_capture_stamped(frame, stamp);
+        }
+    }
+    pub(crate) fn push_capture_stamped(&self, frame: AudioFrame, stamp: CaptureStamp) {
+        if self.controls.permits_capture(&stamp) {
+            self.capture.force_push(CapturedAudio { frame, stamp });
         }
     }
     pub fn try_playback(&self) -> Option<AudioFrame> {
@@ -305,12 +433,19 @@ impl AudioChannels {
     }
     /// Same single-consumer queue as try_encoded; callers must not compete.
     pub fn try_encoded_variants(&self) -> Option<EncodedAudioVariants> {
-        if self.controls.is_muted() {
-            while self.encoded.pop().is_some() {}
-            return None;
+        self.try_encoded_authorized().map(|frame| frame.variants)
+    }
+    pub fn try_encoded_authorized(&self) -> Option<AuthorizedEncodedAudio> {
+        for _ in 0..QUEUE_FRAMES {
+            let frame = self.encoded.pop()?;
+            if self.permits_encoded(&frame) {
+                return Some(frame);
+            }
         }
-        let frame = self.encoded.pop()?;
-        (!self.controls.is_muted()).then_some(frame)
+        None
+    }
+    pub fn permits_encoded(&self, frame: &AuthorizedEncodedAudio) -> bool {
+        self.controls.permits_capture(&frame.stamp)
     }
     pub fn opus_available(&self) -> bool {
         self.opus_available
@@ -410,6 +545,9 @@ pub struct AudioProcessor {
     encoder: Box<dyn VoiceCodec>,
     opus_encoder: Option<Box<dyn VoiceCodec>>,
     opus_failures: u8,
+    transmit_stamp: Option<CaptureStamp>,
+    #[cfg(feature = "opus-voice")]
+    encoder_config: AudioPipelineConfig,
     peers: BTreeMap<String, PeerDecoder>,
     mixer: AudioMixer,
     sequence: u16,
@@ -439,6 +577,9 @@ impl AudioProcessor {
             encoder: CodecKind::ImaAdpcm.create()?,
             opus_encoder,
             opus_failures: 0,
+            transmit_stamp: None,
+            #[cfg(feature = "opus-voice")]
+            encoder_config: config.clone(),
             peers: BTreeMap::new(),
             mixer: AudioMixer::default(),
             sequence: 0,
@@ -478,19 +619,52 @@ impl AudioProcessor {
             }
             self.channels.capture.pop();
         }
-        if let Some(mut frame) = self.channels.capture.pop() {
-            let level = self.dsp.process_with_options(
-                &mut frame,
-                state.gain_percent,
-                state.suppression,
-                state.muted,
-                state.agc_enabled,
-            );
-            microphone = Some(level);
-            if !state.muted && state.dtx_enabled && !level.speaking {
-                self.dtx_suppressed_frames += 1;
-            } else if !state.muted {
-                if let Ok(payload) = self.encoder.encode(&frame) {
+        if self.controls.capture_stamp().is_none() {
+            while self.channels.capture.pop().is_some() {}
+            while self.channels.encoded.pop().is_some() {}
+            self.transmit_stamp = None;
+        }
+        if let Some(captured) = self.channels.capture.pop() {
+            let CapturedAudio { mut frame, stamp } = captured;
+            if self.controls.permits_capture(&stamp) {
+                if self
+                    .transmit_stamp
+                    .as_ref()
+                    .is_none_or(|old| !old.same(&stamp))
+                {
+                    // RNNoise/high-pass/AGC and Opus prediction/LBRR all retain
+                    // PCM. Rebuild only the send side before the first sample
+                    // of each permission epoch. Receive state remains intact.
+                    self.dsp = CaptureDsp::new(state.suppression);
+                    self.encoder = CodecKind::ImaAdpcm.create().expect("fixed legacy codec");
+                    #[cfg(feature = "opus-voice")]
+                    if self.opus_encoder.is_some() {
+                        match crate::OpusCodec::new_with_fec(
+                            self.encoder_config.voice_bitrate_kbps,
+                            self.encoder_config.enable_opus_fec,
+                        ) {
+                            Ok(codec) => self.opus_encoder = Some(Box::new(codec)),
+                            Err(_) => {
+                                self.controls
+                                    .record_device_error("Opus transmit reset failed".into());
+                                self.controls.retire_transmit();
+                                return;
+                            }
+                        }
+                    }
+                    self.transmit_stamp = Some(stamp.clone());
+                }
+                let level = self.dsp.process_with_options(
+                    &mut frame,
+                    state.gain_percent,
+                    state.suppression,
+                    false,
+                    state.agc_enabled,
+                );
+                microphone = Some(level);
+                if state.dtx_enabled && !level.speaking {
+                    self.dtx_suppressed_frames += 1;
+                } else if let Ok(payload) = self.encoder.encode(&frame) {
                     let packet = EncodedAudioFrame {
                         sequence: self.sequence,
                         timestamp: self.timestamp,
@@ -521,21 +695,22 @@ impl AudioProcessor {
                     } else {
                         None
                     };
-                    if !self.controls.media_permitted() {
-                        return;
-                    }
-                    if self
-                        .channels
-                        .encoded
-                        .force_push(EncodedAudioVariants {
+                    let authorized = AuthorizedEncodedAudio {
+                        variants: EncodedAudioVariants {
                             legacy: packet,
                             opus,
-                        })
-                        .is_some()
-                    {
-                        self.dropped_outgoing += 1;
+                        },
+                        stamp,
+                    };
+                    if self.channels.permits_encoded(&authorized) {
+                        if self.channels.encoded.force_push(authorized).is_some() {
+                            self.dropped_outgoing += 1;
+                        }
+                        self.encoded_frames += 1;
+                    } else {
+                        self.transmit_stamp = None;
+                        microphone = None;
                     }
-                    self.encoded_frames += 1;
                 }
             }
         }
@@ -886,6 +1061,10 @@ impl LoopbackAudioHarness {
         self.processor.process_tick(now);
     }
 }
+
+#[cfg(test)]
+#[path = "transmit_pipeline_tests.rs"]
+mod transmit_pipeline_tests;
 
 #[cfg(test)]
 #[path = "negotiated_audio_tests.rs"]
@@ -1454,8 +1633,22 @@ mod tests {
             .set_audio_state(false, false, NoiseSuppressionMode::Off);
         host.controls.set_dsp_options(false, false);
         host.tick(start + Duration::from_millis(20));
+        assert!(
+            host.channels.try_encoded().is_none(),
+            "capture queued before mute cannot be relabelled after rebind/unmute"
+        );
+        assert_eq!(host.controls.telemetry().encoded_frames, 1);
+        // Device handoff preserves queues and the clock, while the independent
+        // transmit lineage retires old PCM. Only new capture may resume encode.
+        host.channels.push_capture(AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        });
+        host.tick(start + Duration::from_millis(40));
         let resumed = host.channels.try_encoded().unwrap();
-        assert_eq!((resumed.sequence, resumed.timestamp), (0, 0));
+        assert_eq!(
+            (resumed.sequence, resumed.timestamp),
+            (1, FRAME_SAMPLES as u32)
+        );
         assert_eq!(host.controls.telemetry().encoded_frames, 2);
         assert_eq!(host.controls.telemetry().peers["remote"].jitter.received, 2);
         assert_eq!(
@@ -1463,10 +1656,10 @@ mod tests {
             163
         );
         assert_eq!(host.controls.state.read().unwrap().gain_percent, 175);
-        host.tick(start + Duration::from_millis(40));
+        host.tick(start + Duration::from_millis(60));
         assert_eq!(
             (host.processor.sequence, host.processor.timestamp),
-            (2, 2 * FRAME_SAMPLES as u32)
+            (3, 3 * FRAME_SAMPLES as u32)
         );
     }
 

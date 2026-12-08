@@ -48,6 +48,11 @@ async function relayFixture(page: Page, failCreation = false) {
           if (command === "get_video_telemetry") return fixture.video;
           if (command === "probe_ipv6_capabilities") return fixture.ipv6;
           if (command === "set_ipv6_assist_enabled") return fixture.assist;
+          if (command === "configure_ptt" || command === "get_ptt_status") {
+            const config = (args.config ?? { enabled: false, scope: "local", key: "Ctrl+Shift+F8" }) as { enabled: boolean; scope: string; key: string };
+            return { supported: true, enabled: config.enabled, scope: config.scope, requested_key: config.key, active_key: null,
+              registration: "disabled", hold: "idle", reason: null, manual_muted: false, effective_muted: false, revision: "1" };
+          }
           if (command === "get_platform_info") return { os: "windows", arch: "x86_64", is_mobile: false };
           if (command.startsWith("list_")) return [];
           return null;

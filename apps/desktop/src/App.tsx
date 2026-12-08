@@ -23,6 +23,7 @@ import { RoomStage } from "./components/RoomStage";
 import { SettingsModal } from "./components/SettingsModal";
 import { CopyInvite, IconButton, Spinner, Tag, modeLabels } from "./components/ui";
 import { selectedMediaLabel } from "./lib/mediaPath";
+import { pttStatusLabel } from "./lib/ptt";
 
 function usePushToTalk() {
   const settingsOpen = useLanVoxStore((state) => state.settingsOpen);
@@ -37,6 +38,7 @@ function usePushToTalk() {
       const target = event.target as HTMLElement | null;
       if (
         !state.pttEnabled ||
+        state.preferences.pttScope !== "local" ||
         state.settingsOpen ||
         target?.isContentEditable ||
         target?.closest("input, textarea, select, button, a, summary")
@@ -130,6 +132,9 @@ function MobileVoiceBar() {
     audioPending,
     pttEnabled,
     pttPressed,
+    preferences,
+    pttStatus,
+    pttPending,
     setPtt,
     pressPtt,
     leaveRoom,
@@ -138,15 +143,17 @@ function MobileVoiceBar() {
   } = useLanVoxStore();
 
   if (!snapshot.connected) return null;
+  const globalPtt = preferences.pttScope === "windows_global";
+  const manualMuted = globalPtt ? pttStatus?.manual_muted ?? false : snapshot.muted;
 
   return (
     <div className="mobile-voice-bar" role="region" aria-label="快捷语音控制">
       <IconButton
-        label={snapshot.muted ? "取消静音" : "静音"}
-        aria-pressed={snapshot.muted}
-        className={snapshot.muted ? "is-danger" : ""}
-        disabled={audioPending > 0 || pttEnabled || Boolean(busy) || snapshot.deafened}
-        onClick={() => void setAudio({ muted: !snapshot.muted })}
+        label={manualMuted ? "取消静音" : "静音"}
+        aria-pressed={manualMuted}
+        className={manualMuted ? "is-danger" : ""}
+        disabled={audioPending > 0 || pttPending || (pttEnabled && !globalPtt) || Boolean(busy) || snapshot.deafened}
+        onClick={() => void setAudio({ muted: !manualMuted })}
       >
         {snapshot.muted ? <MicOff size={16} /> : <Mic size={16} />}
       </IconButton>
@@ -161,7 +168,7 @@ function MobileVoiceBar() {
         {snapshot.deafened ? <VolumeX size={16} /> : <Headphones size={16} />}
       </IconButton>
 
-      {pttEnabled ? (
+      {pttEnabled && globalPtt ? <span className="mobile-ptt-toggle" title={pttStatusLabel(pttStatus)}>{preferences.pttKey}</span> : pttEnabled ? (
         <button
           type="button"
           className={`mobile-ptt-hold ${pttPressed ? "is-pressed" : ""}`}

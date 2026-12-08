@@ -54,6 +54,11 @@ async function installMemberBackend(page: Page, peers: PeerNodeInfo[]) {
         if (command === "get_video_telemetry") return fixture.video;
         if (command === "probe_ipv6_capabilities") return fixture.ipv6;
         if (command === "set_ipv6_assist_enabled") return fixture.assist;
+        if (command === "configure_ptt" || command === "get_ptt_status") {
+          const config = (args.config ?? { enabled: false, scope: "local", key: "Ctrl+Shift+F8" }) as { enabled: boolean; scope: string; key: string };
+          return { supported: true, enabled: config.enabled, scope: config.scope, requested_key: config.key, active_key: null,
+            registration: "disabled", hold: "idle", reason: null, manual_muted: false, effective_muted: false, revision: "1" };
+        }
         if (command === "get_platform_info") return { os: "windows", arch: "x86_64", is_mobile: false, supports_tun_mode: false };
         if (command === "probe_video_capabilities") return { os: "windows", capture_backends: [], encoder_backends: [], supported_codecs: [], max_fps: 0, supports_wgc: false, supports_process_loopback: false };
         if (command === "list_remote_video_peers") return structuredClone(harness.__memberBackend.videoPeers);

@@ -38,6 +38,7 @@ import { openViewerWindow } from "../lib/viewerWindow";
 import { useViewerFullscreen } from "../lib/useViewerFullscreen";
 import { measuredRttLabel, recommendationLabel, selectedMediaLabel } from "../lib/mediaPath";
 import { NetworkPanel } from "./NetworkPanel";
+import { pttStatusLabel } from "../lib/ptt";
 import { CopyInvite, IconButton, Select, Tag, peerName } from "./ui";
 
 interface PreviewCaptureSource {
@@ -626,6 +627,8 @@ export function RoomStage() {
     netGraphOpen,
     pttEnabled,
     pttPressed,
+    preferences,
+    pttStatus,
     pressPtt,
     volumes,
     setVolume,
@@ -862,7 +865,12 @@ export function RoomStage() {
             </div>
           )}
 
-          {pttEnabled && (
+          {pttEnabled && preferences.pttScope === "windows_global" && (
+            <div className="ptt-bar" role="status" aria-label="全局按键说话状态">
+              <Radio size={14} /> {pttStatusLabel(pttStatus)}
+            </div>
+          )}
+          {pttEnabled && preferences.pttScope === "local" && (
             <button
               type="button"
               className={`ptt-bar ${pttPressed ? "is-pressed" : ""}`}

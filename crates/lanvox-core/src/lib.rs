@@ -1,6 +1,8 @@
 mod member_bridge;
 mod member_sync;
 mod network_feedback;
+mod ptt;
+pub use ptt::{GlobalPttBinding, GlobalPttHold, PttStatus};
 #[cfg(test)]
 mod relay_tests;
 mod room_voice;
@@ -256,6 +258,7 @@ struct EngineState {
     remote_video: Arc<std::sync::Mutex<lanvox_video::RemoteVideoRegistry>>,
     topology: TopologyDecision,
     audio: LocalAudioUiState,
+    ptt: ptt::PttAuthority,
     // Distinguish untouched per-launch selections from an explicit reset to
     // default devices via select_audio_devices(None, None).
     audio_devices_selected: bool,
@@ -290,6 +293,7 @@ impl EngineState {
             )),
             topology: Self::idle_topology(),
             audio: LocalAudioUiState::from_config(&config.audio),
+            ptt: ptt::PttAuthority::new(),
             audio_devices_selected: false,
             ipv6_assist_enabled: true,
             cached_ipv6_caps: Ipv6Capabilities::default(),
@@ -308,6 +312,8 @@ impl EngineState {
     }
 
     fn snapshot(&self) -> RoomSnapshot {
+        let mut audio = self.audio.clone();
+        audio.muted = self.ptt.effective_muted(audio.deafened);
         RoomSnapshot {
             ticket: self.ticket.clone(),
             ticket_uri: self.ticket_uri.clone(),
@@ -324,9 +330,46 @@ impl EngineState {
                 },
             }),
             topology: self.topology.clone(),
-            audio: self.audio.clone(),
+            audio,
             logs: self.logs.iter().cloned().collect(),
         }
+    }
+
+    /// Project effective send permission into authenticated presence only on
+    /// transitions. Heartbeats do not advance the member revision.
+    fn refresh_ptt_projection(&mut self, snapshots: &broadcast::Sender<RoomSnapshot>) -> bool {
+        let muted = self.ptt.effective_muted(self.audio.deafened);
+        let deafened = self.audio.deafened;
+        let mut changed = self.audio.muted != muted;
+        self.audio.muted = muted;
+        if let Some(id) = self.endpoint.as_ref().map(|ep| ep.peer_id.clone()) {
+            if let Some(member) = self.room_state.members.get_mut(&id) {
+                if member.is_muted != muted || member.is_deafened != deafened {
+                    changed = true;
+                    if let Some(revision) = member.state_version.checked_add(1) {
+                        member.is_muted = muted;
+                        member.is_deafened = deafened;
+                        member.state_version = revision;
+                        let mut local = lanvox_proto::LocalMemberState {
+                            display_name: member.display_name.clone(),
+                            is_muted: muted,
+                            is_deafened: deafened,
+                            active_stream: None,
+                        };
+                        if let Some(tx) = &self.local_member_tx {
+                            local.active_stream = tx.borrow().0.active_stream.clone();
+                            tx.send_replace((local, revision));
+                        }
+                    } else {
+                        self.local_member_tx.take();
+                    }
+                }
+            }
+        }
+        if changed {
+            self.publish(snapshots);
+        }
+        changed
     }
 
     fn log(&mut self, level: &str, message: impl Into<String>) {
@@ -417,6 +460,7 @@ impl EngineState {
     }
 
     fn clear_room(&mut self) {
+        self.ptt.clear_voice();
         self.voice_authority.clear();
         self.active_ipv6_helper_count = 0;
         self.host_bootstrap_base = None;
@@ -769,7 +813,8 @@ impl LanVoxEngine {
         state.log("info", "LanVox engine ready");
         Self {
             create_adapter: Arc::new(create_adapter),
-            audio_controls: AudioControls::new(&config.audio),
+            audio_controls: AudioControls::new(&config.audio)
+                .with_transmit_gate(state.ptt.gate.clone()),
             config,
             state: Arc::new(RwLock::new(state)),
             session: Arc::new(Mutex::new(None)),
@@ -1062,6 +1107,8 @@ impl LanVoxEngine {
         // waiting so it cannot commit or process audio while leave is pending.
         {
             let mut state = self.state.write().unwrap();
+            state.ptt.clear_voice();
+            state.refresh_ptt_projection(&self.snapshots_tx);
             if let Some(lease) = state.voice_authority.current.clone() {
                 if lease.gate.revoke() {
                     state
@@ -1085,45 +1132,30 @@ impl LanVoxEngine {
         noise_suppression: NoiseSuppressionMode,
     ) -> RoomSnapshot {
         let mut state = self.state.write().unwrap();
+        let preference_changed =
+            state.ptt.manual_muted != muted || state.audio.deafened != deafened;
+        if preference_changed {
+            state.ptt.invalidate_device();
+        }
+        state.ptt.manual_muted = muted;
         self.audio_controls
             .set_audio_state(muted, deafened, noise_suppression);
-        if state.audio.muted == muted
-            && state.audio.deafened == deafened
-            && state.audio.noise_suppression == noise_suppression
-        {
-            return state.snapshot();
-        }
-        state.audio.muted = muted;
+        let suppression_changed = state.audio.noise_suppression != noise_suppression;
         state.audio.deafened = deafened;
         state.audio.noise_suppression = noise_suppression;
-        if let Some(id) = state.endpoint.as_ref().map(|ep| ep.peer_id.clone()) {
-            if let Some(member) = state.room_state.members.get_mut(&id) {
-                if member.is_muted != muted || member.is_deafened != deafened {
-                    if let Some(revision) = member.state_version.checked_add(1) {
-                        member.is_muted = muted;
-                        member.is_deafened = deafened;
-                        member.state_version = revision;
-                        let mut local = lanvox_proto::LocalMemberState {
-                            display_name: member.display_name.clone(),
-                            is_muted: muted,
-                            is_deafened: deafened,
-                            active_stream: None,
-                        };
-                        if let Some(tx) = &state.local_member_tx {
-                            local.active_stream = tx.borrow().0.active_stream.clone();
-                            tx.send_replace((local, revision));
-                        }
-                    } else if state.local_member_tx.take().is_some() {
-                        state.log(
-                            "error",
-                            "Member state revision exhausted; rejoin to establish a fresh session",
-                        );
-                    }
-                }
-            }
+        if preference_changed || suppression_changed {
+            state.log(
+                "info",
+                format!(
+                    "Audio updated: manual_muted={muted}, deafened={deafened}, suppression={noise_suppression:?}"
+                ),
+            );
         }
-        state.log("info", format!("Audio updated: muted={muted}, deafened={deafened}, suppression={noise_suppression:?}"));
-        state.publish(&self.snapshots_tx)
+        let projected = state.refresh_ptt_projection(&self.snapshots_tx);
+        if (preference_changed || suppression_changed) && !projected {
+            state.publish(&self.snapshots_tx);
+        }
+        state.snapshot()
     }
 
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
@@ -1160,7 +1192,7 @@ impl LanVoxEngine {
         input_device_id: Option<String>,
         output_device_id: Option<String>,
     ) {
-        {
+        let rebind_incarnation = {
             let mut state = self.state.write().unwrap();
             if state.audio_devices_selected
                 && state.audio.input_device_id == input_device_id
@@ -1168,11 +1200,14 @@ impl LanVoxEngine {
             {
                 return;
             }
+            let incarnation = state.ptt.begin_device_rebind();
+            state.refresh_ptt_projection(&self.snapshots_tx);
             state.audio.input_device_id = input_device_id;
             state.audio.output_device_id = output_device_id;
             state.audio_devices_selected = true;
             state.publish(&self.snapshots_tx);
-        }
+            incarnation
+        };
         // Never wait for the async session lock on a synchronous/UI caller.
         // If startup/connect holds it, queue the rebind rather than losing it.
         if let Ok(room) = self.session.try_lock() {
@@ -1182,6 +1217,11 @@ impl LanVoxEngine {
                 .and_then(VoiceSession::active_device_selection)
                 .is_none()
             {
+                self.state
+                    .write()
+                    .unwrap()
+                    .ptt
+                    .finish_device_rebind(rebind_incarnation);
                 return;
             }
         }
@@ -1191,6 +1231,23 @@ impl LanVoxEngine {
         let worker = std::thread::Builder::new()
             .name("lanvox-audio-rebind".into())
             .spawn(move || {
+                struct RebindGuard {
+                    state: Arc<RwLock<EngineState>>,
+                    incarnation: u64,
+                    snapshots: broadcast::Sender<RoomSnapshot>,
+                }
+                impl Drop for RebindGuard {
+                    fn drop(&mut self) {
+                        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+                        state.ptt.finish_device_rebind(self.incarnation);
+                        state.refresh_ptt_projection(&self.snapshots);
+                    }
+                }
+                let _guard = RebindGuard {
+                    state: state.clone(),
+                    incarnation: rebind_incarnation,
+                    snapshots: snapshots.clone(),
+                };
                 let result = {
                     let room = session.blocking_lock();
                     let Some(voice) = room.as_ref().and_then(|room| room.voice.as_ref()) else {
@@ -1220,6 +1277,7 @@ impl LanVoxEngine {
         if let Err(error) = worker {
             tracing::warn!(%error, "could not start audio device rebind worker");
             let mut state = self.state.write().unwrap();
+            state.ptt.finish_device_rebind(rebind_incarnation);
             state.log(
                 "warn",
                 format!("Could not start audio device switch: {error}"),
@@ -1571,14 +1629,33 @@ impl LanVoxEngine {
         generation: Option<[u8; 16]>,
         lease: Option<&RoomVoiceLease>,
     ) -> Result<std::net::SocketAddr, CoreError> {
+        // Register before waiting for session: stop/leave must invalidate even
+        // a startup that has not reached its constructor or acquired session.
+        let (voice_attempt, room_generation) = {
+            let mut state = self.state.write().unwrap();
+            let room_generation = state.room_generation.ok_or(CoreError::NotInRoom)?;
+            if generation.is_some_and(|generation| generation != room_generation) {
+                return Err(CoreError::NotInRoom);
+            }
+            if lease.is_some_and(|lease| !state.voice_authority.is_current(lease))
+                || (lease.is_none() && state.voice_authority.current.is_some())
+            {
+                return Err(VoiceSessionError::Stopped.into());
+            }
+            let attempt = state.ptt.begin_voice_start();
+            state.refresh_ptt_projection(&self.snapshots_tx);
+            (attempt, room_generation)
+        };
         let mut room = self.session.lock().await;
         let room = room.as_mut().ok_or(CoreError::NotInRoom)?;
-        if generation.is_some_and(|generation| room.generation != generation) {
+        if room.generation != room_generation {
             return Err(CoreError::NotInRoom);
         }
         {
             let state = self.state.read().unwrap();
-            if lease.is_some_and(|lease| !state.voice_authority.is_current(lease))
+            if state.room_generation != Some(room_generation)
+                || !state.ptt.attempt_is_current(voice_attempt)
+                || lease.is_some_and(|lease| !state.voice_authority.is_current(lease))
                 || (lease.is_none() && state.voice_authority.current.is_some())
             {
                 return Err(VoiceSessionError::Stopped.into());
@@ -1671,27 +1748,37 @@ impl LanVoxEngine {
             }
         };
         let address = voice.local_addr()?;
-        if let Some(lease) = lease {
-            // Revocation and opening permission serialize on this same short
-            // authority lock. No constructor await is held under that lock.
-            let committed = {
-                let mut state = self.state.write().unwrap();
-                if state.room_generation == Some(lease.generation.0)
-                    && state.voice_authority.is_current(lease)
-                    && lease.gate.enable()
-                {
-                    state
-                        .voice_authority
-                        .phase(lease, RoomVoicePhase::MediaRunning, None);
-                    true
-                } else {
-                    false
+        // Actual voice incarnation and optional operation permission commit
+        // under the same authority lock. stop/leave/rebind can synchronously
+        // invalidate a pending desktop lease=None constructor before this point.
+        let committed = {
+            let mut state = self.state.write().unwrap();
+            let lease_current = lease.map_or_else(
+                || state.voice_authority.current.is_none(),
+                |lease| state.voice_authority.is_current(lease),
+            );
+            if state.room_generation != Some(room.generation)
+                || !state.ptt.attempt_is_current(voice_attempt)
+                || !lease_current
+                || lease.is_some_and(|lease| !lease.gate.enable())
+            {
+                false
+            } else {
+                let installed = state.ptt.install_voice(voice_attempt, voice.controls());
+                if installed {
+                    if let Some(lease) = lease {
+                        state
+                            .voice_authority
+                            .phase(lease, RoomVoicePhase::MediaRunning, None);
+                    }
+                    state.refresh_ptt_projection(&self.snapshots_tx);
                 }
-            };
-            if !committed {
-                voice.stop().await;
-                return Err(VoiceSessionError::Stopped.into());
+                installed
             }
+        };
+        if !committed {
+            voice.stop().await;
+            return Err(VoiceSessionError::Stopped.into());
         }
         room.voice_owner = lease.cloned();
         room.voice = Some(voice);
@@ -1761,6 +1848,8 @@ impl LanVoxEngine {
     pub async fn stop_voice_session(&self) {
         {
             let mut state = self.state.write().unwrap();
+            state.ptt.clear_voice();
+            state.refresh_ptt_projection(&self.snapshots_tx);
             if let Some(lease) = state.voice_authority.current.clone() {
                 if lease.gate.revoke() {
                     state

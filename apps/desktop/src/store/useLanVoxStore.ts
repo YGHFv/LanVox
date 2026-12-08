@@ -31,6 +31,7 @@ import {
   normalizePeerMemberState,
 } from "../lib/lanvoxApi";
 import { selectedMediaPath } from "../lib/mediaPath";
+import { closedPttStatus, olderPttRevision, type PttConfig, type PttStatus } from "../lib/ptt";
 import type { DockerEventsState } from "../lib/dockerEvents";
 import {
   captureDockerCache, publicDockerCache, serializeCredentialOperation,
@@ -186,13 +187,16 @@ interface LanVoxStore {
   netGraphOpen: boolean;
   pttEnabled: boolean;
   pttPressed: boolean;
+  pttStatus: PttStatus | null;
+  pttPending: boolean;
+  applyPtt: () => Promise<void>;
   volumes: Record<string, number>;
   setDisplayName: (name: string) => void;
   setPreferences: (patch: Partial<Preferences>) => void;
   exportPreferences: () => string;
-  importPreferences: (text: string) => void;
-  resetPreferences: () => void;
-  undoPreferences: () => void;
+  importPreferences: (text: string) => Promise<void>;
+  resetPreferences: () => Promise<void>;
+  undoPreferences: () => Promise<void>;
   canUndoPreferences: boolean;
   probeIpv6: () => Promise<void>;
   setSettingsOpen: (open: boolean, tab?: SettingsTab) => void;
@@ -264,6 +268,37 @@ export function describeError(error: unknown): string {
 
 export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   let previousProfile: PreferencesProfile | null = null;
+  let pttSerial = 0;
+  let pttStatusSerial = 0;
+  let pttApply: Promise<void> | null = null;
+  let pttPoll: Promise<void> | null = null;
+  let manualMuted = false;
+  let appliedPtt: PttConfig | null = null;
+  const pttConfig = (): PttConfig => ({ enabled: get().pttEnabled, scope: get().preferences.pttScope, key: get().preferences.pttKey });
+  const acceptPtt = (status: PttStatus) => {
+    const current = get().pttStatus;
+    if (current && olderPttRevision(status.revision, current.revision)) return;
+    manualMuted = status.manual_muted;
+    set({ pttStatus: status, ...(get().preferences.pttScope === "windows_global" ? { pttPressed: status.enabled && status.hold === "held" && !status.effective_muted } : {}) });
+  };
+  const refreshPtt = () => {
+    if (pttPoll || get().pttPending) return;
+    const serial = pttSerial;
+    const statusSerial = pttStatusSerial;
+    const config = pttConfig();
+    const poll = lanvoxApi.getPttStatus(config).then((status) => {
+      if (serial === pttSerial && statusSerial === pttStatusSerial && !get().pttPending &&
+          status.enabled === config.enabled && status.scope === config.scope && status.requested_key === config.key) acceptPtt(status);
+    }).catch(() => {
+      if (serial === pttSerial && statusSerial === pttStatusSerial) set({ pttStatus: null, ...(get().preferences.pttScope === "windows_global" ? { pttPressed: false } : {}) });
+    }).finally(() => { if (pttPoll === poll) pttPoll = null; });
+    pttPoll = poll;
+  };
+  const ensurePtt = async () => {
+    if (!get().pttStatus && !pttApply) await get().applyPtt();
+    while (pttApply) await pttApply;
+    if (!get().pttStatus || ["invalid_status", "configure_failed"].includes(get().pttStatus?.reason ?? "")) throw new Error("发言设置尚未由原生引擎确认，请在设置中重试。");
+  };
   // Presentation fences only: native Rust/Kotlin own the operation and cleanup.
   let voiceEpoch = 0;
   let voiceQuerySerial = 0;
@@ -321,7 +356,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     voicePoll = { epoch, promise };
     return promise;
   };
-  const replaceProfile = (next: PreferencesProfile, allowUndo = true) => {
+  const replaceProfile = async (next: PreferencesProfile, allowUndo = true) => {
     const current = get();
     if (current.snapshot.connected || current.busy || current.dockerBusy || current.audioPending) {
       throw new Error("请先退出房间并等待当前操作完成，再导入或重置配置。");
@@ -341,7 +376,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       canUndoPreferences: previousProfile !== null,
     });
     get().setPreferences(next.preferences);
-    void get().setAudio({ noiseSuppression: next.preferences.noiseSuppression });
+    await ensurePtt();
+    await get().setAudio({ noiseSuppression: next.preferences.noiseSuppression });
   };
   const accept = (snapshot: RoomSnapshot) => {
     if ((!snapshot.connected && get().snapshot.connected) ||
@@ -596,6 +632,28 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   const isRoomCurrent = (room: RoomContext) => room.epoch === roomSyncGeneration
     && room.roomId === get().dockerServer.activeRoomId;
 
+  // /rooms owns room-list recovery. /auth/me additionally refreshes dispatch
+  // metadata, but its embedded room snapshot must not replace that newer list.
+  const refreshDockerDispatch = async (expected: Stamp, current: () => boolean, signal?: AbortSignal) => {
+    if (!expected.token || !current() || !isDockerCurrent(expected)) return;
+    try {
+      const session = await lanvoxApi.fetchDockerMe(expected.serverUrl, expected.token, signal);
+      if (!current() || !isDockerCurrent(expected)) return;
+      const assistEasyTierNodes = resolveAssistEasyTierNodes(session);
+      set({ dockerServer: {
+        ...get().dockerServer,
+        account: session.account,
+        assistEasyTierRelay: session.assistEasyTierRelay || assistEasyTierNodes[0] || null,
+        assistEasyTierNodes,
+        easyTierNodeGroups: resolveEasyTierNodeGroups(session),
+      } });
+    } catch (error) {
+      // A metadata outage keeps the successfully refreshed rooms and last known
+      // dispatch settings. Authorization failures still revoke this incarnation.
+      if (current()) handleDockerAuthFailure(error, expected);
+    }
+  };
+
   // Event recovery is GET-only. Publishing/withdrawal remain explicit user
   // lifecycle operations, never a side effect of connected/global invalidation.
   const fetchRoomIpv6Assist = async (expected: Stamp, room: RoomContext, current = () => true, signal?: AbortSignal) => {
@@ -717,23 +775,10 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             const room = roomContext();
             try {
               if (kind === "rooms") {
-                const session = await lanvoxApi.fetchDockerMe(ds.serverUrl, ds.token, controller.signal).catch(() => null);
-                if (session && current()) {
-                  const assistEasyTierNodes = resolveAssistEasyTierNodes(session);
-                  set({
-                    dockerServer: {
-                      ...get().dockerServer,
-                      account: session.account,
-                      assistEasyTierRelay: session.assistEasyTierRelay || assistEasyTierNodes[0] || null,
-                      assistEasyTierNodes,
-                      easyTierNodeGroups: resolveEasyTierNodeGroups(session),
-                      lobbyRooms: session.lobbyRooms.map(normalizeLobbyRoom),
-                    },
-                  });
-                } else {
-                  const rooms = await lanvoxApi.listDockerRooms(ds.serverUrl, ds.token, controller.signal);
-                  if (current()) set({ dockerServer: { ...get().dockerServer, lobbyRooms: rooms.map(normalizeLobbyRoom) } });
-                }
+                const rooms = await lanvoxApi.listDockerRooms(ds.serverUrl, ds.token, controller.signal);
+                if (!current()) return;
+                set({ dockerServer: { ...get().dockerServer, lobbyRooms: rooms.map(normalizeLobbyRoom) } });
+                await refreshDockerDispatch(expected, current, controller.signal);
               } else if (kind === "announcements") {
                 await fetchRoomVoiceAnnouncements(expected, room, current, controller.signal);
               } else {
@@ -898,11 +943,12 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     try {
       get().pressPtt(false);
       await audioQueue;
+      if (busy !== "leave") await ensurePtt();
       if (expected && !isDockerCurrent(expected)) return;
       const snapshot = await action();
       if (expected && !isDockerCurrent(expected)) return;
       accept(snapshot);
-      if (snapshot.connected && get().pttEnabled) await get().setAudio({ muted: true });
+      if (snapshot.connected && get().pttEnabled && get().preferences.pttScope === "local") await get().setAudio({ muted: true });
       if (expected && !isDockerCurrent(expected)) return;
       // Permission UI may remain pending. Leaving must not wait for it; the
       // native supervisor owns and revokes this operation independently.
@@ -946,16 +992,62 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     netGraphOpen: profile.preferences.netGraphOpen,
     pttEnabled: profile.preferences.pttEnabled,
     pttPressed: false,
+    pttStatus: null,
+    pttPending: false,
+    applyPtt: () => {
+      const serial = ++pttSerial;
+      ++pttStatusSerial;
+      const config = pttConfig();
+      set({ pttPending: true, pttPressed: false, pttStatus: null });
+      const previous = appliedPtt;
+      // Local PTT still uses the existing JS mute path. Close that native mute
+      // before selecting continuous transport, including during startup/import.
+      const preparation = config.scope === "local" && config.enabled ? audioQueue.then(async () => {
+        if (serial !== pttSerial) return;
+        if (previous?.scope === "windows_global") mutedBeforePtt = manualMuted;
+        else if (previous && !previous.enabled) mutedBeforePtt = get().snapshot.muted;
+        const current = get().snapshot;
+        set((state) => ({ audioPending: state.audioPending + 1 }));
+        try {
+          const snapshot = await lanvoxApi.updateAudioState({ muted: true, deafened: current.deafened, noiseSuppression: current.noise_suppression });
+          if (serial === pttSerial) accept(snapshot);
+        } finally { set((state) => ({ audioPending: Math.max(0, state.audioPending - 1) })); }
+      }) : Promise.resolve();
+      if (config.scope === "local" && config.enabled) audioQueue = preparation.catch(() => {});
+      const operation = preparation.then(async () => {
+        if (serial !== pttSerial) return;
+        const status = await lanvoxApi.configurePtt(config);
+        if (serial !== pttSerial) return;
+        if (status.enabled !== config.enabled || status.scope !== config.scope || status.requested_key !== config.key) throw new Error("原生发言设置与当前请求不一致");
+        acceptPtt(status);
+        if (status.reason === "invalid_status") throw new Error("原生发言设置返回无效状态");
+        appliedPtt = config;
+        if (config.scope === "windows_global" && previous?.scope === "local" && previous.enabled) {
+          await get().setAudio({ muted: mutedBeforePtt });
+        } else if (!config.enabled && previous?.scope === "local" && previous.enabled) {
+          await get().setAudio({ muted: mutedBeforePtt });
+        }
+      }).catch((error) => {
+        if (serial === pttSerial) {
+          set({ pttStatus: { ...closedPttStatus(config, "configure_failed"), manual_muted: manualMuted }, error: `发言设置未就绪：${describeError(error)}` });
+        }
+      }).finally(() => {
+        if (serial === pttSerial) set({ pttPending: false });
+        if (pttApply === operation) pttApply = null;
+      });
+      pttApply = operation;
+      return operation;
+    },
     volumes: {},
     canUndoPreferences: false,
 
     exportPreferences: () => createPreferencesExport({ displayName: get().displayName, preferences: get().preferences }),
     importPreferences: (text) => replaceProfile(parsePreferencesImport(text)),
     resetPreferences: () => replaceProfile({ displayName: "Player One", preferences: { ...defaultPreferences } }),
-    undoPreferences: () => {
+    undoPreferences: async () => {
       if (!previousProfile) return;
       const profile = previousProfile;
-      replaceProfile(profile, false);
+      await replaceProfile(profile, false);
       previousProfile = null;
       set({ canUndoPreferences: false });
     },
@@ -994,6 +1086,10 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       if (patch.theme) applyTheme(patch.theme);
       set({ preferences: next });
       persistProfile();
+      if (typeof patch.pttScope === "string" || typeof patch.pttKey === "string" || typeof patch.pttEnabled === "boolean") {
+        if (typeof patch.pttEnabled === "boolean") set({ pttEnabled: patch.pttEnabled });
+        void get().applyPtt();
+      }
       if (typeof patch.inputGain === "number") {
         void lanvoxApi.setInputGain(patch.inputGain).catch(() => {});
       }
@@ -1139,19 +1235,16 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       if (!isLiveDocker(ds)) return;
       set({ dockerBusy: true });
       try {
-        const session = await lanvoxApi.fetchDockerMe(ds.serverUrl, ds.token);
+        const rooms = await lanvoxApi.listDockerRooms(ds.serverUrl, ds.token);
         if (!isDockerCurrent(expected)) return;
-        const assistEasyTierNodes = resolveAssistEasyTierNodes(session);
         set({
           dockerServer: {
             ...get().dockerServer,
-            account: session.account,
-            assistEasyTierRelay: session.assistEasyTierRelay || assistEasyTierNodes[0] || null,
-            assistEasyTierNodes,
-            easyTierNodeGroups: resolveEasyTierNodeGroups(session),
-            lobbyRooms: session.lobbyRooms.map((item) => normalizeLobbyRoom(item)),
+            lobbyRooms: rooms.map(normalizeLobbyRoom),
           },
         });
+        await refreshDockerDispatch(expected, () => isDockerCurrent(expected));
+        if (!isDockerCurrent(expected)) return;
         persistDocker();
       } catch (error) {
         if (!isDockerCurrent(expected)) return;
@@ -1438,6 +1531,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
       void (async () => {
         try {
+          await get().applyPtt();
+          if (disposed) return;
           const prefs = get().preferences;
           const [platformInfo, videoCapabilities, ipv6Capabilities, ipv6AssistStatus] = await Promise.all([
             lanvoxApi.getPlatformInfo().catch(() => null),
@@ -1482,6 +1577,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
               if (disposed) return;
               void refreshVoiceLifecycle();
               void refreshVoiceCodecs();
+              refreshPtt();
               if (!audioInFlight) {
                 audioInFlight = true;
                 const epoch = voiceEpoch;
@@ -1532,6 +1628,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       voicePoll = null;
       set({ voicePending: true, voiceError: null });
       try {
+        await ensurePtt();
+        if (epoch !== voiceEpoch || !get().snapshot.connected) return;
         await lanvoxApi.startRoomVoice();
       } catch (error) {
         if (epoch === voiceEpoch && get().snapshot.connected) {
@@ -1737,13 +1835,15 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       set((state) => ({ audioPending: state.audioPending + 1 }));
       const operation = audioQueue.then(async () => {
         const snapshot = get().snapshot;
-        let muted = patch.muted ?? snapshot.muted;
+        const globalPtt = get().preferences.pttScope === "windows_global";
+        if (globalPtt) ++pttStatusSerial;
+        let muted = patch.muted ?? (globalPtt ? manualMuted : snapshot.muted);
         const deafened = patch.deafened ?? snapshot.deafened;
-        if (patch.deafened === true && !snapshot.deafened) mutedBeforeDeafen = snapshot.muted;
+        if (patch.deafened === true && !snapshot.deafened) mutedBeforeDeafen = globalPtt ? manualMuted : snapshot.muted;
         if (patch.deafened === false && snapshot.deafened && patch.muted === undefined) muted = mutedBeforeDeafen;
         if (patch.deafened === true) set({ pttPressed: false });
-        if (get().pttEnabled) muted = !get().pttPressed;
-        if (deafened) muted = true;
+        if (get().pttEnabled && !globalPtt) muted = !get().pttPressed;
+        if (deafened && !globalPtt) muted = true;
         try {
           accept(
             await lanvoxApi.updateAudioState({
@@ -1752,6 +1852,13 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
               noiseSuppression: patch.noiseSuppression ?? snapshot.noise_suppression,
             }),
           );
+          if (globalPtt) {
+            manualMuted = muted;
+            const status = get().pttStatus;
+            if (status) set({ pttStatus: { ...status, manual_muted: manualMuted, effective_muted: get().snapshot.muted,
+              ...(manualMuted || deafened ? { hold: "blocked" } : {}) }, ...(manualMuted || deafened ? { pttPressed: false } : {}) });
+            refreshPtt();
+          }
           if (patch.noiseSuppression) get().setPreferences({ noiseSuppression: patch.noiseSuppression });
         } catch (error) {
           set({ error: `音频设置失败：${describeError(error)}` });
@@ -1764,15 +1871,17 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     setPtt: async (pttEnabled) => {
-      if (pttEnabled) mutedBeforePtt = get().snapshot.muted;
+      const globalPtt = get().preferences.pttScope === "windows_global";
+      if (pttEnabled && !get().pttEnabled && !globalPtt) mutedBeforePtt = get().snapshot.muted;
       set({ pttEnabled, pttPressed: false });
       get().setPreferences({ pttEnabled });
-      await get().setAudio({ muted: pttEnabled ? true : mutedBeforePtt });
+      try { await ensurePtt(); }
+      catch (error) { set({ error: describeError(error) }); }
     },
 
     pressPtt: (pttPressed) => {
       const state = get();
-      if (!state.pttEnabled || state.pttPressed === pttPressed) return;
+      if (state.preferences.pttScope !== "local" || !state.pttEnabled || state.pttPending || state.pttPressed === pttPressed) return;
       if (pttPressed && (state.busy || !state.snapshot.connected || state.snapshot.deafened || state.settingsOpen)) return;
       set({ pttPressed });
       void state.setAudio({ muted: !pttPressed });

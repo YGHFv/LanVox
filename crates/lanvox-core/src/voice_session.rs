@@ -416,6 +416,7 @@ impl VoiceSession {
         )?);
         let local_addr = endpoint.local_addr()?;
         let configured_opus_fec = config.audio.enable_opus_fec;
+        let controls = controls.for_voice_instance();
         let mut runtime = AudioRuntime::start(&config.audio, controls.clone())?;
         if let Some(selection) = config.devices {
             runtime.rebind_devices(Some(selection))?;
@@ -526,7 +527,8 @@ impl VoiceSession {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    while let Some(frame) = channels.try_encoded_variants() {
+                    while let Some(authorized) = channels.try_encoded_authorized() {
+                        let frame = &authorized.variants;
                         let peers: Vec<_> = connections
                             .lock()
                             .unwrap()
@@ -557,7 +559,7 @@ impl VoiceSession {
                             // checked immediately before each queue admission.
                             if finished.load(Ordering::Acquire)
                                 || !channels.controls().media_permitted()
-                                || channels.controls().is_muted()
+                                || !channels.permits_encoded(&authorized)
                             {
                                 continue;
                             }
@@ -890,6 +892,7 @@ impl VoiceSession {
     }
 
     fn close(&mut self) {
+        self.controls.retire_transmit();
         // An already stopped old object may outlive its replacement, sharing
         // the room registry. Drop must not clear the new object's decoder.
         if self.stopped.swap(true, Ordering::AcqRel) {

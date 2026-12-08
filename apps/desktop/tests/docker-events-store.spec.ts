@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { DockerEventsHandlers, DockerLobbyRoom, DockerServerSession } from "../src/lib/lanvoxApi";
 import type { StoredDockerCredential } from "../src/lib/credentialCache";
+import { closedPttStatus, type PttConfig, type PttStatus } from "../src/lib/ptt";
 
 // Exercise the production Zustand store directly. Only its I/O boundary is
 // controlled; held requests deliberately ignore abort to test commit fences.
@@ -24,6 +25,7 @@ let registered: unknown[][] = [];
 let withdrawals = 0;
 let stopEngine: (() => void) | undefined;
 let finishAutomaticLogin: (() => void) | undefined;
+let nativePttStatus: PttStatus;
 const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 
@@ -81,11 +83,19 @@ test.beforeAll(async () => {
 
 test.beforeEach(async () => {
   pending = []; subscriptions = []; registered = []; withdrawals = 0;
+  nativePttStatus = { ...closedPttStatus({ enabled: false, scope: "local", key: store.getState().preferences.pttKey }),
+    supported: true, registration: "disabled", hold: "idle", reason: null, effective_muted: false, revision: "1" };
   Object.assign(api.lanvoxApi, {
+    configurePtt: async (config: PttConfig) => {
+      nativePttStatus = { ...nativePttStatus, enabled: config.enabled, scope: config.scope, requested_key: config.key,
+        revision: String(Number(nativePttStatus.revision) + 1) };
+      return { ...nativePttStatus };
+    },
+    getPttStatus: async () => ({ ...nativePttStatus }),
     deleteDockerCredential: async () => {}, saveDockerCredential: async () => {},
     logoutDockerServer: async () => {},
     connectDockerServer: async ({ username }: { username: string }) => session(username),
-    fetchDockerMe: async (_url: string, token: string) => ({ ...session("alice"), token }),
+    fetchDockerMe: async (_url: string, token: string) => ({ ...session(token.startsWith("token-") ? token.slice(6) : "alice"), token }),
     subscribeDockerEvents: (_url: string, _token: string, handlers: DockerEventsHandlers) => {
       const subscription = { handlers, stopped: false }; subscriptions.push(subscription);
       return () => { subscription.stopped = true; };
@@ -113,7 +123,7 @@ test.beforeEach(async () => {
     getAudioTelemetry: async () => api.emptyAudioTelemetry(), listRemoteVideoPeers: async () => [],
   });
   await store.getState().disconnectDockerServer();
-  store.setState({ snapshot: api.emptySnapshot(), busy: null, error: null, pttEnabled: false });
+  store.setState({ snapshot: api.emptySnapshot(), busy: null, error: null, pttEnabled: false, pttStatus: null, pttPending: false });
 });
 
 test.afterEach(async () => {
@@ -150,6 +160,54 @@ test("connected/global invalidations are GET-only, single flight with one traili
   await flush();
   expect(pending).toHaveLength(6);
   expect(withdrawals).toBe(0);
+});
+
+test("room recovery keeps the rooms endpoint authoritative while refreshing EasyTier dispatch metadata", async () => {
+  await login(); active();
+  api.lanvoxApi.fetchDockerMe = async () => ({ ...session("alice"), lobbyRooms: [room("older-me-snapshot")],
+    assistEasyTierNodes: ["tcp://dispatch.example:11010"], easyTierNodeGroups: [{ id: "live", name: "Live group",
+      region: "test", description: "", role: "both", enabled: true, priority: 1,
+      nodes: ["tcp://dispatch.example:11010"], updatedAt: 2 }] });
+  latest().onConnected();
+  expect(calls("rooms")).toHaveLength(1);
+  calls("rooms")[0].finish([room("fresh-room")]);
+  await flush();
+  expect(store.getState().dockerServer.lobbyRooms.map(item => item.roomId)).toEqual(["fresh-room"]);
+  expect(store.getState().dockerServer.assistEasyTierNodes).toEqual(["tcp://dispatch.example:11010"]);
+  expect(store.getState().dockerServer.easyTierNodeGroups.map(item => item.id)).toEqual(["live"]);
+});
+
+test("dispatch metadata outages retain recovered rooms but authorization failure revokes the session", async () => {
+  await login();
+  api.lanvoxApi.fetchDockerMe = async () => { throw new api.DockerApiError("unavailable", { status: 503 }); };
+  latest().onConnected(); calls("rooms")[0].finish([room("recovered")]);
+  await flush();
+  expect(store.getState().dockerServer.connected).toBe(true);
+  expect(store.getState().dockerServer.lobbyRooms.map(item => item.roomId)).toEqual(["recovered"]);
+  api.lanvoxApi.fetchDockerMe = async () => { throw new api.DockerApiError("expired", { status: 401 }); };
+  latest().onRoomsUpdated(); calls("rooms")[1].finish();
+  await flush();
+  expect(store.getState().dockerServer.connected).toBe(false);
+  expect(store.getState().dockerServer.token).toBeNull();
+  expect(calls("rooms")).toHaveLength(2); // No fallback GET with the rejected token.
+});
+
+test("a replaced subscription cannot commit its late dispatch metadata even with the same account", async () => {
+  await login();
+  let finish!: (value: DockerServerSession) => void;
+  let metadataSignal: AbortSignal | undefined;
+  api.lanvoxApi.fetchDockerMe = (_url, _token, signal) => {
+    metadataSignal = signal;
+    return new Promise<DockerServerSession>(resolve => { finish = resolve; });
+  };
+  latest().onConnected(); calls("rooms")[0].finish();
+  await flush();
+  expect(metadataSignal?.aborted).toBe(false);
+  stopEngine = store.getState().connect();
+  expect(metadataSignal?.aborted).toBe(true);
+  finish({ ...session("alice"), assistEasyTierNodes: ["tcp://obsolete.example:11010"] });
+  await flush();
+  expect(store.getState().dockerServer.assistEasyTierNodes).toEqual([]);
 });
 
 test("subscription epoch rejects old callbacks and old responses even with unchanged account stamp", async () => {

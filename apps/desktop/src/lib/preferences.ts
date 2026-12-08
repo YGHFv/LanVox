@@ -1,4 +1,5 @@
 import type { AudioState, NetworkMode } from "./lanvoxApi";
+import { DEFAULT_PTT_KEY, PTT_KEYS, type PttScope } from "./ptt";
 
 export type ThemePreset = "dark" | "light";
 export interface Preferences {
@@ -31,6 +32,8 @@ export interface Preferences {
   viewerStats: boolean;
   netGraphOpen: boolean;
   pttEnabled: boolean;
+  pttScope: PttScope;
+  pttKey: string;
   noiseSuppression: AudioState["noiseSuppression"];
 }
 
@@ -64,6 +67,8 @@ export const defaultPreferences: Preferences = {
   viewerStats: true,
   netGraphOpen: true,
   pttEnabled: false,
+  pttScope: "local",
+  pttKey: DEFAULT_PTT_KEY,
   noiseSuppression: "RnNoise",
 };
 
@@ -94,6 +99,7 @@ const choices: Partial<Record<keyof Preferences, readonly unknown[]>> = {
   persistentRoomMode: ["easytier", "tailscale", "docker"],
   sourceKind: ["window", "monitor"], viewerMode: ["embedded", "mini"],
   viewerFit: ["contain", "cover"], noiseSuppression: ["Off", "RnNoise", "DeepFilterNet3"],
+  pttScope: ["local", "windows_global"], pttKey: PTT_KEYS,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -185,6 +191,8 @@ export function parsePreferencesImport(text: string): PreferencesProfile {
   }
   const preferences = { ...defaultPreferences };
   for (const key of Object.keys(defaultPreferences) as (keyof Preferences)[]) {
+    // v1 exports made before native PTT did not contain these optional fields.
+    if ((key === "pttScope" || key === "pttKey") && !Object.hasOwn(prefs, key)) continue;
     if (!Object.hasOwn(prefs, key) || !validPreference(key, prefs[key])) {
       throw new Error(`偏好 ${key} 的类型或取值无效，未应用任何设置。`);
     }

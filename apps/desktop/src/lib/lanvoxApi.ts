@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { credentialServerUrl, type StoredDockerCredential } from "./credentialCache";
 import { subscribeDockerEventStream, type DockerEventsHandlers } from "./dockerEvents";
+import { closedPttStatus, normalizePttStatus, DEFAULT_PTT_KEY, type PttConfig, type PttStatus } from "./ptt";
 export type { DockerEventsHandlers, DockerEventsState } from "./dockerEvents";
 
 export type NetworkMode = "easytier" | "tailscale" | "docker";
@@ -812,7 +813,24 @@ function buildSimulatedDockerSession(cleanUrl: string, username: string, mode: "
   };
 }
 
+let demoPttRevision = 0;
+let demoPttStatus = closedPttStatus({ enabled: false, scope: "local", key: DEFAULT_PTT_KEY });
+
 export const lanvoxApi = {
+  async configurePtt(config: PttConfig): Promise<PttStatus> {
+    if (isTauri) return normalizePttStatus(await invoke<unknown>("configure_ptt", { config }), config);
+    demoPttStatus = { ...closedPttStatus(config), registration: config.enabled && config.scope === "windows_global" ? "unsupported" : "disabled",
+      hold: config.enabled && config.scope === "windows_global" ? "blocked" : "idle", reason: config.enabled && config.scope === "windows_global" ? "unsupported_platform" : null,
+      manual_muted: demoPttStatus.manual_muted, effective_muted: demoPttStatus.manual_muted || (config.enabled && config.scope === "windows_global"),
+      revision: String(++demoPttRevision) };
+    demoSnapshot.muted = demoPttStatus.effective_muted || demoSnapshot.deafened;
+    emitDemo();
+    return { ...demoPttStatus };
+  },
+
+  async getPttStatus(config: PttConfig): Promise<PttStatus> {
+    return isTauri ? normalizePttStatus(await invoke<unknown>("get_ptt_status", {}), config) : { ...demoPttStatus };
+  },
   async loadDockerCredential(): Promise<{ supported: boolean; credential: StoredDockerCredential | null }> {
     return isTauri ? invoke<{ supported: boolean; credential: StoredDockerCredential | null }>("load_docker_credential") : { supported: false, credential: null };
   },
@@ -1281,7 +1299,9 @@ export const lanvoxApi = {
 
   async updateAudioState(state: AudioState): Promise<RoomSnapshot> {
     if (isTauri) return invoke<RoomSnapshot>("update_audio_state", { ...state });
-    demoSnapshot.muted = state.muted || state.deafened;
+    demoPttStatus.manual_muted = state.muted;
+    demoSnapshot.muted = state.muted || state.deafened || (demoPttStatus.enabled && demoPttStatus.scope === "windows_global");
+    demoPttStatus.effective_muted = demoSnapshot.muted;
     demoSnapshot.deafened = state.deafened;
     demoSnapshot.noise_suppression = state.noiseSuppression;
     if (demoSnapshot.connected) {

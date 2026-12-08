@@ -86,6 +86,11 @@ async function installVoiceBackend(page: Page, voice: unknown, connected = true)
         if (command === "get_video_telemetry" || command === "stop_screen_share") return fixture.video;
         if (command === "probe_ipv6_capabilities") return fixture.ipv6;
         if (command === "set_ipv6_assist_enabled") return fixture.assist;
+        if (command === "configure_ptt" || command === "get_ptt_status") {
+          const config = (args.config ?? { enabled: false, scope: "local", key: "Ctrl+Shift+F8" }) as { enabled: boolean; scope: string; key: string };
+          return { supported: false, enabled: config.enabled, scope: config.scope, requested_key: config.key, active_key: null,
+            registration: "disabled", hold: "idle", reason: null, manual_muted: false, effective_muted: false, revision: "1" };
+        }
         if (command === "get_platform_info") return { os: "android", arch: "aarch64", is_mobile: true, supports_tun_mode: false };
         if (command === "probe_video_capabilities") return { os: "android", capture_backends: [], encoder_backends: [], supported_codecs: [], max_fps: 0, supports_wgc: false, supports_process_loopback: false };
         if (command === "load_docker_credential") return { supported: false, credential: null };

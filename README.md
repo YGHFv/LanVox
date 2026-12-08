@@ -8,7 +8,7 @@
 
 Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[docs/RELEASING.md](docs/RELEASING.md)。Android 包名为 `com.ygvlive.lanvox`。
 
-当前实现与验证边界见：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)。目前可用主路径是 EasyTier 用户态组网与双向 QUIC 媒体，Windows 使用 DXGI/GDI CPU 采集、OpenH264 软件编码，独立观看窗口支持 GDI CPU 显示，其他观看界面使用 JPEG IPC/Canvas。语音当前使用 IMA-ADPCM 与 RNNoise。
+当前实现与验证边界见：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)。目前可用主路径是 EasyTier 用户态组网与双向 QUIC 媒体，Windows 使用 DXGI/GDI CPU 采集、OpenH264 软件编码，独立观看窗口支持 GDI CPU 显示，其他观看界面使用 JPEG IPC/Canvas。语音按认证连接协商 Opus 与 in-band FEC，保留 IMA-ADPCM 兼容，降噪使用 RNNoise；原生 DTX、AEC 和进程内录尚未接通。全局按住说话的实施与验收边界见 [docs/GLOBAL-PTT.md](docs/GLOBAL-PTT.md)。
 
 Tailscale helper 已接入真实 tsnet 控制与用户态 UDP 桥，需要单独启动和授权，尚需真实 Tailnet 与 Android 集成验收。Docker LVSF v2 已实现认证数据包中继，复用客户端之间的 pinned QUIC 和成员同步；IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。部署需显式启用 v2，并通过 HTTP 服务预置房票，详见 [docs/DOCKER-RELAY.md](docs/DOCKER-RELAY.md)。当前中继不终止 QUIC、不做 codec SFU 或自动拓扑切换，真实外网与手机尚未验收。下列硬件媒体、拓扑切流及音频特性仍是路线图目标，不代表已完成或已测得对应时延。
 
@@ -52,9 +52,13 @@ LanVox/
 
 ### 编译与测试核心 Rust Workspace
 ```powershell
+. ./scripts/validation-env.ps1
+Assert-LanVoxValidationResources
 cargo check --workspace
 cargo test --workspace
 ```
+
+本地验证共用 `.packaging/build-target` 并关闭增量缓存和调试符号，限制并行编译为两个作业。阶段验证、必要日志归档完成且构建已退出后，运行 `./scripts/clean-build-cache.ps1` 清理可重建产物；源码和验证记录继续保留。
 
 ### 使用自建服务端 CLI 生成房间邀请码
 ```powershell

@@ -47,6 +47,7 @@ async fn joined_state() -> AppState {
         .await
         .unwrap();
     AppState {
+        ptt: global_ptt::GlobalPttManager::new(engine.clone()),
         engine,
         ..Default::default()
     }

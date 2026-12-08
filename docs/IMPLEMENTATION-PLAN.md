@@ -10,6 +10,7 @@
 - 门槛通过后才明确列举源码、测试、清单和文档进行提交，检查暂存差异，普通 `git push origin main`；不强推、不打发布标签、不自动发布安装包。
 - 每阶段记录命令、结果、提交号和剩余限制。恢复时先读本文件、`.packaging/checkpoints/` 和 Git 状态；已运行的主线程优先，不启动重复构建。
 - 心跳每 10 分钟唤醒本线程，最长 12 小时；任务结束删除。心跳是恢复提示，不保证客户端关闭、宿主离线或权限丢失后的执行。
+- 本地集中验证先 dot-source `. ./scripts/validation-env.ps1`，关闭增量编译和 dev/test 调试符号，两个 Rust 工作区共用 `CARGO_TARGET_DIR=.packaging/build-target`；每轮构建前调用 `Assert-LanVoxValidationResources` 检查内存和至少 20 GiB 剩余磁盘。阶段归档只保留源码、补丁、校验清单及必要日志；构建结束后用 `scripts/clean-build-cache.ps1` 清理可重建的 Cargo 输出，先核对无运行中构建。不要把多阶段 target 缓存长期累积为归档。
 
 ## 阶段与门槛
 
@@ -29,7 +30,7 @@
 - Phase 1：跨运营商秒连与小于 80ms 双端语音尚需真实设备证据。
 - Phase 2：WGC、HDR 色调映射、NVENC/AMF/QSV、GPU 硬解尚未实现。Windows 独立观看增加 GDI CPU 子窗口，主窗口/Android 仍为 JPEG IPC/Canvas；所有路径均不可宣称零拷贝。进程内录、端到端小于 50ms、游戏掉帧指标需分别实现/测量。
 - Phase 3：拓扑当前只给推荐，媒体仍 Mesh；阶段 5 已实现 Docker LVSF v2 认证 packet relay，复用客户端间 QUIC，IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。v2 不终止 TLS，明确拒绝非空 `sfu_cert_sha256`；codec SFU、自动切流与 simulcast 仍未接通。tsnet 控制与二进制 UDP bridge 已实现，需显式启动授权；Android helper 未集成，Tailnet/DERP/ACL 待验收。TUN+WFP 尚不支持。1 推 6 看与部署时限需要环境测试。
-- Phase 4：全局 PTT、透明悬浮、DeepFilterNet3 真实后端和 macOS/Linux 完整客户端尚需逐项核实；不得把枚举或接口当成功能完成。
+- Phase 4：Windows 全局 PTT 已完成阶段 15 源码和自动门槛，真实输入验收仍待执行；透明悬浮、DeepFilterNet3 真实后端和 macOS/Linux 完整客户端尚需逐项实施，不得把枚举或接口当成功能完成。
 - `DESKTOP-EXPERIENCE.md`：窗口/缓存/观看模式已有实现；配置管理本阶段补齐。多屏热拔插/DPI、硬件媒体管线及双真机列入专门门槛。
 - `ANDROID.md`：已有权限/麦克风前台服务与可重复应用的原生插件；网络切换、权限撤销、后台恢复及签名安装必须保留真机验收边界。
 
@@ -316,11 +317,34 @@ Windows、Android、Docker 下载继续由 main 的 CI artifacts 提供，Androi
 
 用户要求完成当前修复后停止所有任务和保活；因此本轮不启动全局 PTT 或其他后续阶段，删除既有恢复心跳，停止全部子任务。本次源码提交使用 `[skip ci]`，避免推送后再触发自动构建；该新提交的 Windows／Android／Docker 远端构建均保留未验收状态，不能沿用旧 SHA 的结果。后续完整文档路线图仍未完成，等待用户明确恢复。
 
+## 2026-12-08 恢复实施：阶段 15 全局按住说话（源码与自动门槛完成）
+
+用户已明确恢复完整路线图的自主实施，并要求心跳保活和意外中断恢复；上文历史收口时的停止要求不再适用。恢复基准为 `2e696cf33695db8c2b077cd1b0e0b229d6db9331`，起始工作区干净。该基准对应 Actions [48055087878](https://github.com/YGHFv/LanVox/actions/runs/48055087878) 已成功，不将旧提交的结果算作本阶段验证。
+
+本阶段按 [GLOBAL-PTT.md](GLOBAL-PTT.md) 接通 Windows 原生全局 hold-to-talk、发送许可与音频代隔离、客户端配置和注册状态。三个子代理分别独占 audio/core、Windows owner 和前端，主线程集成 Tauri、审查并串行集中验证。
+
+| 门槛 | 本地证据 |
+| --- | --- |
+| 根工作区 | 完整运行 431 项通过、2 项忽略；随后最早启动请求的 stop 竞态修正增加屏障回归，最新 core 单独 110 项通过。未虚构合并后的全量计数 |
+| 兼容 codec | 关闭 Opus 的 audio 48 项、core 107 项通过 |
+| Windows/Tauri | 63 项通过、2 项忽略；额外真实原生 API smoke 2 项通过，覆盖注册冲突、注销及向本应用 HWND 发送会话/电源消息 |
+| 前端 | 生产构建与 Playwright 全量 106 项通过，2 workers；包含配置换代、手动静音和 SSE 房间权威来源回归 |
+| 静态门槛 | 两个 Rust 工作区严格 all-targets Clippy、fmt、diff-check、release contract、Android 准备脚本 4 项通过 |
+| Android | ARM64 Rust check 通过；本阶段未改 Kotlin，未重新声称 Kotlin 或实机验收 |
+
+集中审查修正最早启动等待会话锁时的停止竞态、跨 hold 的 Opus/FEC 历史、本地 PTT 的最新手动静音恢复、重复退出等待，以及 `/rooms` 恢复列表被迟到 `/auth/me` 旧快照覆盖的问题。Android 首次检查因上游构建脚本下载 protoc 超时失败；显式指定已有 protoc 后重试通过，失败证据保留。
+
+本地证据归档至 `.packaging/archives/20261208-native-global-ptt/`，只提交源码、测试和文档。用户指出构建缓存膨胀后，已清除两处 Cargo target 共约 110.7 GiB，项目从约 113.4 GiB 降至 2.7 GiB 后再集中验证。`scripts/validation-env.ps1` 固定共享 target、关闭增量与开发/测试调试符号，检查空闲内存 4 GiB 与磁盘 20 GiB；`scripts/clean-build-cache.ps1` 在阶段归档后通过原生 Cargo 清理三个固定缓存路径，拒绝活动 Rust 构建及重解析点路径。必要证据与源码保留；补充缓存删除被自动策略拒绝，未绕过。
+
+真实键盘、锁屏/休眠、游戏、麦克风听感与跨运营商仍未验收；已被 transport/Quinn/OS 接纳的在途数据无法追回。阶段 16 接续严格窗口 WGC 捕获与源身份贯穿发送/重传撤权，独立推进，不将本阶段视为完整路线图完成。
+
+本地 `.packaging/checkpoints/stage15-progress.json` 和 `current.md` 保存恢复记录。心跳每 10 分钟唤醒当前会话，最长 12 小时；宿主离线、守护进程关闭或权限失效时无法保证执行。恢复先核对活跃主线程与构建，避免重复任务。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。
-4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器，PTT 仍限窗口内。AEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 继续分段实施，未实现开关保持待接入。
+4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器。阶段 15 已实现 Windows 全局 PTT，浏览器/Android 保留窗口内输入；AEC、真实 DeepFilterNet3、进程 loopback 继续分段实施，未实现开关保持待接入。
 5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
 6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移，阶段 10 已移除 SSE URL token；继续完善原生网络凭据所有权及 HTTP 资源边界，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。

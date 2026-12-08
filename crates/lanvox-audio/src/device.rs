@@ -189,6 +189,7 @@ fn stream_config(
 
 struct InputFramer {
     frame: AudioFrame,
+    stamp: Option<crate::pipeline::CaptureStamp>,
     cursor: usize,
     previous: f32,
     index: u64,
@@ -200,6 +201,7 @@ impl InputFramer {
     fn new(rate: u32) -> Self {
         Self {
             frame: AudioFrame::default(),
+            stamp: None,
             cursor: 0,
             previous: 0.0,
             index: 0,
@@ -207,7 +209,23 @@ impl InputFramer {
             step: f64::from(rate) / f64::from(SAMPLE_RATE_HZ),
         }
     }
+    fn clear(&mut self) {
+        self.frame = AudioFrame::default();
+        self.stamp = None;
+        self.cursor = 0;
+        self.previous = 0.0;
+        self.index = 0;
+        self.next_output = 0.0;
+    }
     fn push(&mut self, sample: f32, channels: &AudioChannels) {
+        let Some(stamp) = channels.controls().capture_stamp() else {
+            self.clear();
+            return;
+        };
+        if self.stamp.as_ref().is_none_or(|old| !old.same(&stamp)) {
+            self.clear();
+            self.stamp = Some(stamp.clone());
+        }
         let sample = if sample.is_finite() { sample } else { 0.0 };
         if self.index == 0 {
             self.previous = sample;
@@ -217,7 +235,7 @@ impl InputFramer {
             self.frame.samples[self.cursor] = self.previous + fraction * (sample - self.previous);
             self.cursor += 1;
             if self.cursor == FRAME_SAMPLES {
-                channels.push_capture(std::mem::take(&mut self.frame));
+                channels.push_capture_stamped(std::mem::take(&mut self.frame), stamp.clone());
                 self.cursor = 0;
             }
             self.next_output += self.step;
@@ -343,6 +361,7 @@ where
             config,
             move |data: &[T], _| {
                 if !active.load(Ordering::Acquire) {
+                    framer.clear();
                     return;
                 }
                 for frame in data.chunks_exact(count) {
@@ -574,6 +593,59 @@ mod tests {
         assert!(framer.frame.samples[..framer.cursor]
             .iter()
             .all(|x| (*x - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn capture_partial_and_resampler_pcm_do_not_cross_mute_or_hold_epoch() {
+        for rate in [44_100, 48_000] {
+            let config = AudioPipelineConfig {
+                noise_suppression: crate::NoiseSuppressionMode::Off,
+                agc_enabled: false,
+                dtx_enabled: false,
+                ..Default::default()
+            };
+            let (gate, mut writer) =
+                crate::AudioTransmitGate::new_closed(std::time::Instant::now());
+            let controls = crate::AudioControls::new(&config).with_transmit_gate(gate);
+            let processor =
+                crate::pipeline::AudioProcessor::new(&config, controls.clone()).unwrap();
+            let channels = processor.channels();
+            let mut framer = InputFramer::new(rate);
+            let first = writer.begin_continuous().unwrap();
+            for _ in 0..300 {
+                framer.push(0.75, &channels);
+            }
+            assert!(framer.cursor > 0);
+            writer.end_hold(&first);
+            // A callback during closed time must discard all partial and
+            // interpolation history, including the prior .previous sample.
+            for _ in 0..100 {
+                framer.push(-0.8, &channels);
+            }
+            assert_eq!(framer.cursor, 0);
+            writer.begin_continuous().unwrap();
+            framer.push(0.2, &channels);
+            assert!(framer.frame.samples[..framer.cursor]
+                .iter()
+                .all(|s| (*s - 0.2).abs() < 1e-6));
+            for _ in 0..200 {
+                framer.push(0.2, &channels);
+            }
+            // Even without a closed callback, an epoch change clears history.
+            writer.begin_continuous().unwrap();
+            framer.push(-0.15, &channels);
+            assert!(framer.cursor <= 2);
+            assert!(framer.frame.samples[..framer.cursor]
+                .iter()
+                .all(|s| (*s + 0.15).abs() < 1e-6));
+            controls.set_audio_state(true, false, crate::NoiseSuppressionMode::Off);
+            controls.set_audio_state(false, false, crate::NoiseSuppressionMode::Off);
+            framer.push(0.33, &channels);
+            assert!(framer.cursor <= 2);
+            assert!(framer.frame.samples[..framer.cursor]
+                .iter()
+                .all(|s| (*s - 0.33).abs() < 1e-6));
+        }
     }
 
     #[test]

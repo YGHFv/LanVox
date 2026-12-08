@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { isBrowserDemo, type PeerNodeInfo } from "../lib/lanvoxApi";
 import { measuredRttLabel } from "../lib/mediaPath";
+import { pttStatusLabel } from "../lib/ptt";
 import { useLanVoxStore } from "../store/useLanVoxStore";
 import { CopyInvite, IconButton, Logo, Select, Spinner, Tag, modeLabels, peerName, virtualIp } from "./ui";
 
@@ -70,18 +71,23 @@ function VoiceDock({ onOpenSettings }: { onOpenSettings?: () => void }) {
     audioPending,
     pttEnabled,
     pttPressed,
+    preferences,
+    pttStatus,
+    pttPending,
     setPtt,
     setSettingsOpen,
     busy,
   } = useLanVoxStore();
 
-  const localSpeaking = !snapshot.muted && (pttPressed || (audioTelemetry.running && audioTelemetry.microphone.speaking));
+  const globalPtt = preferences.pttScope === "windows_global";
+  const manualMuted = globalPtt ? pttStatus?.manual_muted ?? false : snapshot.muted;
+  const localSpeaking = !snapshot.muted && (audioTelemetry.running && (pttPressed || audioTelemetry.microphone.speaking));
 
   const statusText = snapshot.deafened
     ? "已闭麦闭音"
     : snapshot.muted
       ? pttEnabled
-        ? "按住 Space 说话"
+        ? globalPtt ? pttStatusLabel(pttStatus) : "按住 Space 说话"
         : "已静音"
       : localSpeaking
         ? "正在发言"
@@ -110,11 +116,11 @@ function VoiceDock({ onOpenSettings }: { onOpenSettings?: () => void }) {
 
       <div className="dock-controls">
         <IconButton
-          label={snapshot.muted ? "取消静音" : "静音"}
-          aria-pressed={snapshot.muted}
-          className={snapshot.muted ? "is-danger" : ""}
-          disabled={audioPending > 0 || pttEnabled || Boolean(busy) || snapshot.deafened}
-          onClick={() => void setAudio({ muted: !snapshot.muted })}
+          label={manualMuted ? "取消静音" : "静音"}
+          aria-pressed={manualMuted}
+          className={manualMuted ? "is-danger" : ""}
+          disabled={audioPending > 0 || pttPending || (pttEnabled && !globalPtt) || Boolean(busy) || snapshot.deafened}
+          onClick={() => void setAudio({ muted: !manualMuted })}
         >
           {snapshot.muted ? <MicOff size={15} /> : <Mic size={15} />}
         </IconButton>
@@ -130,14 +136,15 @@ function VoiceDock({ onOpenSettings }: { onOpenSettings?: () => void }) {
         <button
           type="button"
           className={`ptt-btn ${pttEnabled ? "is-on" : ""} ${pttPressed ? "is-pressed" : ""}`}
+          aria-label={`按键说话（${globalPtt ? preferences.pttKey : "Space"}）`}
           aria-pressed={pttEnabled}
-          disabled={audioPending > 0 || Boolean(busy)}
+          disabled={audioPending > 0 || pttPending || Boolean(busy)}
           onClick={() => void setPtt(!pttEnabled)}
-          title="按键说话（Space）"
+          title={globalPtt ? `${preferences.pttKey} · ${pttStatusLabel(pttStatus)}` : "按键说话（Space）"}
         >
           <Radio size={13} />
           <span>PTT</span>
-          <kbd>Space</kbd>
+          <kbd>{globalPtt ? preferences.pttKey.replace("Ctrl+Shift+", "") : "Space"}</kbd>
         </button>
       </div>
 

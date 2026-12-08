@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
 mod credential_vault;
+mod global_ptt;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
 #[cfg(test)]
@@ -846,14 +847,30 @@ impl ScreenShareManager {
     }
 }
 
-#[derive(Default)]
 struct AppState {
     engine: Arc<LanVoxEngine>,
+    ptt: Arc<global_ptt::GlobalPttManager>,
     screen_share: Arc<Mutex<ScreenShareManager>>,
     #[cfg(windows)]
     native_viewer: Arc<native_viewer::NativeViewerManager>,
     #[cfg(target_os = "android")]
     mobile_voice: Mutex<Option<Arc<mobile_voice::MobileVoiceSupervisor>>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let engine = Arc::new(LanVoxEngine::default());
+        engine.initialize_ptt_closed();
+        Self {
+            ptt: global_ptt::GlobalPttManager::new(Arc::clone(&engine)),
+            engine,
+            screen_share: Arc::default(),
+            #[cfg(windows)]
+            native_viewer: Arc::default(),
+            #[cfg(target_os = "android")]
+            mobile_voice: Mutex::default(),
+        }
+    }
 }
 
 fn normalize_audio_device_id(device_id: Option<String>) -> Option<String> {
@@ -1191,12 +1208,31 @@ fn update_audio_state(
     deafened: bool,
     noise_suppression: NoiseSuppressionMode,
 ) -> RoomSnapshotDto {
-    let effective_muted = muted || deafened;
-    RoomSnapshotDto::from(state.engine.update_audio_state(
-        effective_muted,
-        deafened,
-        noise_suppression,
-    ))
+    RoomSnapshotDto::from(
+        state
+            .engine
+            .update_audio_state(muted, deafened, noise_suppression),
+    )
+}
+
+#[tauri::command]
+async fn configure_ptt(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    config: global_ptt::PttConfig,
+) -> Result<global_ptt::PttStatusDto, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "ptt_unavailable".to_string())?;
+    let manager = Arc::clone(&state.ptt);
+    manager.configure(config).await
+}
+
+#[tauri::command]
+fn get_ptt_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<global_ptt::PttStatusDto, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "ptt_unavailable".to_string())?;
+    Ok(state.ptt.status())
 }
 
 #[tauri::command]
@@ -1431,6 +1467,12 @@ async fn native_viewer_status(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(LanVoxEngine::default());
+    // Preferences live in the WebView cache. Keep native transmission closed
+    // until the first validated configuration arrives, including during startup.
+    engine.initialize_ptt_closed();
+    let ptt = global_ptt::GlobalPttManager::new(Arc::clone(&engine));
+    #[cfg(windows)]
+    let ptt_exit_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
 
     let builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1448,6 +1490,7 @@ pub fn run() {
         .plugin(mobile::init())
         .manage(AppState {
             engine: engine.clone(),
+            ptt,
             screen_share: Arc::default(),
             #[cfg(windows)]
             native_viewer: Arc::default(),
@@ -1525,6 +1568,13 @@ pub fn run() {
                     let _ = manager.stop("screen-viewer");
                 });
             }
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let manager = Arc::clone(&window.state::<AppState>().ptt);
+                manager.shutdown();
+                tauri::async_runtime::spawn(async move {
+                    let _ = manager.join().await;
+                });
+            }
             if window.label() == "main"
                 && matches!(event, tauri::WindowEvent::CloseRequested { .. })
             {
@@ -1552,6 +1602,8 @@ pub fn run() {
             leave_room,
             get_room_snapshot,
             get_room_voice_status,
+            configure_ptt,
+            get_ptt_status,
             update_audio_state,
             get_platform_info,
             list_audio_devices,
@@ -1578,9 +1630,36 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building LanVox desktop application")
-        .run(|app, event| {
+        .run(move |app, event| {
+            #[cfg(windows)]
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                // Tauri's final Exit bypasses Drop. Revoke synchronously, then
+                // let the owner release its HWND and registration without
+                // blocking the main event thread on a join.
+                if ptt_exit_state.load(Ordering::Acquire) != 2 {
+                    api.prevent_exit();
+                }
+                if ptt_exit_state
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let manager = Arc::clone(&app.state::<AppState>().ptt);
+                    manager.shutdown();
+                    let handle = app.clone();
+                    let exit_code = code.unwrap_or(0);
+                    let exit_state = Arc::clone(&ptt_exit_state);
+                    tauri::async_runtime::spawn(async move {
+                        if !manager.join().await {
+                            eprintln!("PTT owner exit not confirmed within cleanup deadline");
+                        }
+                        exit_state.store(2, Ordering::Release);
+                        handle.exit(exit_code);
+                    });
+                }
+            }
             // Tauri exits the process directly, bypassing managed-state Drop.
             if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<AppState>().ptt.shutdown();
                 #[cfg(target_os = "android")]
                 if let Some(voice) = app
                     .state::<AppState>()

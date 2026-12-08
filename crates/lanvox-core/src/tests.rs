@@ -3650,3 +3650,326 @@ async fn room_member_state_crosses_real_quic_and_retires_old_member_sessions() {
         "real QUIC member state body failed: {result:?}"
     );
 }
+
+#[test]
+fn native_ptt_configuration_cancellation_is_revision_fenced_and_shutdown_is_permanent() {
+    let engine = LanVoxEngine::new(
+        Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16)),
+        EngineConfig::default(),
+    );
+    engine.initialize_ptt_closed();
+    assert!(engine.snapshot().audio.muted);
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    assert!(
+        engine.snapshot().audio.muted,
+        "old frontend audio updates cannot bypass startup closed"
+    );
+    let first = engine.configure_ptt(true, true);
+    let next = engine.configure_ptt(false, false);
+    assert!(next > first);
+    assert!(!engine.cancel_ptt_configuration(first));
+    assert!(!engine.ptt_status().effective_muted);
+    assert!(engine.cancel_ptt_configuration(next));
+    assert!(engine.ptt_status().effective_muted);
+    assert!(!engine.ptt_status().manual_muted);
+    engine.configure_ptt(false, false);
+    assert!(!engine.snapshot().audio.muted);
+    engine.close_ptt();
+    engine.configure_ptt(false, false);
+    assert!(
+        engine.ptt_status().effective_muted,
+        "exit permanently retires the writer"
+    );
+}
+
+#[tokio::test]
+async fn native_ptt_actual_voice_incarnation_manual_state_and_old_hold_are_fenced() {
+    let mut backend = TestAdapter::new(NetworkMode::EasyTier, 16);
+    backend.listen_urls.clear();
+    let engine = LanVoxEngine::new(Arc::new(backend), EngineConfig::default());
+    engine.initialize_ptt_closed();
+    engine.configure_ptt(true, true);
+    engine
+        .create_room(
+            "ptt".into(),
+            NetworkMode::EasyTier,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        engine.global_ptt_binding().is_none(),
+        "presence alone is not a voice runtime"
+    );
+    let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+    let start = || VoiceSessionConfig {
+        local_port: 0,
+        ..Default::default()
+    };
+    let pins = || {
+        vec![TrustedVoicePeer {
+            peer_id: "remote".into(),
+            fingerprint: [7; 32],
+        }]
+    };
+    engine
+        .start_voice_session(&identity, pins(), start())
+        .await
+        .unwrap();
+    let first = engine.global_ptt_binding().unwrap();
+    let old_hold = engine.try_begin_global_hold(&first).unwrap();
+    assert!(engine.ptt_status().held);
+    assert!(!engine.snapshot().audio.muted);
+    engine.interrupt_global_ptt();
+    assert!(!engine.renew_global_hold(&first, &old_hold));
+    assert!(engine.snapshot().audio.muted);
+    let hold = engine.try_begin_global_hold(&first).unwrap();
+    engine.update_audio_state(true, false, NoiseSuppressionMode::Off);
+    assert!(engine.ptt_status().manual_muted);
+    assert!(!engine.renew_global_hold(&first, &hold));
+    assert!(engine.try_begin_global_hold(&first).is_none());
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    assert!(!engine.ptt_status().manual_muted);
+    assert!(
+        engine.snapshot().audio.muted,
+        "manual unmute never authorizes an old hold"
+    );
+    let before_restart = engine.global_ptt_binding().unwrap();
+    let before_hold = engine.try_begin_global_hold(&before_restart).unwrap();
+    engine.stop_voice_session().await;
+    assert!(engine.global_ptt_binding().is_none());
+    engine
+        .start_voice_session(&identity, pins(), start())
+        .await
+        .unwrap();
+    let after_restart = engine.global_ptt_binding().unwrap();
+    assert_ne!(
+        before_restart, after_restart,
+        "same room and lease=None still creates a new actual incarnation"
+    );
+    assert!(engine.try_begin_global_hold(&before_restart).is_none());
+    assert!(!engine.renew_global_hold(&before_restart, &before_hold));
+    let new = engine.try_begin_global_hold(&after_restart).unwrap();
+    engine.end_global_hold(&before_hold);
+    assert!(
+        engine.renew_global_hold(&after_restart, &new),
+        "old cleanup cannot close replacement hold"
+    );
+    engine.update_audio_state(false, true, NoiseSuppressionMode::Off);
+    assert!(!engine.ptt_status().held && engine.ptt_status().effective_muted);
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    assert!(engine.ptt_status().effective_muted);
+    engine.configure_ptt(false, false);
+    assert!(!engine.ptt_status().effective_muted && !engine.ptt_status().manual_muted);
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_ptt_startup_and_global_gate_stop_actual_encoder_without_soundcard() {
+    let engine = LanVoxEngine::new(
+        Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16)),
+        EngineConfig::default(),
+    );
+    engine.initialize_ptt_closed();
+    engine.set_audio_dsp_options(false, false);
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    engine
+        .create_room(
+            "ptt-codec".into(),
+            NetworkMode::EasyTier,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+    engine
+        .start_voice_session(
+            &identity,
+            vec![TrustedVoicePeer {
+                peer_id: "remote".into(),
+                fingerprint: [7; 32],
+            }],
+            VoiceSessionConfig {
+                local_port: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let channels = engine.voice_audio_channels().await.unwrap();
+    let tone = || lanvox_audio::AudioFrame {
+        samples: std::array::from_fn(|n| {
+            (n as f32 * std::f32::consts::TAU * 400.0 / 48_000.0).sin() * 0.3
+        }),
+    };
+    for _ in 0..4 {
+        channels.push_capture(tone());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(engine.audio_telemetry().encoded_frames, 0);
+    engine.configure_ptt(true, true);
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    for _ in 0..3 {
+        channels.push_capture(tone());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(engine.audio_telemetry().encoded_frames, 0);
+    let binding = engine.global_ptt_binding().unwrap();
+    let hold = engine.try_begin_global_hold(&binding).unwrap();
+    timeout(Duration::from_millis(80), async {
+        while engine.audio_telemetry().encoded_frames == 0 {
+            channels.push_capture(tone());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("actual runtime encoder advances under native hold");
+    engine.end_global_hold(&hold);
+    let encoded = engine.audio_telemetry().encoded_frames;
+    for _ in 0..4 {
+        channels.push_capture(tone());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(engine.audio_telemetry().encoded_frames, encoded);
+    assert!(engine.snapshot().audio.muted);
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_ptt_stop_revokes_desktop_startup_waiting_for_session_lock() {
+    let (engine, adapter) = lifecycle_engine().await;
+    adapter.allow_media.store(true, Ordering::Release);
+    engine.configure_ptt(true, true);
+    let session_barrier = engine.session.lock().await;
+    let previous_attempt = engine.state.read().unwrap().ptt.current_attempt_for_test();
+    let startup_engine = engine.clone();
+    let startup = tokio::spawn(async move {
+        let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+        startup_engine
+            .start_voice_session(
+                &identity,
+                vec![TrustedVoicePeer {
+                    peer_id: "remote".into(),
+                    fingerprint: [7; 32],
+                }],
+                VoiceSessionConfig::default(),
+            )
+            .await
+    });
+    let pending_attempt = timeout(Duration::from_secs(2), async {
+        loop {
+            let attempt = engine.state.read().unwrap().ptt.current_attempt_for_test();
+            if attempt != previous_attempt {
+                break attempt;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup registers its attempt before waiting for session");
+    assert!(!startup.is_finished());
+    let stop_engine = engine.clone();
+    let stop = tokio::spawn(async move { stop_engine.stop_voice_session().await });
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if !engine
+                .state
+                .read()
+                .unwrap()
+                .ptt
+                .attempt_is_current(pending_attempt)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop revokes startup while both tasks wait for session");
+    assert!(!stop.is_finished());
+    drop(session_barrier);
+    assert!(
+        timeout(Duration::from_secs(3), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "startup cannot register a newer attempt after stop while taking session"
+    );
+    timeout(Duration::from_secs(3), stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(engine.global_ptt_binding().is_none());
+    assert!(engine.voice_audio_channels().await.is_none());
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_ptt_stop_revokes_desktop_constructor_attempt_before_session_lock() {
+    let (engine, adapter) = lifecycle_engine().await;
+    adapter.allow_media.store(true, Ordering::Release);
+    adapter.pause_media_bind_once.store(true, Ordering::Release);
+    engine.configure_ptt(true, true);
+    let startup_engine = engine.clone();
+    let startup = tokio::spawn(async move {
+        let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+        startup_engine
+            .start_voice_session(
+                &identity,
+                vec![TrustedVoicePeer {
+                    peer_id: "remote".into(),
+                    fingerprint: [7; 32],
+                }],
+                VoiceSessionConfig::default(),
+            )
+            .await
+    });
+    timeout(
+        Duration::from_secs(2),
+        adapter.media_bind_started.notified(),
+    )
+    .await
+    .unwrap();
+    let pending_attempt = engine.state.read().unwrap().ptt.current_attempt_for_test();
+    let stop_engine = engine.clone();
+    let stop = tokio::spawn(async move { stop_engine.stop_voice_session().await });
+    // Observe the real synchronous revocation, while the constructor still
+    // holds session. A single yield is not evidence that the stop task ran.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let current = engine
+                .state
+                .read()
+                .unwrap()
+                .ptt
+                .attempt_is_current(pending_attempt);
+            if !current {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop invalidates the exact pending attempt before acquiring session");
+    assert!(!stop.is_finished());
+    adapter.media_bind_release.notify_one();
+    assert!(
+        timeout(Duration::from_secs(3), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err(),
+        "lease=None constructor cannot install a fresh native binding after stop"
+    );
+    timeout(Duration::from_secs(3), stop)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(engine.global_ptt_binding().is_none());
+    engine.leave_room().await.unwrap();
+}

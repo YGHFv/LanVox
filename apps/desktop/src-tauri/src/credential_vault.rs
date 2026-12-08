@@ -226,10 +226,11 @@ fn allowed_window(label: &str, url: &url::Url, dev: Option<&url::Url>) -> bool {
         && !url.authority().contains('@')
 }
 
-async fn request<R: Runtime>(
-    window: tauri::WebviewWindow<R>,
-    action: Action,
-) -> Result<Reply, String> {
+/// Additional current-window check for application commands with native
+/// authority. Tauri's runtime ACL still validates the actual invoke origin.
+pub(crate) fn authorize_main_window<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), String> {
     // Tauri 2.13 rejects a remote InvokeRequest.url without an ACL before
     // dispatching custom app commands (also without an AppManifest). That
     // runtime check supplies the actual request-origin boundary; window.url()
@@ -242,6 +243,14 @@ async fn request<R: Runtime>(
     if !allowed_window(window.label(), &current, dev) {
         return Err(UNAVAILABLE.into());
     }
+    Ok(())
+}
+
+async fn request<R: Runtime>(
+    window: tauri::WebviewWindow<R>,
+    action: Action,
+) -> Result<Reply, String> {
+    authorize_main_window(&window)?;
     let sender = window.state::<VaultQueue>().0.clone();
     let (reply, response) = oneshot::channel();
     // No per-command timeout: a mobile IPC timeout cannot roll back a write.

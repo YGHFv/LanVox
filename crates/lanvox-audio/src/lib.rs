@@ -9,6 +9,8 @@ pub mod dsp;
 pub mod jitter;
 pub mod mixer;
 pub mod pipeline;
+pub mod transmit;
+pub use transmit::{AudioTransmitController, AudioTransmitGate, AudioTransmitStamp};
 
 pub use codec::{
     AudioFrame, CodecKind, EncodedAudioFrame, EncodedAudioVariants, ImaAdpcmCodec, OpusCodec,
@@ -17,7 +19,7 @@ pub use codec::{
 pub use device::{list_audio_devices, AudioDeviceInfo, AudioDeviceSelection, DeviceAudioStream};
 pub use pipeline::{
     AudioChannels, AudioControls, AudioOperationGate, AudioReceiveSource, AudioRuntime,
-    AudioTelemetry, LoopbackAudioHarness,
+    AudioTelemetry, AuthorizedEncodedAudio, LoopbackAudioHarness,
 };
 
 use serde::{Deserialize, Serialize};
