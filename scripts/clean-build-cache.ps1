@@ -6,21 +6,27 @@ $repoRoot = (Resolve-Path -LiteralPath (Split-Path $PSScriptRoot -Parent)).Path.
 if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'crates/lanvox-core/Cargo.toml'))) {
     throw 'Expected the LanVox workspace; refusing to clean another project.'
 }
+$workspaceAncestor = Get-Item -LiteralPath $repoRoot -Force
+while ($workspaceAncestor) {
+    if ($workspaceAncestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Workspace path traverses a reparse point: $($workspaceAncestor.FullName)"
+    }
+    $workspaceAncestor = $workspaceAncestor.Parent
+}
 
 # Run at a phase boundary. Never terminate builds or touch another workspace.
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
-    $running = Get-Process -Name cargo, rustc -ErrorAction SilentlyContinue
-    if ($running) { throw 'A Cargo/Rust process is running; wait for it before cleaning.' }
+    $running = Get-Process -Name cargo, rustc, go -ErrorAction SilentlyContinue
+    if ($running) { throw 'A Cargo/Rust/Go process is running; wait for it before cleaning.' }
 }
 $cargoCommand = Get-Command cargo -ErrorAction Stop
-$cachePaths = @('target', 'apps/desktop/src-tauri/target', '.packaging/build-target')
-foreach ($relative in $cachePaths) {
+function Resolve-WorkspaceCache([string] $relative) {
     $candidate = [IO.Path]::GetFullPath((Join-Path $repoRoot $relative))
     $separator = [IO.Path]::DirectorySeparatorChar
     if (-not $candidate.StartsWith($repoRoot + $separator, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Cache path escapes workspace: $candidate"
     }
-    if (-not (Test-Path -LiteralPath $candidate)) { continue }
+    if (-not (Test-Path -LiteralPath $candidate)) { return $null }
     $ancestor = Get-Item -LiteralPath $candidate -Force
     while ($ancestor.FullName -ne $repoRoot) {
         if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -29,7 +35,29 @@ foreach ($relative in $cachePaths) {
         $ancestor = $ancestor.Parent
         if (-not $ancestor) { throw 'Cache path has no workspace ancestor.' }
     }
+    return $candidate
+}
+$cachePaths = @('target', 'apps/desktop/src-tauri/target', '.packaging/build-target', '.packaging/probes/opus-native/target')
+foreach ($relative in $cachePaths) {
+    $candidate = Resolve-WorkspaceCache $relative
+    if (-not $candidate) { continue }
     Write-Host "Cleaning generated Cargo output: $candidate"
     & $cargoCommand.Source clean --manifest-path (Join-Path $repoRoot 'Cargo.toml') --target-dir $candidate
     if ($LASTEXITCODE -ne 0) { throw "Cargo clean failed: $relative" }
+}
+# Go's build cache is also reproducible; retain downloaded modules/toolchains.
+$goCache = Resolve-WorkspaceCache '.packaging/go-cache'
+if ($goCache) {
+    $goCommand = Get-Command go -ErrorAction SilentlyContinue
+    $goExecutable = if ($goCommand) { $goCommand.Source } else { Join-Path $repoRoot '.packaging/tools/go/bin/go.exe' }
+    if (-not (Test-Path -LiteralPath $goExecutable -PathType Leaf)) { throw 'Go build cache exists but no Go cleaner is available.' }
+    $previousGoCache = $env:GOCACHE
+    try {
+        $env:GOCACHE = $goCache
+        Write-Host "Cleaning generated Go output: $goCache"
+        & $goExecutable clean -cache
+        if ($LASTEXITCODE -ne 0) { throw 'Go clean failed.' }
+    } finally {
+        $env:GOCACHE = $previousGoCache
+    }
 }

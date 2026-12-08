@@ -2,6 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { credentialServerUrl, type StoredDockerCredential } from "./credentialCache";
 import { subscribeDockerEventStream, type DockerEventsHandlers } from "./dockerEvents";
+import {
+  decodeDockerHttpUtf8,
+  DockerHttpBodyError,
+  readDockerHttpBody,
+} from "./dockerHttpBody";
 import { closedPttStatus, normalizePttStatus, DEFAULT_PTT_KEY, type PttConfig, type PttStatus } from "./ptt";
 import { emptyGameAudioStatus, normalizeGameAudioStatus, normalizeLoopbackSelections, type GameAudioMode, type GameAudioStatus, type LoopbackSelections } from "./gameAudio";
 export type { DockerEventsHandlers, DockerEventsState } from "./dockerEvents";
@@ -685,6 +690,7 @@ async function dockerFetch<T>(
     body?: unknown;
     timeoutMs?: number;
     signal?: AbortSignal;
+    responseKind?: "object" | "array" | "void";
   } = {},
 ): Promise<T> {
   const baseUrl = normalizeServerBaseUrl(serverUrl);
@@ -692,59 +698,125 @@ async function dockerFetch<T>(
     throw new DockerApiError("请填写自建 Docker 服务器地址。", { code: "invalid_url" });
   }
   const controller = new AbortController();
-  const abort = () => controller.abort();
+  const deadline = performance.now() + (options.timeoutMs ?? 5000);
+  let termination: "canceled" | "timeout" | undefined;
+  let responseStatus = 0;
+  let response: Response | undefined;
+  let finished = false;
+  let rejectInterruption!: (error: DockerApiError) => void;
+  const interruption = new Promise<never>((_, reject) => { rejectInterruption = reject; });
+  void interruption.catch(() => undefined);
+  const cancellationError = (code: "canceled" | "timeout") => new DockerApiError(
+    code === "canceled" ? "账户同步已取消。" : "连接自建服务器超时，请确认服务已启动且网络可达。",
+    { code, status: responseStatus },
+  );
+  const cancelBody = (value: Response | undefined) => {
+    // A locked body belongs to readDockerHttpBody, whose signal listener owns
+    // reader.cancel(). Cleanup must never await an untrusted cancellation.
+    try { if (value?.body && !value.body.locked) void value.body.cancel().catch(() => undefined); } catch { /* preserve original error */ }
+  };
+  const terminate = (kind: "canceled" | "timeout") => {
+    if (finished || termination) return;
+    termination = kind;
+    controller.abort();
+    cancelBody(response);
+    rejectInterruption(cancellationError(kind));
+  };
+  const abort = () => terminate("canceled");
+  const checkActive = () => {
+    if (!termination && options.signal?.aborted) terminate("canceled");
+    if (!termination && performance.now() >= deadline) terminate("timeout");
+    if (termination) throw cancellationError(termination);
+  };
+  const timeout = setTimeout(() => terminate("timeout"), Math.max(0, deadline - performance.now()));
   options.signal?.addEventListener("abort", abort, { once: true });
-  if (options.signal?.aborted) abort();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 5000);
   const headers: Record<string, string> = {};
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   if (options.token) headers["Authorization"] = `Bearer ${options.token}`;
 
   try {
-    const response = await fetch(`${baseUrl}${path}`, {
+    checkActive();
+    const pendingResponse = fetch(`${baseUrl}${path}`, {
       method: options.method ?? "GET",
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
+    }).then(value => {
+      // The fetch host may ignore abort and resolve after its caller returned.
+      if (finished || termination) cancelBody(value);
+      return value;
     });
+    response = await Promise.race([pendingResponse, interruption]);
+    responseStatus = response.status;
+    checkActive();
     if (response.status === 401 || response.status === 403) {
-      // Authentication is established by status, not an arbitrarily delayed
-      // error body. Cancel it without reflecting server-provided credentials.
-      controller.abort();
-      void response.body?.cancel().catch(() => {});
       throw new DockerApiError("账户授权无效或访问被拒绝，请重新登录或检查权限。", {
         status: response.status, code: `http_${response.status}`,
       });
     }
-    if (response.status === 204) return undefined as T;
-    const text = await response.text();
-    let parsed: unknown = null;
-    if (text) {
-      try { parsed = JSON.parse(text); } catch { parsed = null; }
+    const responseKind = options.responseKind ?? "object";
+    if (response.status === 204 && responseKind === "void") return undefined as T;
+    if (response.ok && response.status !== 200 && response.status !== 201) {
+      throw new DockerApiError("服务器返回了未约定的响应状态。", { status: response.status, code: "response_invalid_status" });
     }
+    const bytes = await readDockerHttpBody(response, {
+      limit: response.ok ? 2 * 1024 * 1024 : 64 * 1024,
+      signal: controller.signal,
+      timeoutMs: Math.max(0, deadline - performance.now()),
+      abortRequest: () => controller.abort(),
+    });
+    checkActive();
+    const text = decodeDockerHttpUtf8(bytes);
+    let parsed: unknown;
+    if (text.trim()) {
+      try { parsed = JSON.parse(text); } catch {
+        throw new DockerApiError("服务器返回了无效的 JSON。", { status: response.status, code: "response_invalid_json" });
+      }
+    }
+    checkActive();
     if (!response.ok) {
       const errObj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
-      const message =
-        (typeof errObj?.message === "string" && errObj.message) ||
-        (typeof errObj?.error === "string" && errObj.error) ||
-        `服务器返回错误（HTTP ${response.status}）`;
-      const code = (typeof errObj?.code === "string" && errObj.code) || `http_${response.status}`;
+      const messageText = (typeof errObj?.message === "string" && errObj.message) ||
+        (typeof errObj?.error === "string" && errObj.error) || `服务器返回错误（HTTP ${response.status}）`;
+      const message = Array.from(messageText).slice(0, 512).join("");
+      const serverCode = typeof errObj?.code === "string" ? errObj.code : "";
+      // Server application errors may keep their existing code, but cannot
+      // masquerade as a client resource, cancellation or network classification.
+      const reserved = /^(response_|http_)/.test(serverCode) ||
+        ["canceled", "timeout", "network_error", "invalid_url", "unknown"].includes(serverCode);
+      const code = !reserved && /^[A-Za-z0-9_.-]{1,64}$/.test(serverCode) ? serverCode : `http_${response.status}`;
       throw new DockerApiError(message, { status: response.status, code });
+    }
+    if (!text.trim()) {
+      if (responseKind === "void") return undefined as T;
+      throw new DockerApiError("服务器返回了空响应。", { status: response.status, code: "response_invalid_json" });
+    }
+    if ((responseKind === "object" && (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))) ||
+        (responseKind === "array" && !Array.isArray(parsed))) {
+      throw new DockerApiError("服务器返回了错误的数据类型。", { status: response.status, code: "response_invalid_json" });
     }
     return parsed as T;
   } catch (error) {
     if (error instanceof DockerApiError) throw error;
-    const isAbort = controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
-    const canceled = options.signal?.aborted === true;
-    throw new DockerApiError(
-      canceled ? "账户同步已取消。" : isAbort
-        ? "连接自建服务器超时，请确认服务已启动且网络可达。"
-        : "无法连接到自建服务器，请检查服务是否启动、端口与 CORS 配置。",
-      { code: canceled ? "canceled" : isAbort ? "timeout" : "network_error", isNetworkError: !canceled },
-    );
+    if (error instanceof DockerHttpBodyError) {
+      // Headers already identified a real server response. Even a transport
+      // failure while reading it must not switch this operation to demo data.
+      if (termination && ["canceled", "timeout", "response_read_failed"].includes(error.kind)) throw cancellationError(termination);
+      throw new DockerApiError(
+        error.kind === "canceled" ? "账户同步已取消。" : error.kind === "timeout" ? "连接自建服务器超时，请确认服务已启动且网络可达。" : "服务器响应无效或超出本地资源限制。",
+        { status: responseStatus, code: error.kind },
+      );
+    }
+    if (termination) throw cancellationError(termination);
+    throw new DockerApiError("无法连接到自建服务器，请检查服务是否启动、端口与 CORS 配置。", {
+      status: responseStatus, code: "network_error", isNetworkError: true,
+    });
   } finally {
+    finished = true;
     clearTimeout(timeout);
     options.signal?.removeEventListener("abort", abort);
+    controller.abort();
+    cancelBody(response);
   }
 }
 
@@ -880,6 +952,7 @@ export const lanvoxApi = {
         method: "POST",
         body: payload,
         timeoutMs: 4500,
+        responseKind: "object",
       });
       return {
         ...session,
@@ -907,6 +980,7 @@ export const lanvoxApi = {
       token,
       signal,
       timeoutMs: 4500,
+      responseKind: "object",
     });
     return {
       ...session,
@@ -922,6 +996,7 @@ export const lanvoxApi = {
       token,
       signal,
       timeoutMs: 4500,
+      responseKind: "array",
     });
   },
 
@@ -939,6 +1014,7 @@ export const lanvoxApi = {
         maxMembers: options.maxMembers ?? (options.mode === "docker" ? 24 : 12),
       },
       timeoutMs: 5000,
+      responseKind: "object",
     });
   },
 
@@ -947,6 +1023,7 @@ export const lanvoxApi = {
       method: "DELETE",
       token,
       timeoutMs: 5000,
+      responseKind: "void",
     });
   },
 
@@ -961,6 +1038,7 @@ export const lanvoxApi = {
       token,
       body: { online },
       timeoutMs: 4500,
+      responseKind: "object",
     });
   },
 
@@ -975,6 +1053,7 @@ export const lanvoxApi = {
       token,
       body: { username },
       timeoutMs: 5000,
+      responseKind: "object",
     });
   },
 
@@ -991,6 +1070,7 @@ export const lanvoxApi = {
         method: "DELETE",
         token,
         timeoutMs: 5000,
+        responseKind: "object",
       },
     );
   },
@@ -1000,6 +1080,7 @@ export const lanvoxApi = {
       method: "POST",
       token,
       timeoutMs: 3000,
+      responseKind: "void",
     });
   },
 
@@ -1010,6 +1091,7 @@ export const lanvoxApi = {
       token,
       body: { displayName },
       timeoutMs: 4500,
+      responseKind: "object",
     });
     return {
       ...session,
@@ -1033,6 +1115,7 @@ export const lanvoxApi = {
         token,
         signal,
         timeoutMs: 4500,
+        responseKind: "object",
       },
     );
   },
@@ -1052,6 +1135,7 @@ export const lanvoxApi = {
         token,
         body: { peerId, payload },
         timeoutMs: 4500,
+        responseKind: "object",
       },
     );
   },
@@ -1070,6 +1154,7 @@ export const lanvoxApi = {
         token,
         signal,
         timeoutMs: 4500,
+        responseKind: "object",
       },
     );
   },
@@ -1090,6 +1175,7 @@ export const lanvoxApi = {
         token,
         body: { peerId, ipv6Urls, relayCapable },
         timeoutMs: 4500,
+        responseKind: "object",
       },
     );
   },
@@ -1106,6 +1192,7 @@ export const lanvoxApi = {
         method: "DELETE",
         token,
         timeoutMs: 4500,
+        responseKind: "object",
       },
     );
   },

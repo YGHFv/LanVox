@@ -59,14 +59,14 @@ stop 先撤发送许可和捕获 gate，再请求 owner 释放事件 token、ses
 - 在明确选定的测试窗口上验证实际 WGC 像素、遮挡、移动、跨屏、缩放/resize、最小化、关闭、身份变化、取消和替换；记录源后端、线程/句柄、工作集和真实清理确认。
 - 验证多屏 DPI、HDR/SDR、双 GPU、受保护内容、游戏、锁屏/休眠/恢复及驱动设备丢失。当前 BGRA8 软件路径不保证 HDR 色彩，不做 HDR→SDR tone map。
 - 分段实施 GPU 缩放、NVENC/AMF/QSV、硬件解码与 D3D/wgpu 显示；60/120 FPS、端到端低于 50ms 和游戏资源占用均需真实测量。
-- 阶段 17 已接入进程 loopback、独立 GameAudio 与显式授权代码，仍为 WIP；根全量、Tauri 常规测试和严格 lint、两个兼容 feature 组合、Android ARM64 Rust check 以及 manager 到真实 QUIC peer 的本机端到端均有通过证据。manager 用例包含合成视频帧，不证明真实 WGC；receiver PCM 不证明物理扬声器输出。Android codec 链接与设备验收待完成；不能把 OS 资格标志写成正在录音。AEC 与真实 DeepFilterNet3 仍未实现，详见 [GAME-AUDIO.md](GAME-AUDIO.md)。
+- 阶段 17 源码与自动化门槛已收口并归档推送，远端 `main` SHA 为 `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba`；CI `48137988577` 的 Windows、Android signed APK/AAB、Docker 三个 job 均成功。manager 用例包含合成视频帧，不证明真实 WGC；receiver PCM 不证明物理扬声器输出。Android codec 已链接，但设备解码与实际输出仍待验证，不能把 OS 资格标志写成正在录音。AEC 与真实 DeepFilterNet3 仍未实现，详见 [GAME-AUDIO.md](GAME-AUDIO.md)。
 
-## 阶段 17 伴音联动（WIP）
+## 阶段 17 伴音联动（源码与自动化门槛已收口）
 
-伴音授权绑定实际语音实例、原生共享绑定和原始进程身份。严格窗口要求使用实际 WGC owner 的 HWND/PID/线程/创建时间身份与进程 pin 匹配，不能在列应用时重新解析已复用的 HWND，也不能把 opaque 显示 ID 当许可。该跨模块接线仍随 Tauri 集成审查；同进程/线程内 HWND ABA 的公开 API 边界继续适用，不能声称永久窗口身份。
+伴音授权绑定实际语音实例、原生共享绑定和原始进程身份。严格窗口要求使用实际 WGC owner 的 HWND/PID/线程/创建时间身份与进程 pin 匹配，不能在列应用时重新解析已复用的 HWND，也不能把 opaque 显示 ID 当许可。同进程/线程内 HWND ABA 的公开 API 边界继续适用，不能声称永久窗口身份。
 
 WGC source root 下视频尺寸代与伴音使用不同 fresh child；resize/suspend/replace 撤旧伴音，首版要求用户显式重启。首次启用需要实际 PCM 编码与新视频 IDR，在精确 predecessor 共享替换事务中发布 `has_game_audio=true`；提交前取消只撤匹配 pending source/fence，原 `has_game_audio=false` 视频继续。提交后停止先撤伴音许可，再以新 IDR 发布 false，转换失败关闭精确共享。过期检查与当前精确 lease 的关闭在同一 publication 锁事务内完成，不能由旧取消或旧 deadline 关闭后继共享。`can_retry` 还要求当前 publication ready、manager 未关闭及实际清理/worker 结束，不能只依赖 cleanup 标志。显示器保留兼容视频路径，伴音显式选择应用或排除 LanVox 树，不自动捕获整个默认输出端点。
 
 系统锁屏、挂起及输入桌面不可用通过现有 PTT owner 的独立生命周期 observer 撤伴音；无需启用全局热键，不另建隐藏窗口。普通 PTT、麦克风静音和 deafen 不撤伴音上行，实际 voice 停止另行撤权。恢复仅恢复可用 gate，不恢复旧授权。任务自有 L400/R800 include 音源已验证真实 PCM 和 exact stop/join；该证据不验证真实 WGC 窗口、exclude 普通桌面或 Windows→Android 端到端。
 
-Stage17 当前集中证据：根全量 **503 pass/6 ignored**（Core 126、Audio 93、Video 104）及根严格 lint通过；无默认 feature Audio 73/Core 115；game-only Audio **81 pass/3 ignored**、Core **123 pass**，见 `stage17-game-only-final.log`；voice-only Audio **85 pass/3 ignored**、Core **118 pass**，见 `stage17-voice-only.log`。前端 **124 项及生产构建**通过，Tauri 常规 **75 pass/4 ignored**，native COM/FTM 与任务自有 include 各 **1 pass**，Tauri 严格 lint及 Android ARM64 Rust check 通过。manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；保留原四帧声学门槛，四组 L400/R800 判定通过，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。此前立即查询 peer 视频得到 `None` 是 fixture 未等待实际解码进展；旧失败日志保留。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。Android codec 链接及外部设备验收仍待完成；Stage17 在源码归档和普通推送前继续 WIP。音画共同 clock/统一调度独立后续实施，当前未实现。完整日志索引见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。
+Stage17 当前集中证据：根全量 **503 pass/6 ignored**（Core 126、Audio 93、Video 104）及根严格 lint通过；无默认 feature Audio 73/Core 115；game-only Audio **81 pass/3 ignored**、Core **123 pass**，见 `stage17-game-only-final.log`；voice-only Audio **85 pass/3 ignored**、Core **118 pass**，见 `stage17-voice-only.log`。前端 **124 项及生产构建**通过，Tauri 常规 **75 pass/4 ignored**，native COM/FTM 与任务自有 include 各 **1 pass**，Tauri 严格 lint及 Android ARM64 Rust check 通过。manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；记录 L400、L800、R400、R800 四个频率能量值；至少四帧同时满足 L400>10、R800>10、L400>4×L800、R800>4×R400，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。Android codec 已链接并纳入 CI，但设备验收仍待完成；源码及门槛已归档推送。音画共同 clock/统一调度独立后续实施，当前未实现。完整日志索引见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。

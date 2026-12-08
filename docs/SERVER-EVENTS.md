@@ -25,3 +25,6 @@ WebView 缺少响应流 reader 或 TextDecoder 时，客户端先关闭流请求
 阶段日志和归档见 [实施台账](IMPLEMENTATION-PLAN.md)。真实 HTTP fixture 验证 Bearer、CORS、拒绝 query、事件顺序、注销与过期；浏览器使用实际 Node HTTP 分块流验证读取、重连查询、退出关流、拒绝重定向、超限取消和无 reader 降级。解析器与状态同步另有确定性回归。
 
 本阶段移除客户端生成的 SSE URL token。bearer 仍存在 JS 内存，完整原生网络代理尚未实现；服务端不能清除外部代理历史日志。浏览器测试不能代替 Windows WebView2 或 Android 发行包的网络、后台与生命周期验收。没有安装或操作用户手机。
+
+
+同步 HTTP 的资源边界在阶段 18 接入：成功 JSON 2 MiB、错误 body 64 KiB，fetch 与读取共用原期限，严格 UTF-8/JSON、迟到响应取消并保持 store 提交屏障。此变更不重写 SSE 解析或 streamless polling：polling 仍不消费房间 body，其后有界同步刷新负责取得完整数据。最终门槛见 [实施台账](IMPLEMENTATION-PLAN.md)。

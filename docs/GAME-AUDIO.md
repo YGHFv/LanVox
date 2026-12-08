@@ -1,6 +1,6 @@
 # 共享伴音：进程 loopback 与独立 GameAudio
 
-2026-12-09，Stage17 **WIP**。Windows 原生采集、独立媒体协议、接收输出及显式客户端授权已接入；根全量/严格 lint、前端、Tauri 常规测试与严格 lint、feature 隔离、本机 manager E2E 以及 Android ARM64 Rust check 已取得通过证据，Android codec 链接、归档及源码推送仍待收口，不能把本阶段写为已验收。本文描述当前实现契约与验证边界。
+2026-12-09，Stage17 源码与自动化门槛已收口并归档推送：远端 `main` SHA `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba`，CI run `48137988577` 的 Windows、Android signed APK/AAB、Docker 三个 job 均成功；CI 证据保存在 `.packaging/archives/20261209-stage17-game-audio/ci-final.json`。本文描述实现契约和验证边界。真实 WGC 伴音绑定、Windows/Android 设备上的实际捕获与物理输出、系统事件设备矩阵以及音画同步仍待独立验证，不以源码或 CI 成功代替。
 
 ## 用户授权与平台边界
 
@@ -9,7 +9,7 @@
 - `include_process_tree`：指定应用及其子进程，使用原生固定进程句柄与创建时间，不接受 JS PID。严格窗口的选择需与实际 WGC owner 的窗口进程身份精确关联；Monitor 视频允许单独选择应用。
 - `exclude_lanvox_tree`：排除固定 LanVox 进程树的宽域模式，可能包含通知及其他应用的声音；必须显式选择，无默认 endpoint fallback，也不承诺消除全部物理回声。
 
-仅原生 Windows 提供发送采集；浏览器不伪造伴音采集或播放。Android 不发送进程 loopback，已有 codec 接收适配仍待链接和外部端到端验证。专用 process-loopback 文档最低 Windows build **20348**，不是 20H1/build19041；通用 `ActivateAudioInterfaceAsync` 正文另有 20438 表述差异。OS 资格不证明 factory、激活、格式或真实 PCM 成功，最终以实际原生结果为准。
+仅原生 Windows 提供发送采集；浏览器不伪造伴音采集或播放。Android 不发送进程 loopback；接收 codec 已链接并纳入 signed APK/AAB CI 构建，但尚未在 Android 设备上验证解码与实际物理输出，不承诺真机可听。专用 process-loopback 文档最低 Windows build **20348**，不是 20H1/build19041；通用 `ActivateAudioInterfaceAsync` 正文另有 20438 表述差异。OS 资格不证明 factory、激活、格式或真实 PCM 成功，最终以实际原生结果为准。
 
 ## 媒体与许可
 
@@ -66,9 +66,9 @@ PTT 和麦克风 manual mute 只控制人声；实际 voice 停止或重建会�
 
 - 根工作区全量 **503 pass / 6 ignored**，含 Audio **93 pass / 3 ignored**、Core **126 pass**、Video **104 pass / 3 ignored**；根严格 lint 最终通过。日志为 `stage17-workspace-final.log`、`stage17-workspace-clippy-final.log`。旧 tone RMS 用实际播放进展收敛后已随全量复验，保留原声学阈值。
 - 无默认 feature：Audio **73 pass/3 ignored**、Core **115 pass**，见 `stage17-no-features.log`；旧测试 import 的两项 unused 警告已按 cfg 修正。game-only Audio **81 pass/3 ignored**、Core **123 pass**，见 `stage17-game-only-final.log`；voice-only Audio **85 pass/3 ignored**、Core **118 pass**，见 `stage17-voice-only.log`。
-- native COM/FTM **1 pass**；任务自有音源 include **1 pass**，验证 L400/R800 左右声道实际捕获与 exact stop/join，未采普通用户桌面。
+- native COM/FTM **1 pass**；任务自有音源 include **1 pass**，验证左声道 400 Hz（L400）、右声道 800 Hz（R800）实际捕获与 exact stop/join，未采普通用户桌面。
 - Frontend 生产构建和 **124 项 Playwright** 通过，见 `stage17-frontend-build-final.log`、`stage17-frontend-final.log`；IPC mock 不证明原生采集闭环。
-- Tauri 常规测试 **75 pass/4 ignored**，见 `stage17-tauri-final-retry.log`；严格 lint 已通过，见 `stage17-tauri-clippy-final-retry.log`。manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；保留原四帧声学门槛，四组 L400/L800/R400/R800 判定通过，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。此前立即查询 peer 视频得到 `None` 是 fixture 未等待实际解码进展；旧失败日志保留。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。日志为 `manager-e53e4f6b11194411814d14fe86b8453f/manager.log`。
-- Tauri 严格 lint和 Android ARM64 Rust check 已通过；Android codec 链接及外部设备验收仍待完成。Stage17 在源码归档和普通推送前继续 WIP。音画共同 clock/统一调度独立后续实施，当前未实现。 Windows→Windows/Android 实际设备输出、exclude 普通环境范围、真实 WGC 伴音绑定、系统事件与设备矩阵仍待验收。
+- Tauri 常规测试 **75 pass/4 ignored**，见 `stage17-tauri-final-retry.log`；严格 lint 已通过，见 `stage17-tauri-clippy-final-retry.log`。manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；记录 L400、L800、R400、R800 四个频率能量值；至少四帧同时满足 L400>10、R800>10、L400>4×L800、R800>4×R400，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。此前立即查询 peer 视频得到 `None` 是 fixture 未等待实际解码进展；旧失败日志保留。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。日志为 `manager-e53e4f6b11194411814d14fe86b8453f/manager.log`。
+- Tauri 严格 lint、Android ARM64 Rust check、Android codec 链接与 signed APK/AAB 构建均通过。Stage17 已归档并推送；Windows/Android 实际设备输出、exclude 普通环境范围、真实 WGC 伴音绑定、系统事件与设备矩阵仍待验收。音画共同 clock/统一调度独立后续实施，当前未实现。
 
-完整分段状态见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)，窗口权限和 Stage16 历史见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。本阶段必须补齐集中门槛和外部证据后才能标记完成。
+源码与必要日志已归档至 `.packaging/archives/20261209-stage17-game-audio/`；远端 SHA 与 CI 三 job 证据见 `push.json` 和 `ci-final.json`。完整分段状态见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)，窗口权限和 Stage16 历史见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。源码和自动化门槛已完成，外部设备验收仍未完成。
