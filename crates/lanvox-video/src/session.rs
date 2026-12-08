@@ -245,6 +245,8 @@ pub struct ScreenSharePipeline {
     require_capture_stamp: bool,
     outbound_stamp: Option<CaptureStamp>,
     preview_stamp: Option<CaptureStamp>,
+    capture_observation: Option<crate::capture_timing::CaptureTiming>,
+    capture_observation_stamp: Option<CaptureStamp>,
     encoded_stamp: Option<CaptureStamp>,
     encode_max_width: u32,
     encode_max_height: u32,
@@ -324,6 +326,8 @@ impl ScreenSharePipeline {
             require_capture_stamp: false,
             outbound_stamp: None,
             preview_stamp: None,
+            capture_observation: None,
+            capture_observation_stamp: None,
             encoded_stamp: None,
             encode_max_width: u32::from(config.width),
             encode_max_height: u32::from(config.height),
@@ -339,11 +343,13 @@ impl ScreenSharePipeline {
     }
 
     pub fn set_source(&mut self, source: &CaptureSourceDescriptor) {
+        self.clear_capture_observation();
         self.telemetry.source_id = Some(source.id.clone());
         self.telemetry.source_title = Some(source.title.clone());
     }
 
     pub fn set_capture_gate(&mut self, gate: CaptureGate, require_stamp: bool) {
+        self.clear_capture_observation();
         self.capture_gate = Some(gate);
         self.require_capture_stamp = require_stamp;
         self.preview = None;
@@ -353,6 +359,7 @@ impl ScreenSharePipeline {
     }
 
     pub fn set_capture_identity(&mut self, backend: &str, generation: String) {
+        self.clear_capture_observation();
         self.telemetry.capture_backend = backend.into();
         self.telemetry.source_generation = Some(generation);
     }
@@ -400,6 +407,7 @@ impl ScreenSharePipeline {
 
     pub fn start(&mut self) {
         if !self.telemetry.active {
+            self.clear_capture_observation();
             self.telemetry.active = true;
             // This FPS was validated at construction, so resetting cannot fail.
             let _ = self.pacer.set_target_fps(self.telemetry.target_fps);
@@ -410,6 +418,7 @@ impl ScreenSharePipeline {
     }
 
     pub fn stop(&mut self) {
+        self.clear_capture_observation();
         self.telemetry.active = false;
         self.last_network_observation = None;
         self.last_network_update = None;
@@ -428,6 +437,21 @@ impl ScreenSharePipeline {
 
     pub fn clear_error(&mut self) {
         self.telemetry.last_error = None;
+    }
+
+    fn clear_capture_observation(&mut self) {
+        self.capture_observation = None;
+        self.capture_observation_stamp = None;
+    }
+
+    /// Last validly acquired sample's local clock observations, including
+    /// encoder-skipped frames. This is neither an outbound publication receipt
+    /// nor an A/V synchronization metric. Retired epochs disappear immediately.
+    pub fn latest_capture_observation(&self) -> Option<crate::capture_timing::CaptureTiming> {
+        if !self.telemetry.active || !self.stamp_valid(self.capture_observation_stamp.as_ref()) {
+            return None;
+        }
+        self.capture_observation
     }
 
     /// A borrowed snapshot avoids a full-frame copy for each telemetry/UI poll.
@@ -739,6 +763,8 @@ impl ScreenSharePipeline {
             }
             let mut frame = sample.frame;
             frame.validate()?;
+            self.capture_observation = sample.timing;
+            self.capture_observation_stamp = sample.stamp.clone();
             if frame.width > self.encode_max_width || frame.height > self.encode_max_height {
                 frame = resize_rgba_to_fit(&frame, self.encode_max_width, self.encode_max_height)?;
             }

@@ -9,7 +9,9 @@ use std::ptr::{self, NonNull};
 use std::time::Instant;
 
 use super::{fit_dimensions, rgba_len, CapturedFrame, FrameCapturer};
+use crate::capture_timing::{qpc_now_100ns, CaptureTimeOrigin, CaptureTimingTracker};
 use crate::{capture::monitor_capture_bounds, CaptureSource, VideoError};
+use crate::{CapturePoll, CaptureSample};
 
 type Handle = *mut c_void;
 
@@ -369,6 +371,7 @@ pub struct WindowsFrameCapturer {
     max_height: u32,
     started: Instant,
     cached: Option<CachedSurface>,
+    timing: CaptureTimingTracker,
 }
 
 impl WindowsFrameCapturer {
@@ -381,6 +384,7 @@ impl WindowsFrameCapturer {
             max_height,
             started: Instant::now(),
             cached: None,
+            timing: CaptureTimingTracker::default(),
         })
     }
 
@@ -398,19 +402,20 @@ impl WindowsFrameCapturer {
             // Release the old allocation BEFORE allocating the replacement. Both
             // peak memory and failure paths therefore retain at most one surface.
             self.cached = None;
+            self.timing.reset();
             self.cached = Some(CachedSurface::new(source, width, height)?);
         }
         Ok(self.cached.as_ref().expect("surface was initialized"))
     }
 
-    fn capture_frame_inner(&mut self) -> Result<CapturedFrame, VideoError> {
+    fn capture_frame_inner(&mut self) -> Result<CaptureSample, VideoError> {
         let source = source_geometry(&self.source)?;
         let (width, height) =
             fit_dimensions(source.width, source.height, self.max_width, self.max_height)?;
         let source_dc = SourceDc::acquire(source.window)?;
         let started = self.started;
         let surface = self.ensure_surface(&source_dc, width, height)?;
-        let _selection = SelectedBitmap::new(&surface.dc, &surface.dib)?;
+        let selection = SelectedBitmap::new(&surface.dc, &surface.dib)?;
         const COPY: u32 = 0x00CC0020 | 0x40000000; // SRCCOPY | CAPTUREBLT
         let copied = if (width, height) == (source.width, source.height) {
             // SAFETY: Both DCs and their selected surfaces are live; all extents
@@ -459,20 +464,42 @@ impl WindowsFrameCapturer {
         if unsafe { GdiFlush() } == 0 {
             return Err(capture_error("GdiFlush"));
         }
+        let acquired_qpc_100ns = qpc_now_100ns();
         let timestamp_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        CapturedFrame::new(width, height, timestamp_us, surface.dib.copy_rgba())
+        let frame = CapturedFrame::new(width, height, timestamp_us, surface.dib.copy_rgba())?;
+        let ready_qpc_100ns = qpc_now_100ns();
+        drop(selection);
+        Ok(CaptureSample {
+            frame,
+            stamp: None,
+            timing: Some(self.timing.observe(
+                CaptureTimeOrigin::GdiAcquisition,
+                None,
+                acquired_qpc_100ns,
+                ready_qpc_100ns,
+            )),
+        })
     }
-}
 
-impl FrameCapturer for WindowsFrameCapturer {
-    fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+    pub(super) fn capture_sample(&mut self) -> Result<CaptureSample, VideoError> {
         let result = self.capture_frame_inner();
         if result.is_err() {
             // The inner call's selection/source guards have already unwound.
             // Invalidate even on geometry/GetDC errors, not just blit failures.
             self.cached = None;
+            self.timing.reset();
         }
         result
+    }
+}
+
+impl FrameCapturer for WindowsFrameCapturer {
+    fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+        self.capture_sample().map(|sample| sample.frame)
+    }
+
+    fn poll_capture(&mut self) -> Result<CapturePoll, VideoError> {
+        self.capture_sample().map(CapturePoll::Ready)
     }
 }
 
@@ -518,6 +545,7 @@ mod tests {
             max_height: 360,
             started: Instant::now(),
             cached: None,
+            timing: CaptureTimingTracker::default(),
         }
     }
 

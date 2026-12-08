@@ -111,6 +111,7 @@ impl FrameCapturer for SyntheticStampedCapture {
         Ok(CapturePoll::Ready(CaptureSample {
             frame,
             stamp: Some(stamp),
+            timing: None,
         }))
     }
 }

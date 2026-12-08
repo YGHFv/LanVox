@@ -276,7 +276,11 @@ impl lanvox_video::FrameCapturer for PausedSyntheticVideo {
         }
         self.first = false;
         self.capture_frame().map(|frame| {
-            lanvox_video::CapturePoll::Ready(lanvox_video::CaptureSample { frame, stamp: None })
+            lanvox_video::CapturePoll::Ready(lanvox_video::CaptureSample {
+                frame,
+                stamp: None,
+                timing: None,
+            })
         })
     }
 }

@@ -451,6 +451,7 @@ pub fn prepare_wgc_capture(
 #[cfg(windows)]
 mod native {
     use super::*;
+    use crate::capture_timing::{qpc_now_100ns, CaptureTimeOrigin, CaptureTimingTracker};
     use crate::CapturedFrame;
     use windows::core::{factory, IInspectable, Interface};
     use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
@@ -939,6 +940,8 @@ mod native {
                 .StartCapture()
                 .map_err(native_failure)?;
             let started = Instant::now();
+            let mut timing = CaptureTimingTracker::default();
+            let mut timing_epoch = None;
             while shared.gate.terminal_reason().is_none() {
                 if !pin.validate() {
                     return Err(VideoError::CaptureTerminated(
@@ -952,7 +955,16 @@ mod native {
                     shared.wait();
                     continue;
                 };
+                let acquired_qpc_100ns = qpc_now_100ns();
                 let frame = Frame(acquired);
+                // SystemRelativeTime is already QPC expressed in 100ns units,
+                // not raw performance-counter ticks. Observation failure must
+                // never interrupt an otherwise valid capture.
+                let source_qpc_100ns = frame
+                    .0
+                    .SystemRelativeTime()
+                    .ok()
+                    .and_then(|time| u64::try_from(time.Duration).ok());
                 let content = frame.0.ContentSize().map_err(native_failure)?;
                 let Some(size) = content_size(content.Width, content.Height, options)? else {
                     control.begin_resize();
@@ -990,16 +1002,28 @@ mod native {
                 }
                 let timestamp_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 let sampled = resources.readback(&frame.0, options, timestamp_us, &stamp)?;
+                let ready_qpc_100ns = qpc_now_100ns();
                 drop(frame);
                 if !shared.gate.is_current(&stamp) {
                     continue;
                 }
                 if let Some(frame) = sampled {
+                    if timing_epoch.as_ref() != Some(&stamp) {
+                        timing.reset();
+                        timing_epoch = Some(stamp.clone());
+                    }
+                    let observed = timing.observe(
+                        CaptureTimeOrigin::WgcCompositor,
+                        source_qpc_100ns,
+                        acquired_qpc_100ns,
+                        ready_qpc_100ns,
+                    );
                     let mut latest = shared.latest.lock().unwrap_or_else(|e| e.into_inner());
                     if shared.gate.is_current(&stamp) {
                         *latest = Some(CaptureSample {
                             frame,
                             stamp: Some(stamp),
+                            timing: Some(observed),
                         });
                     }
                 }
@@ -1245,12 +1269,21 @@ mod policy_tests {
         let sample = || CaptureSample {
             frame: crate::CapturedFrame::new(1, 1, 7, vec![1, 2, 3, 255]).unwrap(),
             stamp: Some(stamp.clone()),
+            timing: Some(crate::capture_timing::CaptureTiming {
+                origin: crate::capture_timing::CaptureTimeOrigin::WgcCompositor,
+                quality: crate::capture_timing::CaptureTimeQuality::Native,
+                source_qpc_100ns: Some(100),
+                acquired_qpc_100ns: Some(110),
+                ready_qpc_100ns: Some(120),
+            }),
         };
         *shared.latest.lock().unwrap() = Some(sample());
-        assert!(matches!(
-            proxy.poll_capture().unwrap(),
-            CapturePoll::Ready(_)
-        ));
+        let CapturePoll::Ready(observed) = proxy.poll_capture().unwrap() else {
+            panic!("latest sample must be available");
+        };
+        assert_eq!(observed.frame.timestamp_us, 7);
+        assert_eq!(observed.stamp.as_ref(), Some(&stamp));
+        assert_eq!(observed.timing, sample().timing);
         assert!(matches!(
             proxy.poll_capture().unwrap(),
             CapturePoll::Pending

@@ -8,6 +8,7 @@ pub mod capture_gate;
 #[cfg(feature = "capture-test-support")]
 #[doc(hidden)]
 pub mod capture_test_support;
+pub mod capture_timing;
 pub mod codec;
 pub mod frame_capture;
 pub mod frame_capture_wgc;

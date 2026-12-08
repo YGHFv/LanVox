@@ -70,3 +70,11 @@ WGC source root 下视频尺寸代与伴音使用不同 fresh child；resize/sus
 系统锁屏、挂起及输入桌面不可用通过现有 PTT owner 的独立生命周期 observer 撤伴音；无需启用全局热键，不另建隐藏窗口。普通 PTT、麦克风静音和 deafen 不撤伴音上行，实际 voice 停止另行撤权。恢复仅恢复可用 gate，不恢复旧授权。任务自有 L400/R800 include 音源已验证真实 PCM 和 exact stop/join；该证据不验证真实 WGC 窗口、exclude 普通桌面或 Windows→Android 端到端。
 
 Stage17 当前集中证据：根全量 **503 pass/6 ignored**（Core 126、Audio 93、Video 104）及根严格 lint通过；无默认 feature Audio 73/Core 115；game-only Audio **81 pass/3 ignored**、Core **123 pass**，见 `stage17-game-only-final.log`；voice-only Audio **85 pass/3 ignored**、Core **118 pass**，见 `stage17-voice-only.log`。前端 **124 项及生产构建**通过，Tauri 常规 **75 pass/4 ignored**，native COM/FTM 与任务自有 include 各 **1 pass**，Tauri 严格 lint及 Android ARM64 Rust check 通过。manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；记录 L400、L800、R400、R800 四个频率能量值；至少四帧同时满足 L400>10、R800>10、L400>4×L800、R800>4×R400，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。Android codec 已链接并纳入 CI，但设备验收仍待完成；源码及门槛已归档推送。音画共同 clock/统一调度独立后续实施，当前未实现。完整日志索引见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。
+
+## 采集时间观测（Stage19A）
+
+每个原始 CaptureSample 可携带独立的 source/acquired/ready 观测，与原 stamp 一同通过 latest 槽。WGC source 是 compositor 帧时间（SystemRelativeTime 已为100ns）；DXGI source 是按 QPC frequency 换算的 LastPresentTime；GDI 没有原生源时间，只记录 GdiFlush 后取得与 CPU 拷贝完成。全部为本机时钟，原始字段不进入 IPC 或媒体协议。
+
+DXGI 重复图像保留原 source 并标 ReusedImage，不能因 legacy timestamp_us 更新而声称新源帧。异常源时间不会沿复用链重新变为可信；新有效 native 时间才可恢复。时钟倒退/缺失只影响测量质量，不改变捕获权限、时间戳或发送节奏。pipeline 的只读 getter 随 source/尺寸 stamp 退休立即隐藏旧观测；源/identity/gate 替换和 stop/start 清理最新值。
+
+取得帧后处理区间和源图像年龄是不同测量，均不等于真实屏幕到屏幕延迟或音画同步。当前原生 viewer 是 GDI StretchDIBits CPU 绘制；绘制成功计数不证明 DWM 或显示器呈现完成。集中验证结果统一见 IMPLEMENTATION-PLAN.md；真实 WGC/DXGI 时间关系与跨设备同步仍需独立测量。

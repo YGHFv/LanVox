@@ -101,6 +101,8 @@ pub struct CaptureControl {
 pub struct CaptureSample {
     pub frame: CapturedFrame,
     pub stamp: Option<CaptureStamp>,
+    /// Observations from this exact acquisition; never a replacement stamp.
+    pub timing: Option<crate::capture_timing::CaptureTiming>,
 }
 pub enum CapturePoll {
     Pending,

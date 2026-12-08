@@ -50,8 +50,13 @@ pub trait FrameCapturer: Send {
     fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError>;
 
     fn poll_capture(&mut self) -> Result<crate::CapturePoll, VideoError> {
-        self.capture_frame()
-            .map(|frame| crate::CapturePoll::Ready(crate::CaptureSample { frame, stamp: None }))
+        self.capture_frame().map(|frame| {
+            crate::CapturePoll::Ready(crate::CaptureSample {
+                frame,
+                stamp: None,
+                timing: None,
+            })
+        })
     }
 }
 

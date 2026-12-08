@@ -15,6 +15,11 @@ use windows::{
 };
 
 use super::{fit_dimensions, rgba_len, CapturedFrame, FrameCapturer};
+use crate::capture_timing::{
+    qpc_frequency, qpc_now_100ns, raw_qpc_to_100ns, CaptureTimeOrigin, CaptureTimeQuality,
+    CaptureTiming, CaptureTimingTracker,
+};
+use crate::{CapturePoll, CaptureSample};
 use crate::{CaptureSource, VideoError};
 
 pub struct WindowsFrameCapturer {
@@ -49,10 +54,7 @@ impl WindowsFrameCapturer {
             max_height,
         })
     }
-}
-
-impl FrameCapturer for WindowsFrameCapturer {
-    fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+    fn capture_sample(&mut self) -> Result<CaptureSample, VideoError> {
         if self.desktop.is_none() && Instant::now() >= self.retry_at {
             self.retry_at = Instant::now() + Duration::from_secs(5);
             match Desktop::for_source(&self.source) {
@@ -73,9 +75,19 @@ impl FrameCapturer for WindowsFrameCapturer {
                 }
             }
         }
-        let mut frame = self.fallback.capture_frame()?;
-        frame.timestamp_us = timestamp;
-        Ok(frame)
+        let mut sample = self.fallback.capture_sample()?;
+        sample.frame.timestamp_us = timestamp;
+        Ok(sample)
+    }
+}
+
+impl FrameCapturer for WindowsFrameCapturer {
+    fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+        self.capture_sample().map(|sample| sample.frame)
+    }
+
+    fn poll_capture(&mut self) -> Result<CapturePoll, VideoError> {
+        self.capture_sample().map(CapturePoll::Ready)
     }
 }
 
@@ -87,6 +99,9 @@ struct Desktop {
     size: (u32, u32),
     previous: Option<CapturedFrame>,
     previous_region: Option<Region>,
+    previous_timing: Option<CaptureTiming>,
+    timing: CaptureTimingTracker,
+    qpc_frequency: Option<i64>,
     bounds: RECT,
 }
 
@@ -96,6 +111,35 @@ struct Region {
     y: u32,
     width: u32,
     height: u32,
+}
+
+fn reused_timing(
+    tracker: &mut CaptureTimingTracker,
+    previous: Option<CaptureTiming>,
+    acquired_qpc_100ns: Option<u64>,
+    ready_qpc_100ns: Option<u64>,
+) -> CaptureTiming {
+    // Never rehabilitate a rejected source clock merely by cloning its image.
+    // A fresh nonzero LastPresentTime must establish native quality again.
+    let source = previous
+        .filter(|timing| {
+            timing.origin == CaptureTimeOrigin::DxgiDesktopUpdate
+                && matches!(
+                    timing.quality,
+                    CaptureTimeQuality::Native | CaptureTimeQuality::ReusedImage
+                )
+        })
+        .and_then(|timing| timing.source_qpc_100ns);
+    let mut timing = tracker.observe(
+        CaptureTimeOrigin::DxgiDesktopUpdate,
+        source,
+        acquired_qpc_100ns,
+        ready_qpc_100ns,
+    );
+    if timing.quality == CaptureTimeQuality::Native {
+        timing.quality = CaptureTimeQuality::ReusedImage;
+    }
+    timing
 }
 
 fn window_bounds(hwnd: u64) -> Result<RECT, VideoError> {
@@ -210,6 +254,9 @@ impl Desktop {
                 size: (0, 0),
                 previous: None,
                 previous_region: None,
+                previous_timing: None,
+                timing: CaptureTimingTracker::default(),
+                qpc_frequency: qpc_frequency(),
                 bounds: desc.DesktopCoordinates,
             })
         }
@@ -221,7 +268,7 @@ impl Desktop {
         max_width: u32,
         max_height: u32,
         timestamp: u64,
-    ) -> Result<CapturedFrame, VideoError> {
+    ) -> Result<CaptureSample, VideoError> {
         let region = match source {
             CaptureSource::Window { hwnd, .. } => {
                 contained_region(self.bounds, window_bounds(*hwnd)?)
@@ -230,6 +277,13 @@ impl Desktop {
             CaptureSource::Monitor { .. } => contained_region(self.bounds, self.bounds)
                 .ok_or_else(|| failed("invalid output bounds"))?,
         };
+        if self
+            .previous_region
+            .is_some_and(|previous| previous != region)
+        {
+            self.timing.reset();
+            self.previous_timing = None;
+        }
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         // SAFETY: out parameters are initialized; a successful acquisition is
@@ -239,6 +293,7 @@ impl Desktop {
             self.duplication
                 .AcquireNextFrame(timeout, &mut info, &mut resource)
         };
+        let acquired_qpc_100ns = qpc_now_100ns();
         if let Err(error) = acquired {
             if error.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 if let Some(previous) = self
@@ -248,7 +303,18 @@ impl Desktop {
                 {
                     let mut frame = previous.clone();
                     frame.timestamp_us = timestamp;
-                    return Ok(frame);
+                    let timing = reused_timing(
+                        &mut self.timing,
+                        self.previous_timing,
+                        acquired_qpc_100ns,
+                        qpc_now_100ns(),
+                    );
+                    self.previous_timing = Some(timing);
+                    return Ok(CaptureSample {
+                        frame,
+                        stamp: None,
+                        timing: Some(timing),
+                    });
                 }
             }
             return Err(failed(error));
@@ -267,6 +333,8 @@ impl Desktop {
         // Bound GPU staging as well as the final CPU frame.
         rgba_len(desc.Width, desc.Height)?;
         if self.size != (desc.Width, desc.Height) {
+            self.timing.reset();
+            self.previous_timing = None;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -311,9 +379,34 @@ impl Desktop {
             (width, height),
         )?;
         let frame = CapturedFrame::new(width, height, timestamp, rgba)?;
+        let ready_qpc_100ns = qpc_now_100ns();
+        let timing = if info.LastPresentTime == 0 {
+            // A pointer-only update has no new desktop image timestamp. Only
+            // inherit source time for the exact image region we retained.
+            reused_timing(
+                &mut self.timing,
+                self.previous_timing
+                    .filter(|_| self.previous.is_some() && self.previous_region == Some(region)),
+                acquired_qpc_100ns,
+                ready_qpc_100ns,
+            )
+        } else {
+            self.timing.observe(
+                CaptureTimeOrigin::DxgiDesktopUpdate,
+                self.qpc_frequency
+                    .and_then(|frequency| raw_qpc_to_100ns(info.LastPresentTime, frequency)),
+                acquired_qpc_100ns,
+                ready_qpc_100ns,
+            )
+        };
         self.previous = Some(frame.clone());
         self.previous_region = Some(region);
-        Ok(frame)
+        self.previous_timing = Some(timing);
+        Ok(CaptureSample {
+            frame,
+            stamp: None,
+            timing: Some(timing),
+        })
     }
 }
 
@@ -384,6 +477,56 @@ fn fit_bgra(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_desktop_image_preserves_source_and_observes_new_acquisition() {
+        let mut tracker = CaptureTimingTracker::default();
+        let original = tracker.observe(
+            CaptureTimeOrigin::DxgiDesktopUpdate,
+            Some(100),
+            Some(110),
+            Some(120),
+        );
+        let repeated = reused_timing(&mut tracker, Some(original), Some(210), Some(220));
+        assert_eq!(repeated.quality, CaptureTimeQuality::ReusedImage);
+        assert_eq!(repeated.source_qpc_100ns, Some(100));
+        assert_eq!(repeated.acquired_qpc_100ns, Some(210));
+        assert_eq!(repeated.ready_qpc_100ns, Some(220));
+        let regressed = reused_timing(&mut tracker, Some(repeated), Some(200), Some(230));
+        assert_eq!(regressed.quality, CaptureTimeQuality::Regressed);
+        assert_eq!(regressed.acquired_qpc_100ns, Some(200));
+        let rejected_source = reused_timing(&mut tracker, Some(regressed), Some(240), Some(250));
+        assert_eq!(rejected_source.quality, CaptureTimeQuality::Unavailable);
+        assert_eq!(rejected_source.source_qpc_100ns, None);
+        tracker.reset();
+        let replaced_region = reused_timing(&mut tracker, None, Some(240), Some(250));
+        assert_eq!(replaced_region.quality, CaptureTimeQuality::Unavailable);
+        assert_eq!(replaced_region.source_qpc_100ns, None);
+        let failed_clock = reused_timing(&mut tracker, Some(original), None, Some(260));
+        assert_eq!(failed_clock.quality, CaptureTimeQuality::Unavailable);
+        assert_eq!(failed_clock.source_qpc_100ns, Some(100));
+        let missing_clock = reused_timing(&mut tracker, Some(failed_clock), Some(270), Some(280));
+        assert_eq!(missing_clock.quality, CaptureTimeQuality::Unavailable);
+        assert_eq!(missing_clock.source_qpc_100ns, None);
+        let wrong_backend = crate::capture_timing::CaptureTiming {
+            origin: CaptureTimeOrigin::WgcCompositor,
+            ..original
+        };
+        let mismatched = reused_timing(&mut tracker, Some(wrong_backend), Some(290), Some(300));
+        assert_eq!(mismatched.quality, CaptureTimeQuality::Unavailable);
+        assert_eq!(mismatched.source_qpc_100ns, None);
+        let fresh = tracker.observe(
+            CaptureTimeOrigin::DxgiDesktopUpdate,
+            Some(310),
+            Some(320),
+            Some(330),
+        );
+        assert_eq!(fresh.quality, CaptureTimeQuality::Native);
+        assert_eq!(
+            reused_timing(&mut tracker, Some(fresh), Some(340), Some(350)).quality,
+            CaptureTimeQuality::ReusedImage
+        );
+    }
     #[test]
     fn window_regions_handle_negative_origins_and_reject_cross_output_bounds() {
         let output = RECT {

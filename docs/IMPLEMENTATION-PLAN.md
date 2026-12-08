@@ -420,3 +420,17 @@ fetch 与 body 共用原始总期限，取消/超时先观测者生效。fetch �
 
 
 Stage18 清理脚本新增固定 Opus 探针 target 与 Go build cache，核查无 Cargo/Rust/Go 活动进程及从卷根到候选路径无重解析点后，分别用 Cargo/Go 原生命令清理。实际本轮额外清掉探针 608 文件/103.5 MiB 与 Go cache 约 689.1 MiB，合计约 0.77 GiB；没有重建 Rust 主缓存。源码、工具链、下载模块及必要证据保留。日志 stage18-cleanup.log、stage18-cleanup-final.log。本地 ignored 归档 .packaging/archives/20261209-http-response-bounds/；提交及精确 SHA CI 结果另行记录，不借用 Stage17 成功。
+
+Stage18 已以 `e516817b7e0ceb210ca5cde6702bd61ff742a9ec` 普通推送，远端 main SHA 一致。精确提交 CI run `48148011413` 的 Windows quality checks、Signed Android ARM64 APK and AAB、Docker server smoke test 全部成功，完整结果保存在上述归档的 `ci-final.json`。此前客户端 147 项是本地浏览器门槛，CI 打包成功不扩大为真机运行验收。
+
+## 2026-12-09 阶段 19A：视频采集时间观测（集中验证中）
+
+新增本机 `CaptureTiming`，随原始 `CaptureSample` 和 stamp 携带 source、acquired、ready 的 QPC 100ns 观测。WGC `SystemRelativeTime` 已为100ns，DXGI `LastPresentTime` 为原始 ticks，按缓存的正 QPC frequency 受检整数换算；GDI 只有 acquired/ready，没有源渲染时间。readback_duration 是取得帧后到 CPU 帧就绪的处理区间，source_age 是原生图像事件到取得图像的年龄，均不是端到端延迟。
+
+DXGI WAIT_TIMEOUT/pointer-only 只继承同 Desktop/region 的可信 source，标记 ReusedImage；异常或缺读数沿复用链保持不可用，直到新有效 LastPresentTime。区域、尺寸、后端或设备重建清比较锚点。时钟倒退、非法先后顺序保留原 raw 并标 Regressed，不钳位掩盖；缺读数不清已有锚点。WGC 按原 stamp epoch reset。观测失败不停止合法捕获，也不改变帧时间戳、编码、预算或发送节奏。
+
+pipeline 的 latest_capture_observation 仅返回最后合法取得样本的内部观测（含编码器跳过的帧），每次读取重验 active 和原 stamp；close/resize 可在下一次 poll 前隐藏旧观测，换源、gate/identity 替换和 stop/start 清理。字段不进入媒体协议、IPC DTO 或 UI；当前不提供共同音视频 timeline、接收调度或真实显示/扬声器播放反馈。
+
+集中门槛：全 workspace **517 pass/6 ignored**（`stage19-workspace-final.log`），workspace strict Clippy 通过（`stage19-workspace-clippy.log`）；Tauri **75 pass/4 ignored**（`stage19-tauri-final.log`），Tauri all-target strict Clippy 通过（`stage19-tauri-clippy-final.log`）；视频 crate 格式排序修正后定向复测 **118 pass/3 ignored**（`stage19-video-format-recheck.log`）及 strict Clippy 通过（`stage19-video-clippy-recheck.log`）。Tauri Android ARM64 `cargo check --lib --locked` 通过（`stage19-android-rust.log`）。workspace 与 Tauri `cargo fmt --check`、`git diff --check` 通过。全量 workspace 统计已包含视频 crate；定向复测不重复累计。
+
+尚未提交 Stage19A。默认测试只包含合成帧、GDI 自有对象及无设备 QPC 读数，真实 WGC/DXGI 源事件时间关系仍待任务自有窗口/设备专项验证，不能把 API 接线或纯政策测试写成音画同步完成。
