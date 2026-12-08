@@ -5,6 +5,9 @@ use async_trait::async_trait;
 use lanvox_net::{AsyncDatagramSocket, TunnelPrivilegeMode};
 use tokio::time::timeout;
 
+#[path = "hud_projection_tests.rs"]
+mod desktop_hud_projection_tests;
+
 struct TestAdapter {
     mode: NetworkMode,
     events: broadcast::Sender<PeerTopologyEvent>,

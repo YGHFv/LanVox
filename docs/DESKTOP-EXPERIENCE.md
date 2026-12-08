@@ -76,7 +76,7 @@
 | --- | --- |
 | Windows 采集与编码 | 阶段 16 源码已接 WindowStrict WGC → CPU RGBA → OpenH264；MonitorCompatible 保留 DXGI/GDI。窗口失败或关闭不回退桌面裁剪；WGC 系统资格仍不等于运行时成功，本地源码门槛已完成，新提交 CI 与真实窗口、设备验收边界见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。60／120 FPS 选项不是实测链路帧率承诺 |
 | Windows 独立观看 | 已接入 GDI CPU 子窗口路径及 Canvas 回退，D3D11／wgpu swapchain、GPU 硬解与零拷贝仍待实现 |
-| 游戏内透明 overlay | 未实现，设置显示待接入并禁用；可用的是房间浮动小窗或独立置顶观看窗口 |
+| 桌面透明 HUD | 阶段 21 已接入 Windows 原生只读状态悬浮层与设置显式入口，默认关闭；独占全屏、反作弊环境及物理输入兼容仍未验收。未提供游戏注入或图形 hook，详见 [GAME-OVERLAY.md](GAME-OVERLAY.md) |
 | 进程 loopback | 阶段 17 源码与自动化门槛已收口并归档推送；SHA `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba` 对应的 Windows、Android signed APK/AAB、Docker CI 三 job 均成功。Android codec 已链接，设备输出仍待验。manager 用例使用任务自有音源和合成视频，不证明真实 WGC 或物理扬声器；默认关闭，运行时能力及生命周期 gate 未确认则禁止开启。专用 API 文档最低 build 20348，不能以 20H1 代替。详见 [GAME-AUDIO.md](GAME-AUDIO.md) |
 | AEC／语音 FEC | AEC 尚未接入；Opus in-band FEC 已在阶段 13 按认证连接协商并检查真实 LBRR，无冗余时执行 PLC。FEC 丢包恢复不等于回声消除 |
 | 降噪与静音省包 | RNNoise 已接入；兼容旧 `DeepFilterNet3` 选项的实现是轻量扩展器，未加载 DFN3 模型；静音省包采用 VAD，不等于编码器原生 DTX 或 FEC |

@@ -483,6 +483,56 @@ async fn pump(
     levels
 }
 
+// Producer ticks, QUIC delivery and the two OS audio workers have independent
+// clocks. Observe three consecutive actual PCM blocks within the acoustic
+// tolerance, plus new packet progress, instead of a fixed batch's possibly
+// concealed tail after a scheduler delay. Both fixtures below use peer "alice".
+async fn pump_until_rms(
+    source: &AudioChannels,
+    sink: &AudioChannels,
+    receiver_telemetry: impl Fn() -> lanvox_audio::AudioTelemetry,
+    expected: f32,
+    tolerance: f32,
+) -> Vec<f32> {
+    while sink.try_playback().is_some() {}
+    let received_before = receiver_telemetry()
+        .peers
+        .get("alice")
+        .map_or(0, |peer| peer.jitter.received);
+    let mut levels = Vec::new();
+    let progress = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            source.push_capture(voice_waveform(0.2));
+            while let Some(frame) = sink.try_playback() {
+                levels.push(rms(&frame.samples));
+            }
+            let tail = &levels[levels.len().saturating_sub(3)..];
+            let acoustic = tail.len() == 3
+                && tail.iter().all(|level| {
+                    if tolerance == 0.0 {
+                        *level == expected
+                    } else {
+                        (*level - expected).abs() < tolerance
+                    }
+                });
+            if acoustic
+                && receiver_telemetry()
+                    .peers
+                    .get("alice")
+                    .is_some_and(|peer| peer.jitter.received.saturating_sub(received_before) >= 8)
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(progress.is_ok(), "actual PCM must reach RMS {expected} within tolerance {tolerance} after at least 8 newly received packets: received_before={received_before}, levels={levels:?}, receiver={:?}", receiver_telemetry());
+    levels
+}
+
 fn voice_waveform(rms_amplitude: f32) -> AudioFrame {
     // Eight complete 400 Hz cycles per 20 ms block. Unlike DC this exercises
     // speech codecs' high-pass filters without changing the gain/RMS contract.
@@ -699,55 +749,6 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
-    // Producer ticks, QUIC delivery and the two OS audio workers have
-    // independent clocks. Observe three consecutive actual PCM blocks within
-    // the unchanged acoustic tolerance, rather than sampling a fixed batch's
-    // potentially concealed tail after a scheduler delay.
-    async fn pump_until_rms(
-        source: &AudioChannels,
-        sink: &AudioChannels,
-        receiver: &VoiceSession,
-        expected: f32,
-        tolerance: f32,
-    ) -> Vec<f32> {
-        while sink.try_playback().is_some() {}
-        let received_before = receiver
-            .telemetry()
-            .peers
-            .get("alice")
-            .map_or(0, |peer| peer.jitter.received);
-        let mut levels = Vec::new();
-        let progress = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut tick = tokio::time::interval(Duration::from_millis(20));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tick.tick().await;
-                source.push_capture(voice_waveform(0.2));
-                while let Some(frame) = sink.try_playback() {
-                    levels.push(rms(&frame.samples));
-                }
-                let tail = &levels[levels.len().saturating_sub(3)..];
-                let acoustic = tail.len() == 3
-                    && tail.iter().all(|level| {
-                        if tolerance == 0.0 {
-                            *level == expected
-                        } else {
-                            (*level - expected).abs() < tolerance
-                        }
-                    });
-                if acoustic
-                    && receiver.telemetry().peers.get("alice").is_some_and(|peer| {
-                        peer.jitter.received.saturating_sub(received_before) >= 8
-                    })
-                {
-                    break;
-                }
-            }
-        })
-        .await;
-        assert!(progress.is_ok(), "actual PCM must reach RMS {expected} within tolerance {tolerance}: levels={levels:?}, receiver={:?}", receiver.telemetry());
-        levels
-    }
     let alice_adapter = UdpAdapter::new("alice");
     let bob_adapter = UdpAdapter::new("bob");
     let alice_id = QuicIdentity::generate().unwrap();
@@ -784,7 +785,7 @@ async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
     assert_eq!(alice_adapter.binds.load(Ordering::Relaxed), 1);
     let a = alice.channels();
     let b = bob.channels();
-    let normal = pump_until_rms(&a, &b, &bob, 0.2, 0.035).await;
+    let normal = pump_until_rms(&a, &b, || bob.telemetry(), 0.2, 0.035).await;
     assert!((last_mean(&normal) - 0.2).abs() < 0.035, "{normal:?}");
     let expected = if a.opus_available() && b.opus_available() {
         VoiceCodecNegotiation::OpusV1
@@ -797,13 +798,13 @@ async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
     assert_eq!(bob.telemetry().peers["alice"].decode_errors, 0);
 
     bob.controls().set_peer_volume("alice", 0);
-    let zero = pump_until_rms(&a, &b, &bob, 0.0, 0.0).await;
+    let zero = pump_until_rms(&a, &b, || bob.telemetry(), 0.0, 0.0).await;
     assert_eq!(last_mean(&zero), 0.0);
     bob.controls().set_peer_volume("alice", 200);
-    let doubled = pump_until_rms(&a, &b, &bob, 0.4, 0.04).await;
+    let doubled = pump_until_rms(&a, &b, || bob.telemetry(), 0.4, 0.04).await;
     assert!((last_mean(&doubled) - 0.4).abs() < 0.04, "{doubled:?}");
     alice.controls().set_input_gain(50);
-    let gained = pump_until_rms(&a, &b, &bob, 0.2, 0.04).await;
+    let gained = pump_until_rms(&a, &b, || bob.telemetry(), 0.2, 0.04).await;
     assert!((last_mean(&gained) - 0.2).abs() < 0.04, "{gained:?}");
 
     bob.controls()
@@ -1042,7 +1043,8 @@ async fn engine_extension_syncs_existing_audio_api_and_leaves_cleanly() {
     alice.connect_voice_peer("bob", baddr).await.unwrap();
     let a = alice.voice_audio_channels().await.unwrap();
     let b = bob.voice_audio_channels().await.unwrap();
-    assert!((last_mean(&pump(&a, &b, 18, 0.2).await) - 0.2).abs() < 0.04);
+    let gained = pump_until_rms(&a, &b, || bob.audio_telemetry(), 0.2, 0.04).await;
+    assert!((last_mean(&gained) - 0.2).abs() < 0.04, "{gained:?}");
     let status = alice.voice_codec_status().await;
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].peer_id, "bob");

@@ -277,7 +277,7 @@ IPv4/IPv6 本机双 engine 音视频门槛已通过。协议、配置、超时�
 
 1. **加密边界**：当前 Docker v2 外层 HMAC 认证完整数据报但不提供加密；音视频由客户端间 QUIC TLS 保护，服务端不终止该连接。房间共享 PSK 的持有者包括预置服务端，不能据此承诺抵抗其身份冒充。独立应用层媒体 E2EE 仍需后续实现和验收，不能把外层 HMAC 当作 AEAD。
 2. **无 TUN 零暴露 + TUN 严格白名单**：默认无 TUN 零宿主机端口暴露；手动开启游戏联机 TUN 时，启用 WFP 会话级入站白名单（默认全拒绝，硬阻断 135/139/445/3389/5985，仅放行勾选的游戏端口），并使用冷门网段（`10.144.0.0/16`）规避代理/VPN 冲突。
-3. **反作弊红线**：严禁未签名 DX/Vulkan DLL Hook 注入。游戏内悬浮窗采用**纯外部透明鼠标穿透置顶窗口**（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），完美兼容现代无边框全屏游戏，零封号风险。
+3. **反作弊兼容设计**：严禁未签名 DX/Vulkan DLL Hook 注入。阶段 21 桌面 HUD 采用外部透明置顶窗口（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`），不注入游戏；无边框全屏、独占全屏、物理输入及各反作弊环境仍需分别实机验证，不保证兼容性或封号风险。当前范围见 [GAME-OVERLAY.md](GAME-OVERLAY.md)。
 
 ---
 
@@ -301,7 +301,7 @@ IPv4/IPv6 本机双 engine 音视频门槛已通过。协议、配置、超时�
 | **Phase 1: 核心闭环 MVP** | 第 1~3 周 | EasyTier 无 TUN 集成、底层拓扑发现、QUIC 信令、WASAPI+RNNoise+Opus 语音通话 | 跨运营商双人免管理员权限秒连，语音端到端延迟 < 80ms |
 | **Phase 2: 屏幕共享与桌面端** | 第 4~7 周 | WGC 采集、HDR→SDR、NVENC/AMF/QSV 硬编、Process Loopback、NACK/GCC、Tauri v2 + 原生子窗渲染 | 1080p60 端到端延迟 < 50ms，游戏内录零回声，游戏掉帧 < 5% |
 | **Phase 3: 三模完备与多人转发** | 第 8~11 周 | SuperNode 选举转发、Docker SFU 服务端、Tailscale Sidecar、媒体 E2EE、可选游戏联机 TUN + WFP 隔离 | 1 推 6 看流畅无卡顿，Docker 1 分钟部署，445/3389 扫描 100% 拦截 |
-| **Phase 4: 电竞体验打磨** | 第 12 周+ | 非注入式透明悬浮窗、全局热键 PTT、成员独立音量、DeepFilterNet3、macOS/Linux 适配 | 主流竞技游戏无边框全屏稳定运行，零反作弊告警 |
+| **Phase 4: 电竞体验打磨** | 第 12 周+ | 非注入式透明悬浮窗、全局热键 PTT、成员独立音量、DeepFilterNet3、macOS/Linux 适配 | 待验证目标：在明确游戏／反作弊版本矩阵中记录无边框全屏运行及告警结果；不作通用兼容或风险保证 |
 
 ## 实际策略与拓扑建议的快照语义
 

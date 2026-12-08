@@ -206,6 +206,30 @@ impl PttAuthority {
             || self.gate.capture_stamp_at(Instant::now()).is_none()
             || (self.mode == Mode::Global && !self.ready())
     }
+    /// Existing monotonic actual voice/device incarnation; no media grant.
+    /// Also distinguishes a HUD's unobserved None -> Some -> None transition.
+    pub(crate) fn hud_voice_incarnation(&self) -> u64 {
+        self.incarnation
+    }
+    /// Read-only authority projection. Existing gate reads can atomically latch
+    /// expired holds closed; never configure, renew, refresh or reopen capture.
+    pub(crate) fn status(&self, deafened: bool) -> PttStatus {
+        let voice_ready = self.ready();
+        PttStatus {
+            revision: self.revision,
+            manual_muted: self.manual_muted,
+            effective_muted: self.effective_muted(deafened),
+            voice_ready,
+            held: self.mode == Mode::Global
+                && voice_ready
+                && !self.manual_muted
+                && !deafened
+                && self
+                    .hold
+                    .as_ref()
+                    .is_some_and(|stamp| self.gate.permits_at(stamp, Instant::now())),
+        }
+    }
     fn binding(&self, room: Option<[u8; 16]>) -> Option<GlobalPttBinding> {
         if self.mode != Mode::Global || !self.ready() {
             return None;
@@ -278,21 +302,7 @@ impl LanVoxEngine {
     pub fn ptt_status(&self) -> PttStatus {
         let mut state = self.ptt_authority_state();
         state.refresh_ptt_projection(&self.snapshots_tx);
-        let ptt = &state.ptt;
-        PttStatus {
-            revision: ptt.revision,
-            manual_muted: ptt.manual_muted,
-            effective_muted: ptt.effective_muted(state.audio.deafened),
-            voice_ready: ptt.ready(),
-            held: ptt.mode == Mode::Global
-                && ptt.ready()
-                && !ptt.manual_muted
-                && !state.audio.deafened
-                && ptt
-                    .hold
-                    .as_ref()
-                    .is_some_and(|stamp| ptt.gate.permits_at(stamp, Instant::now())),
-        }
+        state.ptt.status(state.audio.deafened)
     }
     pub fn global_ptt_binding(&self) -> Option<GlobalPttBinding> {
         let state = self.ptt_authority_state();

@@ -1,5 +1,7 @@
 mod game_audio;
 pub use game_audio::{GameAudioPreparation, GameAudioReceiverStatus, LocalGameAudioLease};
+mod hud_projection;
+pub use hud_projection::{DesktopHudBinding, DesktopHudProjection};
 mod member_bridge;
 mod member_sync;
 mod network_feedback;

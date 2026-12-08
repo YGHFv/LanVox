@@ -30,7 +30,7 @@
 - Phase 1：跨运营商秒连与小于 80ms 双端语音尚需真实设备证据。
 - Phase 2：阶段 16 已接通 Windows 严格窗口 WGC CPU 读回与软件 OpenH264，本地源码门槛已完成，真实窗口、设备验收仍待执行；显示器保留 DXGI/GDI。HDR 色调映射、NVENC/AMF/QSV、GPU 硬解尚未实现。Windows 独立观看增加 GDI CPU 子窗口，主窗口/Android 仍为 JPEG IPC/Canvas；所有路径均不可宣称零拷贝。阶段 17 进程 loopback/独立伴音代码已完成源码与自动门槛收口，根全量、Tauri 常规测试和严格 lint、兼容 feature、Android ARM64 Rust check 以及 manager 本机端到端已有通过证据；Android APK/AAB CI 成功；外部设备与音画统一调度器仍未完成，小于 50ms、游戏掉帧指标仍需测量。
 - Phase 3：拓扑当前只给推荐，媒体仍 Mesh；阶段 5 已实现 Docker LVSF v2 认证 packet relay，复用客户端间 QUIC，IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。v2 不终止 TLS，明确拒绝非空 `sfu_cert_sha256`；codec SFU、自动切流与 simulcast 仍未接通。tsnet 控制与二进制 UDP bridge 已实现，需显式启动授权；Android helper 未集成，Tailnet/DERP/ACL 待验收。TUN+WFP 尚不支持。1 推 6 看与部署时限需要环境测试。
-- Phase 4：Windows 全局 PTT 已完成阶段 15 源码和自动门槛，真实输入验收仍待执行；透明悬浮、DeepFilterNet3 真实后端和 macOS/Linux 完整客户端尚需逐项实施，不得把枚举或接口当成功能完成。
+- Phase 4：Windows 全局 PTT 已完成阶段 15 源码和自动门槛，真实输入验收仍待执行；Windows 原生只读 HUD 已完成阶段21本地门槛，DeepFilterNet3 真实后端和 macOS/Linux 完整客户端尚需逐项实施，不得把枚举或接口当成功能完成。
 - `DESKTOP-EXPERIENCE.md`：窗口/缓存/观看模式已有实现；配置管理本阶段补齐。多屏热拔插/DPI、硬件媒体管线及双真机列入专门门槛。
 - `ANDROID.md`：已有权限/麦克风前台服务与可重复应用的原生插件；网络切换、权限撤销、后台恢复及签名安装必须保留真机验收边界。
 
@@ -448,3 +448,21 @@ Stage19A 已普通推送 `b6defaf0d639aff262c514fda75a3ea556aed6a7`，远端 mai
 Stage20 当前门槛：Audio `--all-features` 112 pass/3 ignored 与 strict Clippy；workspace 536 pass/6 ignored 与 strict Clippy。兼容回归：legacy Audio 92/3 ignored、Core 115；voice-only Audio 104/3 ignored、Core 118；game-only Audio 100/3 ignored、Core 123，均通过。日志为 `stage20-audio-final.log`、`stage20-audio-clippy-final.log`、`stage20-workspace-final.log`、`stage20-workspace-clippy-final.log` 和 `stage20-{legacy,voice-only,game-only}.log`；各次独立记录，不重复累计。Tauri 75 pass/4 ignored 及 all-target strict Clippy 通过，日志 `stage20-tauri-final.log`、`stage20-tauri-clippy-final.log`；Tauri Android ARM64 library `cargo check --locked` 通过，日志 `stage20-android-rust.log`。两个 Rust 工作区格式、diff 和冻结源码哈希检查均通过。
 
 新增17项 clock 回归及设备/runtime 生命周期覆盖已实际执行，包括成功/满队列/退役后 record 的零新增 alloc/zeroed/realloc/dealloc 计数（含正向 sanity）、锁竞争与 drain 中退役、旧 writer 隔离及准备失败保留非零观测。首次三项失败由 Windows `Instant - 1ns` QPC 舍入导致 fixture 未形成倒序；改为1ms并先断言实际倒序后通过，生产逻辑不变，失败日志 `stage20-audio-first.log` 保留。异常后需要两次有效连续观测重建 continuity；丢观测保留最近有效 Rust entry 年龄，inactive 清除新鲜度。以上软件测试不证明原生设备播放延迟或 AEC。
+
+Stage20A 已普通推送 `5ab1ac9bb98c96261edb16c989ac8126149c5fea`，远端 main 一致。精确 SHA 的 Actions `48169041843` 三项全部成功：Windows quality checks（含安装包）、签名 Android ARM64 APK/AAB 和 Docker smoke。完整结果在 `.packaging/archives/20261209-audio-callback-observations/ci-final.json`。阶段结束原生清理共享 Cargo 输出 6,495,066,041 bytes（约6.05 GiB），磁盘实际增加 6,126,485,504 bytes（约5.71 GiB）；清理后项目 2,147,542,714 bytes（约2.00 GiB），源码、失败日志与证据保留。不会将早先百余 GiB 的清理量重复计入本阶段。
+
+## 2026-12-09 阶段 21：Windows 原生只读 HUD（本地门槛通过）
+
+按 [GAME-OVERLAY.md](GAME-OVERLAY.md) 接入独立 Win32 layered HUD 和主设置显式入口，替换旧禁用占位。默认关闭、不持久化 enabled；恢复、进房和轮询不自动开启。四角仅作用下次显式开启。显示有界净化房间名、已知成员数、有效麦克风／关闭收听／实际语音就绪／全局按住发言状态；没有新 WebView、采集或媒体控制入口。Android、浏览器和其它平台明确不支持。
+
+Core 非序列化绑定固定原 engine、room generation、实际 voice Arc 和现有 PTT incarnation，阻止旧会话和轮询间 None→Some→None ABA；getter 仅 try_read，争用或失效保守关闭。主窗口 IPC 复用 main-local 来源授权；开启在 reservation 内比较真实当前 context，精确关闭只匹配原 operation。前端跨设置页重挂的单队列在实际出队前取消已失效开启；用户已请求的精确关闭继续执行，未知 DTO 不授权重开，busy 后读取失败保留此前可信清理 ID。
+
+原生 owner 自行注册 Ctrl+Alt+Shift+O 关闭键、创建 HWND/GDI 并轮询。默认透明/noactivate/toolwindow/topmost，GDI 字形 mask 转换为预乘 BGRA；画布和 DPI 有界，显示布局变动关闭。准备异步返回，开启3秒超时同步撤操作；线程 handle 保留到实际 join，未确认或清理失败拒绝后继。原生隔离槽只保留清理所有权，不是当前会话全局注册表。现有 PTT 生命周期 observer 组合游戏伴音撤权与 HUD 永久退役；主窗口／应用退出等待后台清理，不在 UI join。
+
+首次只读审查发现旧投影生成后、actual present/show 前缺少原绑定重验，现已在两种 OS 动作的前后复核捕获原绑定并加入确定性屏障回归；失效即退役。状态与 Win32/DWM 无原子提交，不宣称已提交像素即时消失。显式自有窗口 smoke 与物理点击穿透、真实键盘投递、游戏／独占全屏及多显示器实机验收分别记录。
+
+集中门槛：workspace **545 pass/6 ignored** 与 strict Clippy；Core HUD 定向入口所在 core **135 pass**。Tauri 最终 **98 pass/6 ignored** 与 all-target strict Clippy；显式串行 owned-window smoke **2 pass**，覆盖任务自有 HWND/GDI/ULW、注册/释放与受控消息关闭，不扩大为物理输入或游戏兼容结论。前端 TypeScript/Vite production build 与全量 **157 项 Playwright（2 workers）**通过。兼容组合：legacy Audio 92/3 ignored、Core 124；voice-only Audio 104/3 ignored、Core 127；game-only Audio 100/3 ignored、Core 132。Tauri Android ARM64 `cargo check --lib --locked`、两工作区格式与 diff 检查通过；Android check 不是安装或设备运行验收。各组结果独立记录，不重复累计定向或 owned smoke。
+
+日志为 `stage21-workspace-retry.log`、`stage21-workspace-clippy.log`、`stage21-core-first.log`、`stage21-tauri-final.log`、`stage21-tauri-clippy-final.log`、`stage21-owned-hud.log`、`stage21-frontend-{build,all}.log`、`stage21-{legacy,voice-only,game-only}.log`、`stage21-android-rust.log`。首次 workspace 固定18 tick采样的既有语音 RMS 用例失败，提取既有实际进度 helper：保持原0.04声学容差，要求至少8个新接收包及3个连续匹配 PCM 块，3秒超时，不改生产音频。首次 Tauri cast 解析与严格 lint 失败也保留原日志及最终重跑证据。
+
+源码范围20文件，包含旧桌面文档的禁用入口说明及架构中绝对游戏兼容/风险保证的修正；本地 ignored 归档 `.packaging/archives/20261209-native-readonly-hud/`。普通推送和精确 SHA CI 结果另行记录，不借用 Stage20 成功。实际 AEC、DeepFilterNet3、GPU 媒体、其它平台客户端及真实设备/网络/游戏矩阵仍未完成。

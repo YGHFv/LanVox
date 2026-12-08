@@ -27,6 +27,7 @@ import {
 import { useLanVoxStore, usePreference, describeError, type SettingsTab, type ThemePreset } from "../store/useLanVoxStore";
 import { IconButton, Select, Spinner, Tag, type SelectOption } from "./ui";
 import { PTT_KEYS, pttStatusLabel, type PttScope } from "../lib/ptt";
+import { OverlaySettings } from "./OverlaySettings";
 
 function SwitchRow({
   label,
@@ -932,16 +933,7 @@ function OverlayTab() {
         <SwitchRow label="显示画面统计" hint="显示帧率、分辨率和丢帧信息"
           checked={preferences.viewerStats} onChange={(viewerStats) => setPreferences({ viewerStats })} />
       </div>
-      <div className="settings-group">
-        <h4>游戏内悬浮窗（Phase 2）</h4>
-        <SwitchRow
-          label="游戏内透明悬浮窗（待接入）"
-          hint="当前可用独立置顶观看窗口；透明游戏叠加界面尚未实现"
-          checked={false}
-          disabled
-          onChange={() => {}}
-        />
-      </div>
+      <OverlaySettings />
     </div>
   );
 }

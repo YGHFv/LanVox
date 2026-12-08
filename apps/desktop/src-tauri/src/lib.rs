@@ -22,11 +22,13 @@ use tauri::{Emitter, Manager, State};
 
 mod credential_vault;
 mod game_audio_client;
+mod game_overlay;
 #[cfg(test)]
 mod game_publication_tests;
 mod global_ptt;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
+mod native_overlay;
 #[cfg(test)]
 mod screen_lifecycle_tests;
 
@@ -1443,6 +1445,7 @@ struct AppState {
     engine: Arc<LanVoxEngine>,
     ptt: Arc<global_ptt::GlobalPttManager>,
     game_audio: Arc<game_audio_client::GameAudioManager>,
+    overlay: Arc<game_overlay::OverlayManager>,
     screen_share: Arc<Mutex<ScreenShareManager>>,
     #[cfg(windows)]
     native_viewer: Arc<native_viewer::NativeViewerManager>,
@@ -1459,6 +1462,7 @@ impl Default for AppState {
             game_audio_client::GameAudioManager::new(engine.clone(), Arc::clone(&screen_share));
         Self {
             ptt: global_ptt::GlobalPttManager::new(Arc::clone(&engine)),
+            overlay: game_overlay::OverlayManager::new(Arc::clone(&engine)),
             game_audio,
             engine,
             screen_share,
@@ -1687,6 +1691,7 @@ impl AppState {
         input_device_id: Option<String>,
         output_device_id: Option<String>,
     ) {
+        self.overlay.revoke("voice_changed");
         self.game_audio.revoke();
         self.engine.select_audio_devices(
             normalize_audio_device_id(input_device_id),
@@ -1716,6 +1721,7 @@ async fn create_room(
     bootstrap_peers: Vec<String>,
     sfu_addr: Option<String>,
 ) -> Result<RoomSnapshotDto, String> {
+    state.overlay.revoke("room_changed");
     state.game_audio.revoke();
     #[cfg(target_os = "android")]
     let _transition = state
@@ -1739,6 +1745,7 @@ async fn join_room(
     display_name: String,
     extra_bootstrap_peers: Option<Vec<String>>,
 ) -> Result<RoomSnapshotDto, String> {
+    state.overlay.revoke("room_changed");
     state.game_audio.revoke();
     #[cfg(target_os = "android")]
     let _transition = state
@@ -1816,6 +1823,7 @@ async fn leave_room(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RoomSnapshotDto, String> {
+    state.overlay.revoke("room_changed");
     let _ = &app;
     #[cfg(target_os = "android")]
     let _transition = state
@@ -1834,6 +1842,7 @@ async fn start_room_voice(
     _app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.overlay.revoke("voice_changed");
     state.game_audio.revoke();
     #[cfg(target_os = "android")]
     {
@@ -2168,12 +2177,18 @@ pub fn run() {
     let screen_share = Arc::default();
     let game_audio =
         game_audio_client::GameAudioManager::new(engine.clone(), Arc::clone(&screen_share));
+    let overlay = game_overlay::OverlayManager::new(engine.clone());
     let weak_game_audio = Arc::downgrade(&game_audio);
+    let weak_overlay = Arc::downgrade(&overlay);
     if let Ok(gate) = ptt.install_lifecycle_observer(Arc::new(move || {
+        if let Some(overlay) = weak_overlay.upgrade() {
+            overlay.revoke("lifecycle_unavailable");
+        }
         if let Some(game_audio) = weak_game_audio.upgrade() {
             game_audio.revoke();
         }
     })) {
+        overlay.set_lifecycle_gate(gate.clone());
         game_audio.set_lifecycle_gate(gate);
     }
     #[cfg(windows)]
@@ -2197,6 +2212,7 @@ pub fn run() {
             engine: engine.clone(),
             ptt,
             game_audio,
+            overlay,
             screen_share,
             #[cfg(windows)]
             native_viewer: Arc::default(),
@@ -2277,11 +2293,14 @@ pub fn run() {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 let manager = Arc::clone(&window.state::<AppState>().ptt);
                 let game_audio = Arc::clone(&window.state::<AppState>().game_audio);
+                let overlay = Arc::clone(&window.state::<AppState>().overlay);
+                overlay.shutdown();
                 manager.shutdown();
                 game_audio.shutdown();
                 tauri::async_runtime::spawn(async move {
                     let _ = manager.join().await;
                     game_audio.shutdown_io().await;
+                    let _ = overlay.join().await;
                 });
             }
             if window.label() == "main"
@@ -2296,6 +2315,9 @@ pub fn run() {
             credential_vault::load_docker_credential,
             credential_vault::save_docker_credential,
             credential_vault::delete_docker_credential,
+            game_overlay::open_game_overlay,
+            game_overlay::close_game_overlay,
+            game_overlay::get_game_overlay_status,
             game_audio_client::list_loopback_selections,
             game_audio_client::start_game_audio,
             game_audio_client::stop_game_audio,
@@ -2361,6 +2383,8 @@ pub fn run() {
                 {
                     let manager = Arc::clone(&app.state::<AppState>().ptt);
                     let game_audio = Arc::clone(&app.state::<AppState>().game_audio);
+                    let overlay = Arc::clone(&app.state::<AppState>().overlay);
+                    overlay.shutdown();
                     manager.shutdown();
                     game_audio.shutdown();
                     let handle = app.clone();
@@ -2371,6 +2395,9 @@ pub fn run() {
                             eprintln!("PTT owner exit not confirmed within cleanup deadline");
                         }
                         game_audio.shutdown_io().await;
+                        if !overlay.join().await {
+                            eprintln!("HUD owner exit not confirmed within cleanup deadline");
+                        }
                         exit_state.store(2, Ordering::Release);
                         handle.exit(exit_code);
                     });
@@ -2380,6 +2407,7 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<AppState>().ptt.shutdown();
                 app.state::<AppState>().game_audio.shutdown();
+                app.state::<AppState>().overlay.shutdown();
                 #[cfg(target_os = "android")]
                 if let Some(voice) = app
                     .state::<AppState>()
