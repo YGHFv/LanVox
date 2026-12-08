@@ -4,8 +4,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod capture;
+pub mod capture_gate;
+#[cfg(feature = "capture-test-support")]
+#[doc(hidden)]
+pub mod capture_test_support;
 pub mod codec;
 pub mod frame_capture;
+pub mod frame_capture_wgc;
 pub mod h264;
 pub mod native_render;
 pub mod pacing;
@@ -16,10 +21,18 @@ pub mod session;
 pub mod timeline;
 
 pub use capture::{list_capture_sources, CaptureSourceDescriptor, CaptureSourceKind};
+pub use capture_gate::{
+    CaptureCloseReason, CaptureControl, CaptureEvent, CaptureGate, CaptureObserver, CapturePoll,
+    CaptureSample, CaptureSize, CaptureStamp,
+};
 pub use codec::{LanVoxScreenCodec, VideoDecoder, VideoEncoder, MAX_SCREEN_CODEC_PAYLOAD_BYTES};
 pub use frame_capture::{
     resize_rgba_to_fit, CapturedFrame, FrameCapturer, SyntheticCapturer, WindowsFrameCapturer,
     MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS,
+};
+pub use frame_capture_wgc::{
+    prepare_wgc_capture, CapturePolicy, WgcCaptureOptions, WgcCaptureOwner, WgcCaptureProxy,
+    WgcCaptureSlot,
 };
 #[cfg(windows)]
 pub use native_render::NativeRenderSurface;
@@ -51,6 +64,10 @@ pub enum VideoError {
     /// Callers should wait for the next capture slot, without requesting an IDR.
     #[error("video frame skipped by encoder rate control")]
     FrameSkipped,
+    #[error("screen capture is waiting for a frame")]
+    CapturePending,
+    #[error("screen capture terminated: {0:?}")]
+    CaptureTerminated(CaptureCloseReason),
     #[error("video frame needs {fragments} fragments; at most 255 are supported")]
     TooManyFragments { fragments: usize },
     #[error("invalid video configuration: {0}")]
@@ -89,7 +106,7 @@ pub enum HardwareEncoderBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureSource {
-    /// Native HWND; visible single-output windows prefer DXGI, with GDI fallback.
+    /// Native HWND. Strict production window sharing uses WGC without desktop fallback.
     Window { hwnd: u64, title: String },
     /// DXGI adapter/output identity; desktop duplication with GDI fallback.
     Monitor {

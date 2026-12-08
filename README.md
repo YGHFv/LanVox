@@ -8,7 +8,7 @@
 
 Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[docs/RELEASING.md](docs/RELEASING.md)。Android 包名为 `com.ygvlive.lanvox`。
 
-当前实现与验证边界见：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)。目前可用主路径是 EasyTier 用户态组网与双向 QUIC 媒体，Windows 使用 DXGI/GDI CPU 采集、OpenH264 软件编码，独立观看窗口支持 GDI CPU 显示，其他观看界面使用 JPEG IPC/Canvas。语音按认证连接协商 Opus 与 in-band FEC，保留 IMA-ADPCM 兼容，降噪使用 RNNoise；原生 DTX、AEC 和进程内录尚未接通。全局按住说话的实施与验收边界见 [docs/GLOBAL-PTT.md](docs/GLOBAL-PTT.md)。
+当前实现与验证边界见：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)。目前可用主路径是 EasyTier 用户态组网与双向 QUIC 媒体。阶段 16 已在源码中接通 Windows 严格窗口 WGC → CPU 读回 → RGBA → OpenH264 软件编码；窗口不可用或关闭时停止，不回退桌面裁剪。显示器保留 DXGI/GDI 兼容采集，独立观看窗口支持 GDI CPU 显示，其他观看界面使用 JPEG IPC/Canvas。阶段 16 本地源码门槛已完成，包括两套 Rust 测试与严格 Clippy、前端生产构建及 113 项回归、Android ARM64 Rust check；新提交 CI 和 WGC 真实窗口、音频设备与手机验收仍待执行。具体行为见 [docs/WINDOW-CAPTURE.md](docs/WINDOW-CAPTURE.md)。语音按认证连接协商 Opus 与 in-band FEC，保留 IMA-ADPCM 兼容，降噪使用 RNNoise；原生 DTX、AEC 和进程内录尚未接通。全局按住说话的实施与验收边界见 [docs/GLOBAL-PTT.md](docs/GLOBAL-PTT.md)。
 
 Tailscale helper 已接入真实 tsnet 控制与用户态 UDP 桥，需要单独启动和授权，尚需真实 Tailnet 与 Android 集成验收。Docker LVSF v2 已实现认证数据包中继，复用客户端之间的 pinned QUIC 和成员同步；IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。部署需显式启用 v2，并通过 HTTP 服务预置房票，详见 [docs/DOCKER-RELAY.md](docs/DOCKER-RELAY.md)。当前中继不终止 QUIC、不做 codec SFU 或自动拓扑切换，真实外网与手机尚未验收。下列硬件媒体、拓扑切流及音频特性仍是路线图目标，不代表已完成或已测得对应时延。
 
@@ -16,7 +16,7 @@ Tailscale helper 已接入真实 tsnet 控制与用户态 UDP 桥，需要单独
 - **默认无 TUN 用户态组网**：零管理员权限、零系统路由污染、零宿主机端口暴露（可选开启带 WFP 白名单的游戏局域网联机 TUN 模式）。
 - **三模网络内核切换**：EasyTier（国内主力 P2P）、Tailscale `tsnet`（海外/复杂 NAT Sidecar）、自建 Docker SFU/中继。
 - **超低延迟屏幕共享（< 50ms）**：Windows WGC/DXGI 显存零拷贝采集 + HDR→SDR Tone-Mapping + NVENC/AMF/QSV 硬件编码 + 原生子窗口零拷贝渲染。
-- **防回声游戏音频内录**：基于 Windows 10 20H1+ `PROCESS_LOOPBACK` 按进程树采集或排除自身进程，彻底杜绝回声闭环。
+- **游戏音频内录（规划）**：使用最低 Windows build 20348 的进程 loopback API，按进程树采集或排除 LanVox 播放。当前未实现，系统版本资格不代表已能录制或已消除回声。
 - **动态媒体拓扑**：2~4 人纯 Mesh 直连，5 人以上自动选举 SuperNode 转发或切换 Docker SFU。
 
 ## 工程目录结构

@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame_capture::rgba_len;
 use crate::{
-    resize_rgba_to_fit, BitrateController, BitrateDecision, CaptureSourceDescriptor, CapturedFrame,
-    FrameCapturer, FramePacer, LanVoxScreenCodec, VideoCodec, VideoDecoder, VideoDepacketizer,
-    VideoEncoder, VideoEncoderConfig, VideoError, VideoPacket, VideoPacketizer,
+    resize_rgba_to_fit, BitrateController, BitrateDecision, CaptureGate, CapturePoll,
+    CaptureSourceDescriptor, CaptureStamp, CapturedFrame, FrameCapturer, FramePacer,
+    LanVoxScreenCodec, VideoCodec, VideoDecoder, VideoDepacketizer, VideoEncoder,
+    VideoEncoderConfig, VideoError, VideoPacket, VideoPacketizer,
 };
 
 const RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -145,6 +146,13 @@ impl StageTiming {
 #[serde(default)]
 pub struct VideoTelemetry {
     pub active: bool,
+    /// Worker existence is separate from a valid captured/published frame.
+    pub capture_state: String,
+    pub capture_backend: String,
+    /// Presentation identity only; never accepted as a native permission.
+    pub source_generation: Option<String>,
+    pub preview_valid: bool,
+    pub capture_cleanup_confirmed: bool,
     pub source_id: Option<String>,
     pub source_title: Option<String>,
     /// Dimensions of the latest published local or remote preview.
@@ -233,6 +241,11 @@ pub struct ScreenSharePipeline {
     telemetry: VideoTelemetry,
     preview: Option<CapturedFrame>,
     last_outbound_info: Option<OutboundFrameInfo>,
+    capture_gate: Option<CaptureGate>,
+    require_capture_stamp: bool,
+    outbound_stamp: Option<CaptureStamp>,
+    preview_stamp: Option<CaptureStamp>,
+    encoded_stamp: Option<CaptureStamp>,
     encode_max_width: u32,
     encode_max_height: u32,
     force_next_keyframe: bool,
@@ -307,6 +320,11 @@ impl ScreenSharePipeline {
             },
             preview: None,
             last_outbound_info: None,
+            capture_gate: None,
+            require_capture_stamp: false,
+            outbound_stamp: None,
+            preview_stamp: None,
+            encoded_stamp: None,
             encode_max_width: u32::from(config.width),
             encode_max_height: u32::from(config.height),
             force_next_keyframe: true,
@@ -323,6 +341,50 @@ impl ScreenSharePipeline {
     pub fn set_source(&mut self, source: &CaptureSourceDescriptor) {
         self.telemetry.source_id = Some(source.id.clone());
         self.telemetry.source_title = Some(source.title.clone());
+    }
+
+    pub fn set_capture_gate(&mut self, gate: CaptureGate, require_stamp: bool) {
+        self.capture_gate = Some(gate);
+        self.require_capture_stamp = require_stamp;
+        self.preview = None;
+        self.preview_stamp = None;
+        self.encoded_stamp = None;
+        self.request_keyframe();
+    }
+
+    pub fn set_capture_identity(&mut self, backend: &str, generation: String) {
+        self.telemetry.capture_backend = backend.into();
+        self.telemetry.source_generation = Some(generation);
+    }
+
+    pub fn last_outbound_capture_stamp(&self) -> Option<CaptureStamp> {
+        self.outbound_stamp.clone()
+    }
+
+    pub fn latest_preview_capture_stamp(&self) -> Option<CaptureStamp> {
+        self.preview_stamp.clone()
+    }
+
+    fn stamp_valid(&self, stamp: Option<&CaptureStamp>) -> bool {
+        match (&self.capture_gate, stamp) {
+            (Some(gate), Some(stamp)) => gate.is_current(stamp),
+            (Some(gate), None) if gate.terminal_reason().is_some() => false,
+            _ => !self.require_capture_stamp,
+        }
+    }
+
+    pub fn check_capture_terminal(&mut self) -> Result<(), VideoError> {
+        if let Some(reason) = self
+            .capture_gate
+            .as_ref()
+            .and_then(CaptureGate::terminal_reason)
+        {
+            self.stop();
+            let error = VideoError::CaptureTerminated(reason);
+            self.telemetry.last_error = Some(error.to_string());
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Identify injected codec implementations without guessing from wire codec
@@ -355,6 +417,9 @@ impl ScreenSharePipeline {
         self.rate_started = None;
         self.rate_samples.clear();
         self.last_outbound_info = None;
+        self.outbound_stamp = None;
+        self.preview = None;
+        self.preview_stamp = None;
     }
 
     pub fn last_outbound_frame_info(&self) -> Option<OutboundFrameInfo> {
@@ -368,6 +433,8 @@ impl ScreenSharePipeline {
     /// A borrowed snapshot avoids a full-frame copy for each telemetry/UI poll.
     /// Callers needing an owned snapshot can clone it explicitly.
     pub fn latest_preview_frame(&self) -> Option<&CapturedFrame> {
+        self.stamp_valid(self.preview_stamp.as_ref())
+            .then_some(())?;
         self.preview.as_ref()
     }
 
@@ -379,6 +446,28 @@ impl ScreenSharePipeline {
     /// naturally become zero, without a timer or a stale cached FPS value.
     pub fn telemetry_at(&self, now: Instant) -> VideoTelemetry {
         let mut telemetry = self.telemetry.clone();
+        telemetry.preview_valid = self.latest_preview_frame().is_some();
+        telemetry.capture_state = if self
+            .capture_gate
+            .as_ref()
+            .and_then(CaptureGate::terminal_reason)
+            .is_some()
+        {
+            if telemetry.last_error.is_some() {
+                "failed"
+            } else {
+                "stopped"
+            }
+        } else if !telemetry.active {
+            "stopped"
+        } else if telemetry.preview_valid {
+            "active"
+        } else if self.require_capture_stamp && self.encoded_stamp.is_some() {
+            "resize_pending"
+        } else {
+            "waiting_frame"
+        }
+        .into();
         telemetry.target_bitrate_kbps = self.target_bitrate_kbps();
         if telemetry.active {
             let elapsed = self.rate_started.map_or(Duration::ZERO, |start| {
@@ -580,6 +669,11 @@ impl ScreenSharePipeline {
     /// Skip one due capture slot under caller-observed queue pressure, without
     /// touching capture/encoder/timeline. Early polls do not count as drops.
     pub fn skip_outbound_frame_at(&mut self, now: Instant) -> bool {
+        self.last_outbound_info = None;
+        self.outbound_stamp = None;
+        if self.check_capture_terminal().is_err() {
+            return false;
+        }
         if !self.telemetry.active {
             return false;
         }
@@ -602,6 +696,9 @@ impl ScreenSharePipeline {
         &mut self,
         now: Instant,
     ) -> Result<Option<Vec<VideoPacket>>, VideoError> {
+        self.last_outbound_info = None;
+        self.outbound_stamp = None;
+        self.check_capture_terminal()?;
         self.evict_inbound_at(now);
         if !self.telemetry.active {
             return Ok(None);
@@ -633,27 +730,44 @@ impl ScreenSharePipeline {
     ) -> Result<Option<Vec<VideoPacket>>, VideoError> {
         let capture_started = Instant::now();
         let capture_result = (|| {
-            let mut frame = self.capturer.capture_frame()?;
+            let sample = match self.capturer.poll_capture()? {
+                CapturePoll::Pending => return Ok(None),
+                CapturePoll::Ready(sample) => sample,
+            };
+            if !self.stamp_valid(sample.stamp.as_ref()) {
+                return Ok(None);
+            }
+            let mut frame = sample.frame;
             frame.validate()?;
             if frame.width > self.encode_max_width || frame.height > self.encode_max_height {
                 frame = resize_rgba_to_fit(&frame, self.encode_max_width, self.encode_max_height)?;
             }
-            Ok::<_, VideoError>(frame)
+            Ok::<_, VideoError>(Some((frame, sample.stamp)))
         })();
         self.telemetry
             .capture_timing
             .observe(capture_started.elapsed());
-        let mut frame = capture_result?;
+        let Some((mut frame, stamp)) = capture_result? else {
+            return Ok(None);
+        };
+        if !self.stamp_valid(stamp.as_ref()) {
+            self.drop_outbound();
+            return Ok(None);
+        }
         let codec = self.encoder.codec();
         let capacity =
             SendBudget::capacity(self.target_bitrate_kbps(), self.max_wire_frame_bytes());
-        let mut force = self.force_next_keyframe;
+        let mut force = self.force_next_keyframe || stamp != self.encoded_stamp;
         let encoded = loop {
             let encode_started = Instant::now();
             let encode_result = self.encoder.encode(&frame, force);
             self.telemetry
                 .encode_timing
                 .observe(encode_started.elapsed());
+            if !self.stamp_valid(stamp.as_ref()) {
+                self.drop_outbound();
+                return Ok(None);
+            }
             let encoded = match encode_result {
                 Ok(encoded) => encoded,
                 Err(VideoError::FrameSkipped) => {
@@ -694,12 +808,22 @@ impl ScreenSharePipeline {
             force = true; // A discarded encode is never a transmitted reference.
         };
         let wire_bytes = self.wire_frame_bytes(encoded.payload.len());
+        if !self.stamp_valid(stamp.as_ref()) {
+            self.drop_outbound();
+            return Ok(None);
+        }
         if wire_bytes as f64 > self.budget.tokens {
             self.drop_outbound();
             return Ok(None);
         }
         let packets = self.packetizer.packetize(&encoded)?;
+        if !self.stamp_valid(stamp.as_ref()) {
+            self.drop_outbound();
+            return Ok(None);
+        }
         self.last_outbound_info = OutboundFrameInfo::from_encoded(&encoded);
+        self.outbound_stamp = stamp.clone();
+        self.encoded_stamp = stamp.clone();
         self.budget.tokens -= wire_bytes as f64;
         self.force_next_keyframe = false;
         self.telemetry.encoded_frames = self.telemetry.encoded_frames.saturating_add(1);
@@ -710,7 +834,14 @@ impl ScreenSharePipeline {
         if encoded.keyframe {
             self.telemetry.keyframes_sent = self.telemetry.keyframes_sent.saturating_add(1);
         }
+        if !self.stamp_valid(stamp.as_ref()) {
+            self.last_outbound_info = None;
+            self.outbound_stamp = None;
+            self.drop_outbound();
+            return Ok(None);
+        }
         self.publish_preview(frame);
+        self.preview_stamp = stamp;
         self.rate_started.get_or_insert(now);
         while self
             .rate_samples
@@ -829,6 +960,10 @@ impl ScreenSharePipeline {
         self.preview = Some(frame);
     }
 }
+
+#[cfg(test)]
+#[path = "capture_pipeline_tests.rs"]
+mod capture_pipeline_tests;
 
 #[cfg(test)]
 mod tests {

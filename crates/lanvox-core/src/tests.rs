@@ -2774,6 +2774,160 @@ fn stream_test_packets(timeline: lanvox_video::FrameTimeline) -> Vec<VideoPacket
 }
 
 #[tokio::test]
+async fn guarded_stream_resize_preserves_identity_but_never_publishes_closed_child() {
+    let (engine, _) = lifecycle_engine().await;
+    let root = lanvox_transport::MediaSendAuthority::new();
+    assert!(engine.begin_local_stream_guarded(root.fence()).is_none());
+    let child = root.child().unwrap();
+    let pending = engine.begin_local_stream().unwrap();
+    let first = engine
+        .replace_local_stream_guarded(&pending, child.fence())
+        .unwrap();
+    let packets = stream_test_packets(first.frame_timeline());
+    let metadata = stream_test_metadata();
+    assert!(engine.publish_local_stream(&first, metadata.clone(), packets[0].header.frame_id));
+    assert!(engine
+        .state
+        .read()
+        .unwrap()
+        .stream_packets_are_current(&first, &packets));
+    assert!(engine
+        .replace_local_stream_guarded(&first, child.fence())
+        .is_none());
+    assert!(engine.replace_local_stream(&first).is_none());
+    let other = lanvox_transport::MediaSendAuthority::new();
+    assert!(engine
+        .replace_local_stream_guarded(&first, other.child().unwrap().fence())
+        .is_none());
+    child.revoke(); // Native resize retires before entering core.
+    assert!(engine.suspend_local_stream_for_resize(&first));
+    assert!(engine.is_local_stream_current(&first));
+    assert!(!engine.publish_local_stream(&first, metadata.clone(), packets[0].header.frame_id));
+    assert!(!engine
+        .state
+        .read()
+        .unwrap()
+        .stream_packets_are_current(&first, &packets));
+    assert!(engine
+        .snapshot()
+        .room_state
+        .members
+        .values()
+        .all(|member| member.active_stream.is_none()));
+    let fresh = root.child().unwrap();
+    let second = engine
+        .replace_local_stream_guarded(&first, fresh.fence())
+        .unwrap();
+    let new_packets = stream_test_packets(second.frame_timeline());
+    assert!(engine.publish_local_stream(&second, metadata, new_packets[0].header.frame_id));
+    assert!(!engine.stop_local_stream_fail_closed(&first));
+    assert!(fresh.fence().is_current());
+    root.revoke();
+    assert!(!engine
+        .state
+        .read()
+        .unwrap()
+        .stream_packets_are_current(&second, &new_packets));
+    assert!(engine.stop_local_stream_fail_closed(&second));
+    assert!(!engine.is_local_stream_current(&second));
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn guarded_queued_send_cannot_cross_synchronous_stop_or_room_replacement() {
+    let (engine, _) = lifecycle_engine().await;
+    let root = lanvox_transport::MediaSendAuthority::new();
+    let child = root.child().unwrap();
+    let lease = engine.begin_local_stream_guarded(child.fence()).unwrap();
+    let packets = stream_test_packets(lease.frame_timeline());
+    assert!(engine.publish_local_stream(
+        &lease,
+        stream_test_metadata(),
+        packets[0].header.frame_id
+    ));
+    let session = engine.session.lock().await;
+    let sending = engine.clone();
+    let old = lease.clone();
+    let queued =
+        tokio::spawn(async move { sending.send_video_packets_for_stream(&old, packets).await });
+    assert!(engine.stop_local_stream_fail_closed(&lease));
+    assert!(!child.fence().is_current());
+    let successor_root = lanvox_transport::MediaSendAuthority::new();
+    let successor = successor_root.child().unwrap();
+    let current = engine
+        .begin_local_stream_guarded(successor.fence())
+        .unwrap();
+    assert!(!engine.stop_local_stream_fail_closed(&lease));
+    assert!(successor.fence().is_current());
+    drop(session);
+    assert_eq!(queued.await.unwrap(), 0);
+    engine.leave_room().await.unwrap();
+    assert!(
+        !successor.fence().is_current(),
+        "room teardown retires its child"
+    );
+    assert!(engine
+        .replace_local_stream_guarded(&current, successor_root.child().unwrap().fence())
+        .is_none());
+}
+
+#[tokio::test]
+async fn capture_source_root_cannot_bind_again_after_leave_and_rejoin_same_room() {
+    let (engine, _) = lifecycle_engine().await;
+    let root = lanvox_transport::MediaSendAuthority::new();
+    let first = engine
+        .begin_local_stream_guarded(root.child().unwrap().fence())
+        .unwrap();
+    let old_room = first.room_generation;
+    engine.leave_room().await.unwrap();
+    engine
+        .create_room(
+            "same room".into(),
+            NetworkMode::Tailscale,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(engine.room_generation().unwrap().0, old_room);
+    let fresh_child = root.child().unwrap(); // Source is open, but pinned to its original room.
+    assert!(engine
+        .begin_local_stream_guarded(fresh_child.fence())
+        .is_none());
+    let new_pending = engine.begin_local_stream().unwrap();
+    assert!(engine
+        .replace_local_stream_guarded(&new_pending, fresh_child.fence())
+        .is_none());
+    assert!(engine.is_local_stream_current(&new_pending));
+    let new_root = lanvox_transport::MediaSendAuthority::new();
+    assert!(engine
+        .replace_local_stream_guarded(&new_pending, new_root.child().unwrap().fence())
+        .is_some());
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn guarded_stop_recovers_poison_without_claiming_presence_was_cleared() {
+    let (engine, _) = lifecycle_engine().await;
+    let root = lanvox_transport::MediaSendAuthority::new();
+    let child = root.child().unwrap();
+    let lease = engine.begin_local_stream_guarded(child.fence()).unwrap();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = engine.state.write().unwrap();
+        panic!("injected stream publication transaction panic");
+    }))
+    .is_err());
+    assert!(!engine.stop_local_stream_fail_closed(&lease));
+    assert!(!child.fence().is_current());
+    assert!(!engine.suspend_local_stream_for_resize(&lease));
+    // Restore only the test lock to permit normal room cleanup. Production
+    // intentionally retains poison and cannot reopen this authority.
+    engine.state.clear_poison();
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
 async fn local_stream_leases_publish_once_and_isolate_stop_replacement_and_rooms() {
     let engine = Arc::new(LanVoxEngine::new(
         Arc::new(TestAdapter::new(NetworkMode::Tailscale, 16)),

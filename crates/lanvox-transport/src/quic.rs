@@ -12,10 +12,11 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 
+use crate::send_fence::poll_fenced;
 use crate::socket::{DatagramIo, UDP_MTU};
 use crate::tls::{self, CertificateFingerprint, QuicIdentity};
 use crate::{
-    MediaRecoveryChannel, PrioritySendQueue, QueuedMediaPacket, RecoveryTelemetry,
+    MediaRecoveryChannel, MediaSendFence, PrioritySendQueue, QueuedMediaPacket, RecoveryTelemetry,
     RETRANSMIT_HISTORY,
 };
 
@@ -253,6 +254,14 @@ impl MediaQueue {
         if self.closed {
             return Err(TransportError::Closed);
         }
+        if packets.iter().any(|packet| {
+            packet
+                .fence
+                .as_ref()
+                .is_some_and(|fence| !fence.is_current())
+        }) {
+            return Err(TransportError::Closed);
+        }
         if packets.len() > QUEUE_LIMIT.saturating_sub(self.len) {
             if packets
                 .iter()
@@ -277,9 +286,20 @@ impl MediaQueue {
             return None;
         }
         debug_assert!(self.inflight.is_none());
-        let packet = self.queue.pop_packet()?;
-        self.inflight = Some(packet.enqueued_at);
-        Some(packet)
+        while let Some(packet) = self.queue.pop_packet() {
+            if packet
+                .fence
+                .as_ref()
+                .is_some_and(|fence| !fence.is_current())
+            {
+                self.len -= 1;
+                self.bytes -= MEDIA_HEADER_LEN + packet.payload.len();
+                continue;
+            }
+            self.inflight = Some(packet.enqueued_at);
+            return Some(packet);
+        }
+        None
     }
 
     fn reselect(&mut self, packet: QueuedMediaPacket) -> bool {
@@ -287,6 +307,13 @@ impl MediaQueue {
             return false;
         }
         debug_assert!(self.inflight.is_some());
+        if packet
+            .fence
+            .as_ref()
+            .is_some_and(|fence| !fence.is_current())
+        {
+            return self.complete(&packet, false);
+        }
         self.queue.push_packet_front(packet);
         self.inflight = None;
         true
@@ -482,6 +509,7 @@ impl QuicPeerSession {
                         let mut wire = BytesMut::with_capacity(MEDIA_HEADER_LEN + payload.len());
                         wire.extend_from_slice(&header.encode());
                         wire.extend_from_slice(payload);
+                        let send_fence = packet.fence.clone();
                         // Only this worker can send media. Reselect when a voice
                         // enqueue interrupts an unsent/congested video packet.
                         let expired = async {
@@ -501,7 +529,13 @@ impl QuicPeerSession {
                                 recovery.lock().unwrap().record_expired_drop();
                                 continue;
                             }
-                            result = connection.send_datagram_wait(wire.freeze()) => result,
+                            result = poll_fenced(send_fence.as_ref(), connection.send_datagram_wait(wire.freeze())) => result,
+                        };
+                        let Some(result) = result else {
+                            if !media.lock().unwrap().complete(&packet, false) {
+                                return;
+                            }
+                            continue;
                         };
                         if let Err(error) = result {
                             tracing::debug!(%error, "QUIC media sender stopped");
@@ -515,7 +549,12 @@ impl QuicPeerSession {
                         if packet.retransmit_of.is_some() {
                             recovery.record_retransmit_sent();
                         } else {
-                            recovery.record_sent(packet.header, packet.payload, Instant::now());
+                            recovery.record_sent_fenced(
+                                packet.header,
+                                packet.payload,
+                                Instant::now(),
+                                packet.fence,
+                            );
                         }
                     }
                 }
@@ -675,6 +714,22 @@ impl QuicPeerSession {
         &self,
         packets: Vec<(MediaPacketHeader, Bytes)>,
     ) -> Result<(), TransportError> {
+        self.enqueue_media_batch_inner(packets, None)
+    }
+
+    pub fn enqueue_media_batch_fenced(
+        &self,
+        packets: Vec<(MediaPacketHeader, Bytes)>,
+        fence: MediaSendFence,
+    ) -> Result<(), TransportError> {
+        self.enqueue_media_batch_inner(packets, Some(fence))
+    }
+
+    fn enqueue_media_batch_inner(
+        &self,
+        packets: Vec<(MediaPacketHeader, Bytes)>,
+        fence: Option<MediaSendFence>,
+    ) -> Result<(), TransportError> {
         if self.connection.close_reason().is_some() {
             return Err(TransportError::Closed);
         }
@@ -691,6 +746,7 @@ impl QuicPeerSession {
             packets
                 .into_iter()
                 .map(|(header, payload)| QueuedMediaPacket {
+                    fence: fence.clone(),
                     header,
                     payload,
                     retransmit_of: None,
@@ -753,6 +809,7 @@ impl QuicPeerSession {
             packets
                 .into_iter()
                 .map(|packet| QueuedMediaPacket {
+                    fence: packet.fence,
                     header: packet.header,
                     payload: packet.payload,
                     retransmit_of: Some(packet.sent_at),
@@ -867,11 +924,47 @@ mod tests {
 
     fn queued(kind: MediaPacketType, seq: u16, now: Instant) -> QueuedMediaPacket {
         QueuedMediaPacket {
+            fence: None,
             header: header(kind, seq),
             payload: Bytes::from_static(b"test"),
             retransmit_of: None,
             enqueued_at: now,
         }
+    }
+
+    #[test]
+    fn retired_queued_selected_and_reselected_packets_release_capacity() {
+        let now = Instant::now();
+        let root = crate::MediaSendAuthority::new();
+        let child = root.child().unwrap();
+        let mut queue = MediaQueue::default();
+        let mut guarded = queued(MediaPacketType::Video, 1, now);
+        guarded.fence = Some(child.fence());
+        queue.admit(vec![guarded.clone(), guarded.clone()]).unwrap();
+        let selected = queue.pop().unwrap();
+        assert!(queue.reselect(selected));
+        let selected = queue.pop().unwrap();
+        child.revoke();
+        assert!(queue.reselect(selected)); // drops selected instead of restoring it
+        assert_eq!(queue.len, 1);
+        assert!(queue.pop().is_none()); // drops queued without an inflight leak
+        assert_eq!((queue.len, queue.bytes, queue.inflight), (0, 0, None));
+        assert!(matches!(
+            queue.admit(vec![guarded]),
+            Err(TransportError::Closed)
+        ));
+        queue
+            .admit(
+                (0..QUEUE_LIMIT)
+                    .map(|n| queued(MediaPacketType::Voice, n as u16, now))
+                    .collect(),
+            )
+            .unwrap();
+        assert_eq!(queue.len, QUEUE_LIMIT);
+        assert_eq!(
+            queue.pop().unwrap().header.packet_type,
+            MediaPacketType::Voice
+        );
     }
 
     #[test]
@@ -1026,6 +1119,145 @@ mod tests {
         assert!(!queue.complete(&packet, true));
         assert!(!queue.reselect(packet));
         assert_eq!(queue.video_quic_accepted_packets, 0);
+    }
+
+    #[tokio::test]
+    async fn real_quic_fenced_pending_send_cancels_without_backend_release_or_repair() {
+        use std::sync::atomic::AtomicBool;
+        struct GatedSocket {
+            inner: StdUdpDatagramSocket,
+            blocked: AtomicBool,
+            entered: Notify,
+            release: Notify,
+        }
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for GatedSocket {
+            fn local_addr(&self) -> Result<SocketAddr, lanvox_net::NetError> {
+                self.inner.local_addr()
+            }
+            async fn send_to(
+                &self,
+                buf: &[u8],
+                target: SocketAddr,
+            ) -> Result<usize, lanvox_net::NetError> {
+                while self.blocked.load(Ordering::Acquire) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.inner.send_to(buf, target).await
+            }
+            async fn recv_from(
+                &self,
+                buf: &mut [u8],
+            ) -> Result<(usize, SocketAddr), lanvox_net::NetError> {
+                self.inner.recv_from(buf).await
+            }
+        }
+        timeout(Duration::from_secs(15), async {
+            let alice = QuicIdentity::generate().unwrap();
+            let bob = QuicIdentity::generate().unwrap();
+            let backend = Arc::new(GatedSocket {
+                inner: StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap(),
+                blocked: AtomicBool::new(false),
+                entered: Notify::new(),
+                release: Notify::new(),
+            });
+            let a =
+                QuicMediaEndpoint::from_socket(backend.clone(), &alice, vec![bob.fingerprint()])
+                    .unwrap();
+            let b = QuicMediaEndpoint::bind_udp(
+                "127.0.0.1:0".parse().unwrap(),
+                &bob,
+                vec![alice.fingerprint()],
+            )
+            .await
+            .unwrap();
+            let (outgoing, incoming) = tokio::join!(a.connect(b.local_addr().unwrap()), b.accept());
+            let outgoing = outgoing.unwrap();
+            let incoming = incoming.unwrap();
+            outgoing.ping().await.unwrap();
+            backend.blocked.store(true, Ordering::Release);
+            let root = crate::MediaSendAuthority::new();
+            let child = root.child().unwrap();
+            let payload = Bytes::from(vec![8; 1000]);
+            outgoing
+                .enqueue_media_batch_fenced(
+                    (0..QUEUE_LIMIT)
+                        .map(|seq| {
+                            let mut h = header(MediaPacketType::Video, seq as u16);
+                            h.payload_len = payload.len() as u16;
+                            (h, payload.clone())
+                        })
+                        .collect(),
+                    child.fence(),
+                )
+                .unwrap();
+            backend.entered.notified().await;
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let observation = outgoing.media_send_observation().unwrap();
+                    if outgoing.media.lock().unwrap().inflight.is_some()
+                        && observation.pending_packets > 0
+                        && observation.video_quic_accepted_packets > 0
+                        && observation.quic_datagram_buffer_available
+                            < MEDIA_HEADER_LEN + payload.len()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("real Quinn congestion reaches pending fenced send");
+            root.revoke();
+            // The backend is STILL blocked. Only fence cancellation can finish
+            // the selected future and drain the now-retired application queue.
+            let accepted = timeout(Duration::from_secs(3), async {
+                loop {
+                    let observation = outgoing.media_send_observation().unwrap();
+                    if observation.pending_packets == 0 {
+                        assert_eq!(observation.pending_bytes, 0);
+                        break observation.video_quic_accepted_packets;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("revoke wakes real pending send without socket progress");
+            assert!(accepted > 0 && accepted < QUEUE_LIMIT as u64);
+            assert!(!outgoing
+                .retransmit(MediaPacketType::Video as u8, 0)
+                .unwrap());
+            backend.blocked.store(false, Ordering::Release);
+            backend.release.notify_one();
+            outgoing
+                .enqueue_media(
+                    header(MediaPacketType::Voice, 6000),
+                    Bytes::from_static(b"live"),
+                )
+                .unwrap();
+            loop {
+                let (h, bytes) = incoming.recv_media().await.unwrap();
+                if h.packet_type == MediaPacketType::Voice {
+                    assert_eq!(bytes.as_ref(), b"live");
+                    break;
+                }
+                // Packets accepted BEFORE revoke may remain in Quinn/kernel.
+            }
+            assert_eq!(
+                outgoing
+                    .media_send_observation()
+                    .unwrap()
+                    .video_quic_accepted_packets,
+                accepted
+            );
+            outgoing.close();
+            incoming.close();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

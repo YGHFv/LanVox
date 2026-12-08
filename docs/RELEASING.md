@@ -110,12 +110,18 @@ docker exec lanvox-node lanvox-server healthcheck
 
 Docker 使用根锁文件，仅构建 `lanvox-server`，镜像不包含桌面前端或 Android 密钥。现有 Compose 保留本地 build 模式；使用 GHCR 镜像时可通过自己的 Compose 覆盖 `image`，并使用 `--no-build` 启动。镜像提供 HTTP 控制平面，外部 EasyTier 中继、Tailscale 和 SFU 的配置边界见现有部署文档与 Compose 注释。
 
+## 阶段 16 源码验证状态
+
+2026-12-09 的本地集中门槛已完成：根工作区 456 项通过、3 项忽略；Video 分项 104 项通过、3 项忽略（已包含于根工作区，不重复相加）；Tauri 65 项通过、2 项忽略；前端生产构建和 113 项回归；无 Opus audio 48 项、core 111 项；两个工作区严格 Clippy，以及 Android ARM64 Rust check 均通过。自有 WARP 纹理 smoke 1 项通过，未调用 StartCapture，不是实际窗口捕获证明。
+
+源码与必要日志正在归档至本地 ignored `.packaging/archives/20261209-strict-window-capture/`；仅普通推送通过审查的源码、测试与文档。新 SHA 的 CI 与分发 artifacts 仍待实际运行，不将当前源码写成已发布安装包。Stage15 的 Windows CI 曾因 fixed-tick 播放测试 fixture 失败，相关 fixture 本阶段已修复；原失败运行仍按失败记录，新提交须独立验证。
+
 ## 发布验收边界
 
 自动构建和签名校验之外，正式发布前仍需要 Windows 安装/卸载、Android 签名安装/升级、实际联网与音频设备验收。Android 0.1.2 已实现麦克风运行时授权及前台 Service；打包通过仍不能替代权限、路由、系统栏和后台行为的真机验收。具体原生生命周期工作列在 [ANDROID.md](ANDROID.md)。
 
 
-0.1.2 两端应同时升级。桌面屏幕共享现在使用 OpenH264 软件编码，分辨率上限按 1080p / 1440p 实际传入，保留源宽高比且不放大小窗口，I420 最多裁去一个奇数边缘像素。例如 16:10 显示器在 1080p 上限下输出 1728×1080。60/120 FPS 是采集目标，不是所有 CPU 上的性能保证。界面移除尚未实现的 AV1 / HEVC 选择。显示器及完整位于单显示器内的可见窗口优先使用 DXGI Desktop Duplication；窗口每帧重新读取边界并裁剪。旋转屏幕、跨屏窗口、设备丢失或不支持复制时回退 GDI，5 秒后重试；遮挡窗口仍只能获得桌面可见内容。当前仍有 GPU 到 CPU 读回和软件编码，并非硬件编码或零拷贝。`LVH4` 是携带尺寸和时间戳的 H.264 Annex-B 封装，由 LanVox Screen 流分发；旧 `LVSC` 解码路径保留。接收端在调用原生解码器前检查 SPS 尺寸，帧丢失会经认证 QUIC 控制通道请求关键帧。WebView 预览使用 JPEG 压缩与约 30 Hz 拉取，与网络视频帧率分开。
+0.1.2 协议升级要求两端同时升级。桌面屏幕共享使用 OpenH264 软件编码，分辨率上限按 1080p / 1440p 实际传入，保留源宽高比且不放大小窗口，I420 最多裁去一个奇数边缘像素。例如 16:10 显示器在 1080p 上限下输出 1728×1080。60/120 FPS 是采集目标，不是所有 CPU 上的性能保证。界面移除尚未实现的 AV1 / HEVC 选择。显示器保留 DXGI Desktop Duplication / GDI 兼容采集与有界重试。阶段 16 当前源码将窗口改为严格 WGC CPU 读回；失败或关闭不自动回退桌面矩形，本地源码门槛已完成，新提交 CI 与真实窗口和设备验收仍待完成，不能把当前源码写成已发布安装包能力，见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。此前版本的窗口路径按桌面可见内容裁剪，不能把新版严格源语义追溯到旧安装包。当前仍有 GPU 到 CPU 读回和软件编码，并非硬件编码或零拷贝。`LVH4` 是携带尺寸和时间戳的 H.264 Annex-B 封装，由 LanVox Screen 流分发；旧 `LVSC` 解码路径保留。接收端在调用原生解码器前检查 SPS 尺寸，帧丢失会经认证 QUIC 控制通道请求关键帧。WebView 预览使用 JPEG 压缩与约 30 Hz 拉取，与网络视频帧率分开。
 
 `cargo run --release -p lanvox-video --example screen_benchmark` 在本机显示器上只读取并编码 120 帧，不保存或发送画面。测量包含采集与编码，不包含网络和 WebView 绘制，不能作为两端端到端 FPS。Windows 构建需要 NASM 才能启用 OpenH264 x64 SIMD；本地打包脚本缺少 NASM 时会明确报错，CI 也会安装。
 

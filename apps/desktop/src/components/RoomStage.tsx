@@ -106,6 +106,26 @@ function codecBackendLabel(backend: string | undefined): string {
   }
 }
 
+function captureLabel(telemetry: VideoTelemetry): string {
+  switch (telemetry.capture_state) {
+    case "active": return telemetry.preview_valid ? "预览推流中" : "等待有效画面";
+    case "waiting_frame": return "等待首个有效画面";
+    case "resize_pending": return "窗口尺寸变化，等待新画面";
+    case "stopped": return "共享已停止";
+    case "failed": return "共享已终止，请重新选择源";
+    default: return "采集状态尚未确认";
+  }
+}
+
+function captureBackendLabel(telemetry: VideoTelemetry): string {
+  switch (telemetry.capture_backend) {
+    case "wgc_cpu": return "WGC 窗口采集 · CPU 读回";
+    case "desktop_compatible": return "桌面采集（DXGI/GDI）";
+    case "synthetic": return "演示画面";
+    default: return "采集后端尚未确认";
+  }
+}
+
 function ScreenStage() {
   const { preferences, videoCapabilities, remoteVideoPeers, setPreferences, notify } = useLanVoxStore();
   const stageRef = useRef<HTMLElement>(null);
@@ -122,6 +142,12 @@ function ScreenStage() {
   const [videoTelemetry, setVideoTelemetry] = useState<VideoTelemetry>(emptyVideoTelemetry);
   const [liveFrames, setLiveFrames] = useState(0);
   const [watchPeerId, setWatchPeerId] = useState<string | null>(null);
+  const shareOperation = useRef(0);
+  const sourceRequest = useRef(0);
+  const operationBusy = useRef(false);
+  const sharingRef = useRef(sharing);
+  sharingRef.current = sharing;
+  const live = sharing && videoTelemetry.capture_state === "active" && videoTelemetry.preview_valid === true;
 
   const watchedPeer = watchPeerId ? remoteVideoPeers.find((p) => p.peer_id === watchPeerId) ?? null : null;
 
@@ -133,6 +159,8 @@ function ScreenStage() {
 
   useEffect(() => {
     return () => {
+      ++shareOperation.current;
+      ++sourceRequest.current;
       if (isTauri) void lanvoxApi.stopScreenShare().catch(() => {});
     };
   }, []);
@@ -147,14 +175,24 @@ function ScreenStage() {
     }
     let inFlight = false;
     const poll = async () => {
-      if (inFlight || disposed) return;
+      if (inFlight || disposed || operationBusy.current) return;
       inFlight = true;
+      const operation = shareOperation.current;
       try {
         const telemetry = await lanvoxApi.getVideoTelemetry();
-        if (disposed) return;
+        if (disposed || operation !== shareOperation.current) return;
         setVideoTelemetry(telemetry);
+        if (telemetry.capture_state === "stopped" || telemetry.capture_state === "failed") {
+          ++sourceRequest.current;
+          setSourcesLoading(false);
+          setSharing(false);
+          setSelectedSource(null);
+          setPreferences({ sourceTitle: "" });
+        }
       } catch {
-        /* keep current frame on transient poll error */
+        if (!disposed && operation === shareOperation.current) setVideoTelemetry((current) => ({
+          ...current, capture_state: "unknown", preview_valid: false,
+        }));
       } finally {
         inFlight = false;
       }
@@ -168,41 +206,78 @@ function ScreenStage() {
   }, [sharing, preferences.fps]);
 
   async function beginShare(source: PreviewCaptureSource, settings = preferences) {
-    if (shareBusy) return;
+    if (operationBusy.current) return;
+    const operation = ++shareOperation.current;
+    operationBusy.current = true;
     setShareBusy(true);
+    setSelectedSource(source);
+    setVideoTelemetry(emptyVideoTelemetry());
     try {
       const [maxWidth, maxHeight] = settings.resolution === "1440p" ? [2560, 1440] : [1920, 1080];
       const targetFps = Number(settings.fps);
       const telemetry = await lanvoxApi.startScreenShare(source.id, maxWidth, maxHeight, targetFps);
+      if (operation !== shareOperation.current) return;
       setSelectedSource(source);
       setVideoTelemetry(telemetry);
       setLiveFrames(0);
-      setSharing(true);
-      notify(`已开始共享「${source.title}」`);
+      setSharing(telemetry.active);
+      if (telemetry.capture_state === "failed" || telemetry.capture_state === "stopped") {
+        ++sourceRequest.current;
+        setSourcesLoading(false);
+        setSelectedSource(null);
+        setPreferences({ sourceTitle: "" });
+      }
+      notify(`「${source.title}」：${captureLabel(telemetry)}`);
     } catch (error) {
       // Replacing a source can stop the old native pipeline before failing.
       // Reflect that state instead of leaving a stale LIVE indicator behind.
       const current = await lanvoxApi.getVideoTelemetry().catch(() => emptyVideoTelemetry());
+      if (operation !== shareOperation.current) return;
       setVideoTelemetry(current);
       setSharing(current.active);
+      if (!current.active) {
+        ++sourceRequest.current;
+        setSourcesLoading(false);
+        setSelectedSource(null);
+        setPreferences({ sourceTitle: "" });
+      }
       notify(`启动屏幕共享失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      setShareBusy(false);
+      if (operation === shareOperation.current) {
+        operationBusy.current = false;
+        setShareBusy(false);
+      }
     }
   }
 
   async function endShare() {
+    const operation = ++shareOperation.current;
+    ++sourceRequest.current;
+    setSourcesLoading(false);
+    operationBusy.current = true;
+    setShareBusy(true);
     setSharing(false);
     setLiveFrames(0);
     try {
-      setVideoTelemetry(await lanvoxApi.stopScreenShare());
+      const telemetry = await lanvoxApi.stopScreenShare();
+      if (operation !== shareOperation.current) return;
+      setVideoTelemetry(telemetry);
+      notify(telemetry.capture_cleanup_confirmed ? "已停止屏幕共享" : "停止已请求，原生资源退出尚未确认");
     } catch {
-      setVideoTelemetry(emptyVideoTelemetry());
+      if (operation === shareOperation.current) {
+        setVideoTelemetry(emptyVideoTelemetry());
+        notify("停止状态尚未确认，请重试");
+      }
+    } finally {
+      if (operation === shareOperation.current) {
+        operationBusy.current = false;
+        setShareBusy(false);
+      }
     }
-    notify("已停止屏幕共享");
   }
 
   async function loadCaptureSources() {
+    const request = ++sourceRequest.current;
     if (!isTauri) {
       setSources(fallbackPreviewSources);
       setSelectedSource((current) => current ?? fallbackPreviewSources.find((item) => item.kind === preferences.sourceKind && item.title === preferences.sourceTitle) ?? null);
@@ -212,25 +287,22 @@ function ScreenStage() {
     setSourcesLoading(true);
     try {
       const nativeList = await lanvoxApi.listCaptureSources();
-      if (nativeList.length > 0) {
-        const mapped = nativeList.map(mapNativeSource);
-        setSources(mapped);
-        // OS window handles are transient. Restore by kind + title after a fresh
-        // enumeration, and require a new explicit start before capturing.
-        if (!selectedSource && preferences.sourceTitle) {
-          setSelectedSource(mapped.find((item) => item.kind === preferences.sourceKind && item.title === preferences.sourceTitle) ?? null);
-        }
-        setUsingNativeSources(true);
-      } else {
-        setSources([]);
-        setUsingNativeSources(true);
-      }
+      if (request !== sourceRequest.current) return;
+      const mapped = nativeList.map(mapNativeSource);
+      setSources(mapped);
+      // Restoring a display choice never grants native source authority.
+      setSelectedSource((current) => {
+        if (current) return sharingRef.current ? current : mapped.find((item) => item.id === current.id) ?? null;
+        return preferences.sourceTitle ? mapped.find((item) => item.kind === preferences.sourceKind && item.title === preferences.sourceTitle) ?? null : null;
+      });
+      setUsingNativeSources(true);
     } catch {
+      if (request !== sourceRequest.current) return;
       setSources([]);
       setUsingNativeSources(false);
       notify("无法读取系统共享源，请刷新后重试。");
     } finally {
-      setSourcesLoading(false);
+      if (request === sourceRequest.current) setSourcesLoading(false);
     }
   }
 
@@ -259,9 +331,9 @@ function ScreenStage() {
             {watchedPeer
               ? `观看 ${peerName(watchedPeer.peer_id)}`
               : sharing
-                ? "预览推流中"
+                ? captureLabel(videoTelemetry)
                 : selectedSource
-                  ? "源已就绪"
+                  ? "已选择，启动时验证"
                   : "选择共享源"}
           </Tag>
         </span>
@@ -401,6 +473,7 @@ function ScreenStage() {
                       key={src.id}
                       type="button"
                       className={`source-card ${active ? "is-active" : ""}`}
+                      disabled={shareBusy}
                       onClick={() => {
                         setPreferences({ sourceTitle: src.title, sourceKind: src.kind });
                         setPickerOpen(false);
@@ -446,12 +519,12 @@ function ScreenStage() {
             )}
             <div className="stage-live-bar">
               <div className="stage-live-metrics mono">
-                <span className="dot green" />
-                <span>LIVE</span>
+                <span className={`dot ${live ? "green" : ""}`} />
+                <span>{live ? isTauri ? "LIVE" : "演示" : captureLabel(videoTelemetry)}</span>
                 <span>
                   {videoTelemetry.width > 0
-                    ? `${videoTelemetry.width}×${videoTelemetry.height}`
-                    : preferences.resolution}
+                    && live ? `${videoTelemetry.width}×${videoTelemetry.height}`
+                    : "等待实际尺寸"}
                 </span>
                 <span>
                   {isTauri
@@ -461,6 +534,7 @@ function ScreenStage() {
                 {isTauri && <span title="本机实际编码输出速率，不代表网络可用带宽">输出 {videoTelemetry.bitrate_kbps} kbps</span>}
                 {isTauri && videoTelemetry.target_bitrate_kbps !== null && <span title="按当前成员的发送压力调整的编码预算；持续健康活动后缓慢恢复，不代表接收端确认速率">目标 {videoTelemetry.target_bitrate_kbps} kbps</span>}
                 {isTauri && <>
+                  <span>{captureBackendLabel(videoTelemetry)}</span>
                   <span title={`本机采集、校验与初始缩放最近值 / EWMA，${videoTelemetry.capture_timing?.samples ?? 0} 次调用；不含传输和绘制时间`}>
                     采集/缩放 {timingLabel(videoTelemetry.capture_timing)}
                   </span>
@@ -498,6 +572,7 @@ function ScreenStage() {
             <CheckCircle2 size={24} className="text-green" />
             <strong>已选定：{selectedSource.title}</strong>
             <small className="mono">
+              {captureLabel(videoTelemetry)}{videoTelemetry.last_error ? ` · ${videoTelemetry.last_error}` : ""}<br />
               {selectedSource.resolution} → 目标 {preferences.resolution} · {preferences.fps} FPS · {preferences.codec} ·{" "}
               麦克风语音 · 进程内录待接入
             </small>
@@ -532,7 +607,7 @@ function ScreenStage() {
             <strong>暂无屏幕共享</strong>
             <small>
               {videoCapabilities
-                ? `已探测采集能力：${videoCapabilities.capture_backends.join(" / ") || "CPU"} · ${
+                ? `系统候选采集接口：${videoCapabilities.capture_backends.join(" / ") || "未报告"}（以启动结果为准） · ${
                     "麦克风语音"
                   } · 上限 ${videoCapabilities.max_fps} FPS`
                   : "正在检测屏幕采集能力…"}
@@ -542,6 +617,10 @@ function ScreenStage() {
             </button>
           </div>
         )}
+        {!sharing && !selectedSource && (videoTelemetry.capture_state === "failed" || videoTelemetry.capture_state === "stopped") && <p role="status">
+          {captureLabel(videoTelemetry)}{videoTelemetry.last_error ? ` · ${videoTelemetry.last_error}` : ""}
+          {!videoTelemetry.capture_cleanup_confirmed ? " · 原生资源退出尚未确认" : ""}
+        </p>}
       </div>
 
       <div className="stage-toolbar">

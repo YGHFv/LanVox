@@ -332,6 +332,12 @@ function normalizeVideoStageTiming(value: Partial<VideoStageTiming> | null | und
 
 export interface VideoTelemetry {
   active: boolean;
+  capture_state?: "unknown" | "stopped" | "waiting_frame" | "active" | "resize_pending" | "failed";
+  capture_backend?: "unknown" | "wgc_cpu" | "desktop_compatible" | "synthetic";
+  /** Presentation identity only; never a capture permission. */
+  source_generation?: string | null;
+  preview_valid?: boolean;
+  capture_cleanup_confirmed?: boolean;
   source_id: string | null;
   source_title: string | null;
   width: number;
@@ -366,6 +372,11 @@ export interface VideoPreviewFrame {
 export function emptyVideoTelemetry(): VideoTelemetry {
   return {
     active: false,
+    capture_state: "unknown",
+    capture_backend: "unknown",
+    source_generation: null,
+    preview_valid: false,
+    capture_cleanup_confirmed: false,
     source_id: null,
     source_title: null,
     width: 0,
@@ -393,6 +404,14 @@ export function normalizeVideoTelemetry(telemetry: VideoTelemetry): VideoTelemet
   return {
     ...emptyVideoTelemetry(),
     ...telemetry,
+    capture_state: ["stopped", "waiting_frame", "active", "resize_pending", "failed"].includes(telemetry.capture_state ?? "")
+      ? telemetry.capture_state : "unknown",
+    capture_backend: ["wgc_cpu", "desktop_compatible", "synthetic"].includes(telemetry.capture_backend ?? "")
+      ? telemetry.capture_backend : "unknown",
+    source_generation: typeof telemetry.source_generation === "string" && /^(0|[1-9]\d{0,19})$/.test(telemetry.source_generation)
+      ? telemetry.source_generation : null,
+    preview_valid: telemetry.preview_valid === true,
+    capture_cleanup_confirmed: telemetry.capture_cleanup_confirmed === true,
     target_bitrate_kbps: typeof telemetry.target_bitrate_kbps === "number" && Number.isFinite(telemetry.target_bitrate_kbps)
       && telemetry.target_bitrate_kbps >= 0 && telemetry.target_bitrate_kbps <= 0xffff_ffff
       ? Math.floor(telemetry.target_bitrate_kbps) : null,
@@ -1230,6 +1249,10 @@ export const lanvoxApi = {
     return {
       ...emptyVideoTelemetry(),
       active: true,
+      capture_state: "active",
+      capture_backend: "synthetic",
+      source_generation: "1",
+      preview_valid: true,
       source_id: sourceId,
       source_title: "浏览器演示共享源",
       width: maxWidth,
@@ -1242,7 +1265,7 @@ export const lanvoxApi = {
 
   async stopScreenShare(): Promise<VideoTelemetry> {
     if (isTauri) return normalizeVideoTelemetry(await invoke<VideoTelemetry>("stop_screen_share", {}));
-    return emptyVideoTelemetry();
+    return { ...emptyVideoTelemetry(), capture_state: "stopped", capture_backend: "synthetic", capture_cleanup_confirmed: true };
   },
 
   async getVideoTelemetry(): Promise<VideoTelemetry> {

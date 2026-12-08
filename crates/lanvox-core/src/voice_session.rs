@@ -653,6 +653,22 @@ impl VoiceSession {
     /// Packetize below the negotiated QUIC payload ceiling (1100 is conservative
     /// for the transport's 1200-byte MTU). The media stream ID is reserved as 2.
     pub fn send_video_packets(&self, packets: &[VideoPacket]) -> usize {
+        self.send_video_packets_inner(packets, None)
+    }
+
+    pub(crate) fn send_video_packets_fenced(
+        &self,
+        packets: &[VideoPacket],
+        fence: &lanvox_transport::MediaSendFence,
+    ) -> usize {
+        self.send_video_packets_inner(packets, Some(fence))
+    }
+
+    fn send_video_packets_inner(
+        &self,
+        packets: &[VideoPacket],
+        fence: Option<&lanvox_transport::MediaSendFence>,
+    ) -> usize {
         if self.stopped.load(Ordering::Acquire) {
             return 0;
         }
@@ -679,7 +695,12 @@ impl VoiceSession {
         // a frame and poison the receiver's next inter-frame reference.
         peers
             .iter()
-            .filter(|peer| peer.enqueue_media_batch(batch.clone()).is_ok())
+            .filter(|peer| match fence {
+                Some(fence) => peer
+                    .enqueue_media_batch_fenced(batch.clone(), fence.clone())
+                    .is_ok(),
+                None => peer.enqueue_media_batch(batch.clone()).is_ok(),
+            })
             .count()
             * batch.len()
     }

@@ -7,12 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lanvox_video::{CapturedFrame, NativeRenderSurface, NativeSurfaceLayout, NativeSurfaceStatus};
+use super::PreviewSnapshot;
+use lanvox_video::{NativeRenderSurface, NativeSurfaceLayout, NativeSurfaceStatus};
 use serde::Serialize;
 
-pub type FrameLoader = Box<
-    dyn FnMut(&str, Option<u64>) -> Result<Option<Arc<CapturedFrame>>, String> + Send + 'static,
->;
+pub(super) enum FrameLoad {
+    Pending,
+    Invalidated,
+    Frame(PreviewSnapshot),
+}
+
+pub(super) type FrameLoader =
+    Box<dyn FnMut(&str, Option<u64>) -> Result<FrameLoad, String> + Send + 'static>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NativeViewerStatus {
@@ -90,7 +96,7 @@ fn validate_source(source: &str) -> Result<(), String> {
 impl NativeViewerManager {
     /// The command obtains `label` and HWND from its injected WebviewWindow.
     /// Never accept either value from JavaScript arguments.
-    pub fn start(
+    pub(super) fn start(
         &self,
         label: &str,
         parent_hwnd: isize,
@@ -125,6 +131,7 @@ impl NativeViewerManager {
                 let mut generation = 0;
                 let mut last_new_frame = Instant::now();
                 let mut stale_cleared = false;
+                let mut presented: Option<PreviewSnapshot> = None;
                 while !worker_stopped.load(Ordering::Acquire) {
                     let (source, visible, next_generation) = {
                         let input = worker_input
@@ -147,6 +154,11 @@ impl NativeViewerManager {
                     if !worker_surface.status().active {
                         break;
                     }
+                    if presented.as_ref().is_some_and(|frame| !frame.is_current()) {
+                        let _ = worker_surface.clear_frame();
+                        presented = None;
+                        last_timestamp = None;
+                    }
                     if !visible {
                         thread::park_timeout(Duration::from_millis(250));
                         continue;
@@ -159,19 +171,33 @@ impl NativeViewerManager {
                         .unwrap_or_else(|error| error.into_inner());
                     if input.generation == generation && !worker_stopped.load(Ordering::Acquire) {
                         match loaded {
-                            Ok(Some(frame)) if Some(frame.timestamp_us) != last_timestamp => {
-                                last_timestamp = Some(frame.timestamp_us);
-                                match worker_surface.submit_frame(frame) {
+                            Ok(FrameLoad::Frame(snapshot))
+                                if snapshot.is_current()
+                                    && Some(snapshot.frame.timestamp_us) != last_timestamp =>
+                            {
+                                last_timestamp = Some(snapshot.frame.timestamp_us);
+                                let valid = snapshot.clone();
+                                match worker_surface.submit_frame_checked(
+                                    snapshot.frame.clone(),
+                                    Arc::new(move || valid.is_current()),
+                                ) {
                                     Ok(()) => {
                                         last_new_frame = Instant::now();
                                         stale_cleared = false;
                                         input.loader_error = None;
+                                        presented = Some(snapshot);
                                     }
                                     Err(error) => {
                                         input.loader_error = Some(error);
                                         break;
                                     }
                                 }
+                            }
+                            Ok(FrameLoad::Invalidated) => {
+                                let _ = worker_surface.clear_frame();
+                                presented = None;
+                                last_timestamp = None;
+                                stale_cleared = true;
                             }
                             Ok(_) => {}
                             Err(error) => {

@@ -1,5 +1,6 @@
 mod quic;
 mod recovery;
+mod send_fence;
 mod socket;
 mod tls;
 
@@ -10,6 +11,7 @@ pub use recovery::{
     CachedMediaPacket, MediaRecoveryChannel, NackTracker, PacketHistory, PacketRetransmitCache,
     RecoveryTelemetry, RETRANSMIT_HISTORY, VOICE_STREAM_ID,
 };
+pub use send_fence::{MediaSendAuthority, MediaSendFence};
 pub use tls::{CertificateFingerprint, QuicIdentity};
 
 use std::collections::VecDeque;
@@ -62,7 +64,9 @@ impl Default for TransportConfig {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct QueuedMediaPacket {
+    pub fence: Option<MediaSendFence>,
     pub header: MediaPacketHeader,
     pub payload: Bytes,
     // Preserve the original deadline even after congestion/reselection.
@@ -84,6 +88,7 @@ pub struct PrioritySendQueue {
 impl PrioritySendQueue {
     pub fn push(&mut self, header: MediaPacketHeader, payload: Bytes) {
         self.push_packet(QueuedMediaPacket {
+            fence: None,
             header,
             payload,
             retransmit_of: None,
@@ -187,6 +192,7 @@ mod tests {
         let (blocked, payload) = q.pop_next().unwrap();
         assert_eq!(blocked.packet_type, MediaPacketType::Video);
         q.push_packet_front(QueuedMediaPacket {
+            fence: None,
             header: blocked,
             payload,
             retransmit_of: None,

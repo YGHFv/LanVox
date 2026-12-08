@@ -129,10 +129,23 @@ mod windows_surface {
 
     const WAKE: u32 = WM_APP + 37;
 
+    type FrameValidity = Arc<dyn Fn() -> bool + Send + Sync>;
+
+    fn frame_valid(validity: &Option<FrameValidity>) -> bool {
+        validity.as_ref().is_none_or(|check| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check())).unwrap_or(false)
+        })
+    }
+
+    struct SurfaceFrame {
+        frame: Arc<CapturedFrame>,
+        validity: Option<FrameValidity>,
+    }
+
     struct Pending {
         layout: NativeSurfaceLayout,
         // None = unchanged, Some(None) = clear, Some(Some(frame)) = replace.
-        frame: Option<Option<Arc<CapturedFrame>>>,
+        frame: Option<Option<SurfaceFrame>>,
     }
 
     struct Shared {
@@ -220,12 +233,33 @@ mod windows_surface {
         }
 
         pub fn submit_frame(&self, frame: Arc<CapturedFrame>) -> Result<(), String> {
+            self.submit_frame_inner(frame, None)
+        }
+
+        /// The original source validity follows pending pixels through conversion
+        /// and every paint. It must be cheap and must not acquire renderer locks.
+        pub fn submit_frame_checked(
+            &self,
+            frame: Arc<CapturedFrame>,
+            validity: Arc<dyn Fn() -> bool + Send + Sync>,
+        ) -> Result<(), String> {
+            self.submit_frame_inner(frame, Some(validity))
+        }
+
+        fn submit_frame_inner(
+            &self,
+            frame: Arc<CapturedFrame>,
+            validity: Option<FrameValidity>,
+        ) -> Result<(), String> {
             frame.validate().map_err(|error| error.to_string())?;
+            if !frame_valid(&validity) {
+                return self.clear_frame();
+            }
             self.shared
                 .pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .frame = Some(Some(frame));
+                .frame = Some(Some(SurfaceFrame { frame, validity }));
             self.shared.wake()
         }
 
@@ -373,6 +407,7 @@ mod windows_surface {
         height: u32,
         timestamp_us: u64,
         bgra: Vec<u8>,
+        validity: Option<FrameValidity>,
     }
 
     fn pump(hwnd: HWND, shared: &Shared) -> Result<(), String> {
@@ -408,23 +443,32 @@ mod windows_surface {
                 layout = next_layout;
                 if let Some(frame) = frame {
                     match frame {
-                        Some(frame) => {
+                        Some(surface) if frame_valid(&surface.validity) => {
+                            let frame = surface.frame;
                             let mut converted = pixels.take().unwrap_or(Pixels {
                                 width: 0,
                                 height: 0,
                                 timestamp_us: 0,
                                 bgra: Vec::new(),
+                                validity: None,
                             });
                             rgba_to_bgra(&frame.rgba, &mut converted.bgra);
                             converted.width = frame.width;
                             converted.height = frame.height;
                             converted.timestamp_us = frame.timestamp_us;
+                            converted.validity = surface.validity;
                             pixels = Some(converted);
                         }
-                        None => {
+                        _ => {
                             pixels = None;
                         }
                     }
+                }
+                if pixels
+                    .as_ref()
+                    .is_some_and(|pixels| !frame_valid(&pixels.validity))
+                {
+                    pixels = None;
                 }
                 let visible = layout.visible
                     && layout.width > 0
@@ -468,6 +512,15 @@ mod windows_surface {
                     }
                 }
             } else if message.hwnd == hwnd && message.message == WM_PAINT {
+                if pixels
+                    .as_ref()
+                    .is_some_and(|pixels| !frame_valid(&pixels.validity))
+                {
+                    pixels = None;
+                    let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
+                    status.has_frame = false;
+                    status.last_frame_timestamp_us = None;
+                }
                 let mut paint = PAINTSTRUCT::default();
                 let dc = unsafe { BeginPaint(hwnd, &mut paint) };
                 let result = paint_pixels(hwnd, dc, pixels.as_ref(), layout.fit);
@@ -510,7 +563,7 @@ mod windows_surface {
         unsafe {
             FillRect(dc, &client, black);
         }
-        let Some(frame) = pixels else {
+        let Some(frame) = pixels.filter(|frame| frame_valid(&frame.validity)) else {
             return Ok(false);
         };
         let Some(rect) = blit_rect(

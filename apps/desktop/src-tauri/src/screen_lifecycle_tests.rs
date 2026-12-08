@@ -61,6 +61,8 @@ async fn network_mailbox_consumes_once_and_rejects_expired_or_replaced_leases() 
         engine: state.engine.clone(),
         lease: Mutex::new(lease.clone()),
         feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+        source_authority: None,
+        strict: Mutex::new(None),
     };
     assert!(publication.publish(
         StreamMetadata {
@@ -130,6 +132,8 @@ async fn poisoned_feedback_publication_still_revokes_its_stream_on_drop() {
         engine: state.engine.clone(),
         lease: Mutex::new(lease.clone()),
         feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+        source_authority: None,
+        strict: Mutex::new(None),
     });
     assert!(publication.publish(
         StreamMetadata {
@@ -250,6 +254,7 @@ async fn saturated_forward_queue_skips_before_capture_and_resumes_with_a_keyfram
                     },
                     first_frame_id: 0,
                     keyframe: true,
+                    capture_stamp: None,
                 })
                 .is_ok(),
             "fill bounded forward queue"
@@ -526,4 +531,140 @@ async fn leaving_and_rejoining_revokes_old_capture_without_publishing_in_new_roo
     .await;
     state.stop_screen_share();
     state.engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn strict_publication_preserves_original_epoch_and_closes_current_exact_lease() {
+    use lanvox_video::capture_test_support::SyntheticStampedCapture;
+    let state = joined_state().await;
+    let (capture, gate, driver) = SyntheticStampedCapture::new(CaptureSize {
+        width: 2,
+        height: 2,
+    })
+    .unwrap();
+    let source = Arc::new(MediaSendAuthority::new());
+    let publication = Arc::new(StreamPublication {
+        engine: state.engine.clone(),
+        lease: Mutex::new(state.engine.begin_local_stream().unwrap()),
+        feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+        source_authority: Some(source.clone()),
+        strict: Mutex::new(Some(StrictPublicationState {
+            epoch: None,
+            child: None,
+            metadata: None,
+            terminal: false,
+        })),
+    });
+    install_source_observer(
+        &gate,
+        source.clone(),
+        Some(Arc::downgrade(&publication)),
+        Arc::new(|| {}),
+        Arc::new(Mutex::new(None)),
+    )
+    .unwrap();
+    let mut pipeline = ScreenSharePipeline::new(
+        Box::new(capture),
+        VideoEncoderConfig {
+            width: 2,
+            height: 2,
+            target_fps: 20,
+            ..Default::default()
+        },
+        2,
+    )
+    .unwrap();
+    pipeline.set_capture_gate(gate.clone(), true);
+    let now = Instant::now();
+    let mut make_frame = |at| {
+        let packets = pipeline.poll_outbound_at(at).unwrap().unwrap();
+        let info = pipeline.last_outbound_frame_info().unwrap();
+        OutboundVideoFrame {
+            packets,
+            metadata: StreamMetadata {
+                stream_id: 2,
+                codec: "lanvox-screen".into(),
+                width: info.width as u16,
+                height: info.height as u16,
+                fps: 20,
+                max_bitrate_kbps: 10000,
+                has_game_audio: false,
+            },
+            first_frame_id: info.frame_id,
+            keyframe: info.keyframe,
+            capture_stamp: pipeline.last_outbound_capture_stamp(),
+        }
+    };
+    let old = make_frame(now);
+    let first = publication.admit_strict_frame(&old).unwrap();
+    let old_snapshot = PreviewSnapshot {
+        frame: Arc::new(CapturedFrame::new(2, 2, 0, vec![0; 16]).unwrap()),
+        stamp: old.capture_stamp.clone(),
+        fence: Some(source.fence()),
+    };
+    assert!(old_snapshot.is_current());
+    driver
+        .resize(CaptureSize {
+            width: 2,
+            height: 2,
+        })
+        .unwrap();
+    assert!(!old_snapshot.is_current());
+    assert!(
+        state.engine.is_local_stream_current(&first),
+        "resize retains exact room pending identity"
+    );
+    assert!(
+        publication.admit_strict_frame(&old).is_none(),
+        "queued old pixels never inherit current lease"
+    );
+    let next = make_frame(now + Duration::from_secs(1));
+    assert!(next.keyframe);
+    let current = publication.admit_strict_frame(&next).unwrap();
+    assert_ne!(first, current, "same coded size still replaces the lease");
+    assert!(!state.engine.is_local_stream_current(&first));
+    driver.close();
+    assert!(!source.fence().is_current());
+    assert!(
+        !state.engine.is_local_stream_current(&current),
+        "Closed stops the replacement lease"
+    );
+    assert!(publication.admit_strict_frame(&next).is_none());
+    let replacement = state.engine.begin_local_stream().unwrap();
+    publication.stop();
+    assert!(
+        state.engine.is_local_stream_current(&replacement),
+        "old source callback cannot stop the next share"
+    );
+    state.engine.leave_room().await.unwrap();
+}
+
+#[test]
+fn strict_preview_never_treats_missing_or_retired_stamp_as_legacy() {
+    use lanvox_video::capture_test_support::SyntheticStampedCapture;
+    let (mut capture, _, driver) = SyntheticStampedCapture::new(CaptureSize {
+        width: 2,
+        height: 2,
+    })
+    .unwrap();
+    let sample = match capture.poll_capture().unwrap() {
+        lanvox_video::CapturePoll::Ready(sample) => sample,
+        _ => panic!("expected synthetic frame"),
+    };
+    let root = MediaSendAuthority::new();
+    let mut snapshot = PreviewSnapshot {
+        frame: Arc::new(sample.frame),
+        stamp: sample.stamp,
+        fence: Some(root.fence()),
+    };
+    assert!(snapshot.is_current());
+    driver
+        .resize(CaptureSize {
+            width: 2,
+            height: 2,
+        })
+        .unwrap();
+    assert!(!snapshot.is_current());
+    snapshot.stamp = None;
+    assert!(!snapshot.is_current());
 }

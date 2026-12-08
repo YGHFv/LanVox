@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use lanvox_proto::{MediaPacketHeader, MediaPacketType};
 
-use crate::TransportConfig;
+use crate::{MediaSendFence, TransportConfig};
 
 pub const RETRANSMIT_HISTORY: Duration = Duration::from_millis(150);
 /// Reserved by lanvox-core's voice protocol. Also filter by packet type, since
@@ -22,6 +22,7 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone)]
 pub struct CachedMediaPacket {
+    pub fence: Option<MediaSendFence>,
     pub header: MediaPacketHeader,
     pub payload: Bytes,
     pub sent_at: Instant,
@@ -37,7 +38,20 @@ pub type PacketHistory = PacketRetransmitCache;
 
 impl PacketRetransmitCache {
     pub fn insert(&mut self, header: MediaPacketHeader, payload: Bytes, now: Instant) {
+        self.insert_fenced(header, payload, now, None);
+    }
+
+    pub fn insert_fenced(
+        &mut self,
+        header: MediaPacketHeader,
+        payload: Bytes,
+        now: Instant,
+        fence: Option<MediaSendFence>,
+    ) {
         self.expire(now);
+        if fence.as_ref().is_some_and(|fence| !fence.is_current()) {
+            return;
+        }
         self.packets.retain(|p| {
             p.header.stream_id != header.stream_id || p.header.packet_seq != header.packet_seq
         });
@@ -45,6 +59,7 @@ impl PacketRetransmitCache {
             self.packets.pop_front();
         }
         self.packets.push_back(CachedMediaPacket {
+            fence,
             header,
             payload,
             sent_at: now,
@@ -66,8 +81,10 @@ impl PacketRetransmitCache {
     }
 
     pub fn expire(&mut self, now: Instant) {
-        self.packets
-            .retain(|p| now.saturating_duration_since(p.sent_at) < RETRANSMIT_HISTORY);
+        self.packets.retain(|p| {
+            now.saturating_duration_since(p.sent_at) < RETRANSMIT_HISTORY
+                && p.fence.as_ref().is_none_or(MediaSendFence::is_current)
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -251,13 +268,23 @@ impl MediaRecoveryChannel {
     /// Call only after the original packet is transmitted. Repeated sends of the
     /// same sequence do NOT extend the original 150ms retransmission deadline.
     pub fn record_sent(&mut self, header: MediaPacketHeader, payload: Bytes, now: Instant) {
+        self.record_sent_fenced(header, payload, now, None);
+    }
+
+    pub fn record_sent_fenced(
+        &mut self,
+        header: MediaPacketHeader,
+        payload: Bytes,
+        now: Instant,
+        fence: Option<MediaSendFence>,
+    ) {
         if Self::is_video(&header)
             && self
                 .history
                 .get(header.stream_id, header.packet_seq, now)
                 .is_none()
         {
-            self.history.insert(header, payload, now);
+            self.history.insert_fenced(header, payload, now, fence);
         }
     }
 
@@ -337,6 +364,51 @@ mod tests {
             frag_count: 1,
             payload_len: 4,
         }
+    }
+
+    #[test]
+    fn repair_history_preserves_exact_child_and_never_recovers_retired_payload() {
+        let root = crate::MediaSendAuthority::new();
+        let old = root.child().unwrap();
+        let next = root.child().unwrap();
+        let now = Instant::now();
+        let mut recovery = MediaRecoveryChannel::default();
+        recovery.record_sent_fenced(
+            video(2, 1),
+            Bytes::from_static(b"old!"),
+            now,
+            Some(old.fence()),
+        );
+        recovery.record_sent_fenced(
+            video(2, 2),
+            Bytes::from_static(b"new!"),
+            now,
+            Some(next.fence()),
+        );
+        let selected = recovery.select_retransmissions(&[(2, 1)], now);
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0]
+            .fence
+            .as_ref()
+            .unwrap()
+            .same_authority(&old.fence()));
+        old.revoke();
+        assert!(
+            !selected[0].fence.as_ref().unwrap().is_current(),
+            "already-selected repair retains the old authority"
+        );
+        let repairs = recovery.select_retransmissions(&[(2, 1), (2, 2)], now);
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(repairs[0].payload, Bytes::from_static(b"new!"));
+        root.revoke();
+        assert!(recovery.select_retransmissions(&[(2, 2)], now).is_empty());
+        recovery.record_sent_fenced(
+            video(2, 3),
+            Bytes::from_static(b"late"),
+            now,
+            Some(next.fence()),
+        );
+        assert!(recovery.select_retransmissions(&[(2, 3)], now).is_empty());
     }
 
     #[test]

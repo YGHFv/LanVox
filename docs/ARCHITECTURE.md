@@ -4,6 +4,8 @@
 
 > 本文同时保留产品路线图。实际实施状态见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。阶段 5 Docker 数据面为 LVSF v2 认证 packet relay，复用客户端之间的 pinned QUIC；IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。它不终止 QUIC，不实现 codec SFU、simulcast 或自动拓扑切换。部署、共享 PSK 信任边界及外网／手机验收限制见 [DOCKER-RELAY.md](DOCKER-RELAY.md)。
 
+> 阶段 16 已接通 Windows 严格窗口 WGC 的 CPU 读回与软件 OpenH264 路径，显示器保持 DXGI/GDI 兼容路径；原 stamp、源撤权、尺寸换代与发送/重传 fence 的实际边界见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。本地源码门槛已完成，包括 Tauri 集成、两工作区严格 Clippy、前端生产回归与 Android ARM64 Rust check；新提交 CI 及真实窗口、音频设备和手机验收仍待执行。WARP smoke 未调用 StartCapture。下文 GPU 零拷贝、HDR 色调映射、硬编硬解及延迟预算仍为目标，不能由 WGC 接线或合成测试推定已实现。
+
 ## 一、 项目定位、核心指标与非目标
 
 ### 1.1 产品定位
@@ -22,7 +24,7 @@ LanVox 是一款面向 PC 游戏玩家的**去中心化 / 混合组网、超低�
 | **画质规格** | 1080p60（默认）/ 1440p60 / 4K60（可选） | 支持 AV1 / HEVC / H.264 硬件加速，支持 HDR→SDR 自动映射 |
 | **资源占用（游戏中）** | CPU < 3%，GPU 额外占用 < 5%，内存 < 150MB | 确保不影响高帧率竞技游戏（CS2/Valorant/Apex 等） |
 | **房间规模支持** | 2~5 人纯 Mesh；6~12 人自动 SuperNode；12~50 人 Docker SFU | 按人数与带宽状态自动切换媒体拓扑 |
-| **平台优先级** | **P0：Windows 10 (20H1+) / Windows 11**<br>P1：macOS (Apple Silicon) / Linux (Wayland/X11) | Windows 优先实现全套零拷贝硬编解与进程内录 |
+| **平台优先级** | **P0：Windows 10 / Windows 11**<br>P1：macOS (Apple Silicon) / Linux (Wayland/X11) | 能力分别检查：WGC HWND interop 最低 build 18362；规划中的进程 loopback 最低 build 20348，不能用 Windows 10 20H1 资格代替 |
 
 ### 1.3 明确的非目标（Non-Goals）
 - 不构建平台级中心化 SaaS 账号体系或强制云端登录（零服务器时完全依靠本地 Ed25519 身份密钥 + 邀请码；需要账户与常驻频道时，由玩家自行部署私有 Docker 容器托管，数据 100% 归玩家所有）。
@@ -158,6 +160,8 @@ Docker 房票必须由配置 v2 的 HTTP 服务先创建并预置。客户端本
 
 ### 5.1 端到端 50ms 延迟预算拆解（1080p60 本地/同城直连）
 
+以下为目标预算，尚非当前 CPU 采集、软件编解码与 GDI/Canvas 路径的实测结果。
+
 | 管线阶段 | 目标耗时 | 关键实现手段 |
 |---|---|---|
 | 屏幕采集（WGC / DXGI） | 2 ~ 4 ms | 显存 `ID3D11Texture2D` 直接获取，零 CPU 拷贝 |
@@ -169,21 +173,24 @@ Docker 房票必须由配置 v2 的 HTTP 服务先创建并预置。客户端本
 | 原生渲染上屏（SwapChain） | 2 ~ 6 ms | `DXGI_SWAP_EFFECT_FLIP_DISCARD` + Allow Tearing |
 | **端到端总计** | **19 ~ 45 ms** | **满足游戏观战“跟手无拖影”体验** |
 
-### 5.2 屏幕采集与零拷贝 GPU 编码管线（Windows 主力）
-- **采集选型**：默认使用 **WGC（Windows.Graphics.Capture）** 按游戏窗口精准采集（保护桌面隐私、支持无边框全屏）；全屏桌面回退至 **DXGI Desktop Duplication**。
+### 5.2 屏幕采集与后续 GPU 编码管线（Windows 主力）
+- **当前采集接线**：主客户端按原生源类型选择路径。WindowStrict 使用 WGC，窗口关闭、身份改变或拒绝访问时撤权并停止，不自动切换为桌面可见区域；MonitorCompatible 保留 DXGI Desktop Duplication / GDI。WGC BGRA8 经 CPU 读回转换 RGBA，再用 OpenH264 软件编码；系统资格探测不等于运行时可用，真实窗口像素及设备矩阵仍待验收。
+- **源与发布身份**：同一源的原 stamp 贯穿采样、编码、预览和发布。resize 先撤旧尺寸代，等待新实际帧及关键帧后换精确流 lease；Closed 永久关闭源 root 及其子许可。发送队列、等待提交及 NACK 修复保留原 fence。清理未确认时保留 owner 并拒绝新捕获；不能把已被 Quinn/OS 接纳的包算作可撤回内容。
+- **以下 GPU 管线为规划**：当前未接 HDR→SDR、GPU 缩放或硬件编码，不能把 CPU WGC 作为这些能力的证明。
 - **GPU 预处理**：在同一块 GPU Adapter 上使用 Compute Shader / D3D11 Video Processor 完成 **HDR10/scRGB → SDR BT.709 实时 Tone-Mapping**、分辨率缩放与 BGRA→NV12/P010 转换，解决 HDR 游戏推流发灰和双显卡笔记本跨 PCIe 掉帧问题。
 - **硬件编码器优先级**：`NVENC (AV1/HEVC/H.264) > AMD AMF > Intel QSV > Windows MFT > 软件极速兜底`。
 - **低延迟编码核心参数**：零 B 帧（`bf=0`）、Intra Refresh（周期性帧内刷新替代突发性大 I 帧）、Single-Frame VBV 平滑码率、静止画面动态降帧节能。
 
 ### 5.3 观看端硬件解码与零拷贝原生渲染
-- 严禁通过 Tauri IPC / Base64 / DOM Canvas 搬运高帧率原始画面。
+- 以下为后续目标。当前 Windows 独立观看使用 GDI CPU 子窗口，主界面及兼容观看使用 JPEG IPC/Canvas；本地预览在原生返回及前端绘制前检查有效性，失效清除缓存，不把 Pending 当作窗口关闭。
+- GPU 目标路径避免通过 Tauri IPC / Base64 / DOM Canvas 搬运高帧率原始画面。
 - 观看端使用 D3D11VA / DXVA2 硬解输出显存纹理，由 Rust 侧 `wgpu` / 原生 D3D11 SwapChain 直接渲染至贴合在 Tauri UI 指定区域的**原生子窗口（Child HWND）**，前端 React 仅叠加悬浮控制条。
 
 ### 5.4 游戏语音与系统进程内录管线（Audio Pipeline）
 1. **低延迟 I/O**：采用 Windows **WASAPI Event-Driven**（`IAudioClient3` 最小缓冲周期 2.67ms ~ 10ms）。
-2. **双模式无回声进程内录（Windows 10 20H1+ `PROCESS_LOOPBACK`）**：
+2. **双模式进程内录（规划，最低 Windows build 20348）**：`ActivateAudioInterfaceAsync` 的进程 loopback 尚未接入，不能用 Windows 10 20H1/build 19041 作为该 API 的最低版本。以下两模式及其音频路由、回声效果均待实现和设备验证：
    - **游戏进程专属模式（默认）**：`INCLUDE_TARGET_PROCESS_TREE`，仅采集目标游戏进程树音频。
-   - **全桌面无回声模式**：`EXCLUDE_TARGET_PROCESS_TREE`，排除 LanVox 自身进程音频，彻底根除语音回声闭环。
+   - **排除自身进程模式**：`EXCLUDE_TARGET_PROCESS_TREE`，计划排除 LanVox 自身播放；不能据此承诺消除所有物理扬声器/麦克风回声，AEC 仍需独立实现。
 3. **3A + DSP 链路**：48kHz/20ms 采集 → 高通滤波 → 当前配置的降噪 → AGC + 限幅器 → VAD/应用内 PTT → 按认证连接协商的 Opus 或 IMA-ADPCM（Opus 16~96kbps，默认 48kbps）。Opus in-band FEC 需连接双方协商：用已入队的下一包及其真实 LBRR 恢复缺失帧，无冗余时使用 PLC；原生 DTX 和 AEC 仍关闭。
 4. **接收端混音**：每路独立有界 Jitter Buffer → 对应连接的 Opus/IMA-ADPCM 解码与 PLC → 独立音量控制（0%~200%）→ 32-bit 浮点混音 + Soft-Clipper → 输出；连接 source 退休会清除队列和输出游标缓存。
 

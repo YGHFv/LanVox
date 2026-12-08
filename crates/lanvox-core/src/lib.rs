@@ -56,6 +56,8 @@ pub struct LocalStreamLease {
     room_generation: [u8; 16],
     stream_generation: u64,
     frame_timeline: lanvox_video::FrameTimeline,
+    send_fence: Option<lanvox_transport::MediaSendFence>,
+    suspended: bool,
 }
 
 impl PartialEq for LocalStreamLease {
@@ -67,6 +69,17 @@ impl PartialEq for LocalStreamLease {
 impl Eq for LocalStreamLease {}
 
 impl LocalStreamLease {
+    fn retire(&self) {
+        if let Some(fence) = &self.send_fence {
+            fence.retire();
+        }
+    }
+
+    fn send_is_open(&self) -> bool {
+        self.send_fence
+            .as_ref()
+            .is_none_or(lanvox_transport::MediaSendFence::is_current)
+    }
     /// Every encoder in this presence lifetime must share the same frame space,
     /// including replacements and codec fallbacks. Rejoining creates a new one.
     pub fn frame_timeline(&self) -> lanvox_video::FrameTimeline {
@@ -472,7 +485,9 @@ impl EngineState {
         self.member_sync_status.clear();
         self.room_generation = None;
         self.local_member_tx = None;
-        self.local_stream_lease = None;
+        if let Some(lease) = self.local_stream_lease.take() {
+            lease.retire();
+        }
         self.local_stream_last_frame = None;
         self.local_frame_timeline = lanvox_video::FrameTimeline::new();
         self.remote_video = Arc::new(std::sync::Mutex::new(
@@ -488,7 +503,7 @@ impl EngineState {
     }
 
     fn stream_lease_is_published(&self, lease: &LocalStreamLease) -> bool {
-        self.stream_lease_is_current(lease)
+        self.stream_lease_can_publish(lease)
             && self
                 .local_member_tx
                 .as_ref()
@@ -496,12 +511,20 @@ impl EngineState {
                 .is_some_and(|active| active.stream_generation == lease.stream_generation)
     }
 
+    fn stream_lease_can_publish(&self, lease: &LocalStreamLease) -> bool {
+        self.stream_lease_is_current(lease)
+            && self
+                .local_stream_lease
+                .as_ref()
+                .is_some_and(|current| !current.suspended && current.send_is_open())
+    }
+
     fn stream_packets_are_current(
         &self,
         lease: &LocalStreamLease,
         packets: &[VideoPacket],
     ) -> bool {
-        if !self.stream_lease_is_current(lease) || packets.is_empty() {
+        if !self.stream_lease_can_publish(lease) || packets.is_empty() {
             return false;
         }
         let Some(active) = self
@@ -533,7 +556,9 @@ impl EngineState {
         owned.validate().ok()?;
         let Some(revision) = revision.checked_add(1) else {
             self.local_member_tx = None;
-            self.local_stream_lease = None;
+            if let Some(lease) = self.local_stream_lease.take() {
+                lease.retire();
+            }
             self.log(
                 "error",
                 "Member state revision exhausted; rejoin to establish a fresh session",
@@ -1379,16 +1404,82 @@ impl LanVoxEngine {
     /// so a late metadata callback cannot attach itself to a different room.
     pub fn replace_local_stream(&self, old: &LocalStreamLease) -> Option<LocalStreamLease> {
         let mut state = self.state.write().unwrap();
-        if !state.stream_lease_is_current(old) {
+        if !state.stream_lease_is_current(old) || old.send_fence.is_some() {
             return None;
         }
         self.begin_local_stream_in_state(&mut state)
     }
 
+    /// A capture callback may revoke before taking engine locks. Poison never
+    /// recovers sending authority from a potentially partial transaction.
+    fn stream_authority_state(&self) -> Option<std::sync::RwLockWriteGuard<'_, EngineState>> {
+        match self.state.write() {
+            Ok(state) => Some(state),
+            Err(poison) => {
+                let state = poison.into_inner();
+                if let Some(lease) = &state.local_stream_lease {
+                    lease.retire();
+                }
+                None
+            }
+        }
+    }
+
+    pub fn begin_local_stream_guarded(
+        &self,
+        fence: lanvox_transport::MediaSendFence,
+    ) -> Option<LocalStreamLease> {
+        if !fence.is_child() || !fence.is_current() {
+            return None;
+        }
+        let mut state = self.stream_authority_state()?;
+        if !fence.bind_scope(state.room_generation?)
+            || state
+                .local_stream_lease
+                .as_ref()
+                .and_then(|lease| lease.send_fence.as_ref())
+                .is_some_and(|current| current.same_authority(&fence))
+        {
+            return None;
+        }
+        let mut lease = self.begin_local_stream_in_state(&mut state)?;
+        lease.send_fence = Some(fence);
+        state.local_stream_lease = Some(lease.clone());
+        Some(lease)
+    }
+
+    pub fn replace_local_stream_guarded(
+        &self,
+        old: &LocalStreamLease,
+        fence: lanvox_transport::MediaSendFence,
+    ) -> Option<LocalStreamLease> {
+        if !fence.is_child() || !fence.is_current() {
+            return None;
+        }
+        let mut state = self.stream_authority_state()?;
+        if !state.stream_lease_is_current(old)
+            || !fence.is_current()
+            || old.send_fence.as_ref().is_some_and(|previous| {
+                !previous.same_source(&fence) || previous.same_authority(&fence)
+            })
+        {
+            return None;
+        }
+        if !fence.bind_scope(state.room_generation?) {
+            return None;
+        }
+        let mut lease = self.begin_local_stream_in_state(&mut state)?;
+        lease.send_fence = Some(fence);
+        state.local_stream_lease = Some(lease.clone());
+        Some(lease)
+    }
+
     fn begin_local_stream_in_state(&self, state: &mut EngineState) -> Option<LocalStreamLease> {
         let room_generation = state.room_generation?;
         state.local_member_tx.as_ref()?;
-        state.local_stream_lease = None;
+        if let Some(lease) = state.local_stream_lease.take() {
+            lease.retire();
+        }
         let changed = state.set_local_stream(None)?;
         let Some(stream_generation) = state.local_stream_generation.checked_add(1) else {
             state.local_member_tx = None;
@@ -1404,6 +1495,8 @@ impl LanVoxEngine {
             room_generation,
             stream_generation,
             frame_timeline: state.local_frame_timeline.clone(),
+            send_fence: None,
+            suspended: false,
         };
         state.local_stream_lease = Some(lease.clone());
         if changed {
@@ -1421,7 +1514,7 @@ impl LanVoxEngine {
         first_frame_id: u32,
     ) -> bool {
         let mut state = self.state.write().unwrap();
-        if !state.stream_lease_is_current(lease) {
+        if !state.stream_lease_can_publish(lease) {
             return false;
         }
         if metadata.codec != "lanvox-screen"
@@ -1461,11 +1554,44 @@ impl LanVoxEngine {
 
     /// Stop only this lease. Late callbacks cannot clear a replacement share.
     pub fn stop_local_stream(&self, lease: &LocalStreamLease) -> bool {
-        let mut state = self.state.write().unwrap();
+        self.stop_local_stream_fail_closed(lease)
+    }
+
+    pub fn stop_local_stream_fail_closed(&self, lease: &LocalStreamLease) -> bool {
+        // Revoke the caller's exact fence even if state is poisoned/stale. This
+        // cannot close a successor, whose child authority must be distinct.
+        lease.retire();
+        let Some(mut state) = self.stream_authority_state() else {
+            return false;
+        };
         if !state.stream_lease_is_current(lease) {
             return false;
         }
         state.local_stream_lease = None;
+        match state.set_local_stream(None) {
+            Some(changed) => {
+                if changed {
+                    state.publish(&self.snapshots_tx);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Resize keeps the old room/current identity pending, so a new keyframe
+    /// can replace it without an unconditional begin in a different room.
+    pub fn suspend_local_stream_for_resize(&self, lease: &LocalStreamLease) -> bool {
+        lease.retire();
+        let Some(mut state) = self.stream_authority_state() else {
+            return false;
+        };
+        if !state.stream_lease_is_current(lease) {
+            return false;
+        }
+        if let Some(current) = &mut state.local_stream_lease {
+            current.suspended = true;
+        }
         match state.set_local_stream(None) {
             Some(changed) => {
                 if changed {
@@ -1562,7 +1688,10 @@ impl LanVoxEngine {
         room.as_ref()
             .filter(|room| room.generation == lease.room_generation)
             .and_then(|room| room.voice.as_ref())
-            .map_or(0, |voice| voice.send_video_packets(&packets))
+            .map_or(0, |voice| match &lease.send_fence {
+                Some(fence) => voice.send_video_packets_fenced(&packets, fence),
+                None => voice.send_video_packets(&packets),
+            })
     }
 
     /// Best-effort packet/peer deliveries admitted to the QUIC QoS queues; this

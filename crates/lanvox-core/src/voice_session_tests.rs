@@ -1143,16 +1143,52 @@ async fn room_psk_authenticated_quic_decodes_exact_remote_video_alongside_voice(
         assert_eq!(a.send_video_packets(&packets), packets.len());
         let a_channels = a.channels();
         let b_channels = b.channels();
-        let (levels, ()) = tokio::join!(pump(&a_channels, &b_channels, 10, 0.2), async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let mut tick = tokio::time::interval(Duration::from_millis(5));
-                while b.remote_video_preview("alice").as_ref() != Some(&frame) {
-                    tick.tick().await;
+        let mut levels = Vec::new();
+        let received_before = b
+            .telemetry()
+            .peers
+            .get("alice")
+            .map_or(0, |peer| peer.jitter.received);
+        // A producer tick is not evidence that the OS audio worker, jitter
+        // startup and codec have rendered another block. Keep feeding the real
+        // path until its actual PCM tail satisfies the unchanged amplitude
+        // contract, sharing the existing five-second video budget.
+        let progress = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    let mut tick = tokio::time::interval(Duration::from_millis(20));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tick.tick().await;
+                        a_channels.push_capture(voice_waveform(0.2));
+                        while let Some(rendered) = b_channels.try_playback() {
+                            levels.push(rms(&rendered.samples));
+                        }
+                        let tail = &levels[levels.len().saturating_sub(5)..];
+                        if tail.len() >= 3
+                            && tail
+                                .iter()
+                                .filter(|&&level| (level - 0.2).abs() < 0.04)
+                                .count()
+                                >= 3
+                            && b.telemetry().peers.get("alice").is_some_and(|peer| {
+                                peer.jitter.received.saturating_sub(received_before) >= 5
+                            })
+                        {
+                            break;
+                        }
+                    }
+                },
+                async {
+                    let mut tick = tokio::time::interval(Duration::from_millis(5));
+                    while b.remote_video_preview("alice").as_ref() != Some(&frame) {
+                        tick.tick().await;
+                    }
                 }
-            })
-            .await
-            .expect("QUIC video fragments decode the exact RGBA frame and timestamp");
-        });
+            );
+        })
+        .await;
+        assert!(progress.is_ok(), "real QUIC exact video and stable voice playback must both progress within five seconds: levels={levels:?}, audio={:?}", b.telemetry());
         let tail = &levels[levels.len().saturating_sub(5)..];
         let played_ok = tail
             .iter()

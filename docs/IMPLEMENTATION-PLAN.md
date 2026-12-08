@@ -1,6 +1,6 @@
 # 客户端与 IPv6 组网实施台账
 
-更新日期：2026-12-08。此台账用于分段实施和恢复，不把设计目标、编译通过或单机测试写成双真机验收完成。
+更新日期：2026-12-09。此台账用于分段实施和恢复，不把设计目标、编译通过或单机测试写成双真机验收完成。
 
 ## 执行约束
 
@@ -28,7 +28,7 @@
 `ARCHITECTURE.md` 第十章是多周产品路线图，不是已实现功能清单。当前有 EasyTier 用户态组网、QUIC、软件 H.264 屏幕采集、音频、Docker/tsnet 适配和 Windows/Android 工程；下列目标仍需独立实现或实测：
 
 - Phase 1：跨运营商秒连与小于 80ms 双端语音尚需真实设备证据。
-- Phase 2：WGC、HDR 色调映射、NVENC/AMF/QSV、GPU 硬解尚未实现。Windows 独立观看增加 GDI CPU 子窗口，主窗口/Android 仍为 JPEG IPC/Canvas；所有路径均不可宣称零拷贝。进程内录、端到端小于 50ms、游戏掉帧指标需分别实现/测量。
+- Phase 2：阶段 16 已接通 Windows 严格窗口 WGC CPU 读回与软件 OpenH264，本地源码门槛已完成，新提交 CI 与真实窗口、设备验收仍待执行；显示器保留 DXGI/GDI。HDR 色调映射、NVENC/AMF/QSV、GPU 硬解尚未实现。Windows 独立观看增加 GDI CPU 子窗口，主窗口/Android 仍为 JPEG IPC/Canvas；所有路径均不可宣称零拷贝。进程内录、端到端小于 50ms、游戏掉帧指标需分别实现/测量。
 - Phase 3：拓扑当前只给推荐，媒体仍 Mesh；阶段 5 已实现 Docker LVSF v2 认证 packet relay，复用客户端间 QUIC，IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。v2 不终止 TLS，明确拒绝非空 `sfu_cert_sha256`；codec SFU、自动切流与 simulcast 仍未接通。tsnet 控制与二进制 UDP bridge 已实现，需显式启动授权；Android helper 未集成，Tailnet/DERP/ACL 待验收。TUN+WFP 尚不支持。1 推 6 看与部署时限需要环境测试。
 - Phase 4：Windows 全局 PTT 已完成阶段 15 源码和自动门槛，真实输入验收仍待执行；透明悬浮、DeepFilterNet3 真实后端和 macOS/Linux 完整客户端尚需逐项实施，不得把枚举或接口当成功能完成。
 - `DESKTOP-EXPERIENCE.md`：窗口/缓存/观看模式已有实现；配置管理本阶段补齐。多屏热拔插/DPI、硬件媒体管线及双真机列入专门门槛。
@@ -340,11 +340,36 @@ Windows、Android、Docker 下载继续由 main 的 CI artifacts 提供，Androi
 
 本地 `.packaging/checkpoints/stage15-progress.json` 和 `current.md` 保存恢复记录。心跳每 10 分钟唤醒当前会话，最长 12 小时；宿主离线、守护进程关闭或权限失效时无法保证执行。恢复先核对活跃主线程与构建，避免重复任务。
 
+## 2026-12-09 阶段 16：严格窗口 WGC 与原源发送撤权（源码与本地门槛完成）
+
+Windows 窗口选源已接生产 WGC CPU 路径，显示器继续使用 DXGI/GDI；严格窗口不因失败或 Closed 回退桌面裁剪。原 stamp 从 acquisition 前贯穿读回、编码、预览及 publication，resize 先退休旧尺寸再等待新真实帧/关键帧。source root 与 child fence 保留至 transport 等待提交和 NACK 修复；关闭后拒绝旧内容新提交，已进入 Quinn/OS 的在途数据不可追回。线程退出未确认时保留 owner 并拒绝替代捕获，权限撤销与实际 cleanup 分开。完整边界见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。
+
+前端按实际 backend 与首帧状态显示，缺少新字段时为未知；waiting/resize 不把目标尺寸写成实际尺寸。启动/停止、选源刷新、原生预览、JPEG 返回与浏览器解码分别检查迟到结果。源码审查补齐重复 close 等待 observer 完成、未 join owner 的进程级保留、负尺寸和原生错误分类。上述为源码与合成门槛事实，真实 WGC 窗口捕获仍未验收。
+
+| 门槛 | 截至本次文档更新的状态 |
+| --- | --- |
+| 前端 | 生产构建与完整 Playwright **113 项通过**，2 workers；`stage16-frontend.log` |
+| Core / Transport | 分别 **114 / 30 项通过**；`stage16-core-transport.log`。不将两分项冒充根工作区全量 |
+| Video | 复审后 **104 项通过、3 项忽略**；`stage16-video-reviewed.log`。忽略的显式门槛不计通过 |
+| 根工作区 | 完整 **456 项通过、3 项忽略**，含上述分项；`stage16-workspace-final.log` |
+| Tauri | **65 项通过、2 项忽略**；`stage16-tauri.log` |
+| 无 Opus 兼容 | audio **48** / core **111** 项通过；`stage16-audio-legacy.log`、`stage16-core-legacy.log` |
+| 严格静态检查 | 两工作区严格 all-targets Clippy、fmt、发布契约与 Android 准备脚本 4 项通过；`stage16-clippy-workspace.log`、`stage16-clippy-tauri.log`、`stage16-fmt-final.log`、`stage16-static.log` |
+| 原生资源 smoke | 自有 WARP 2×2 纹理、WinRT 桥接与帧池生命周期 **1 项通过**，未调用 StartCapture；`stage16-wgc-warp.log` |
+| Android ARM64 | Tauri Rust check **通过**；`stage16-android-rust.log`。不等于 APK 打包、安装或真机音视频验收 |
+| 真实窗口与设备 | **未验收**；遮挡、最小化、resize、关闭、跨屏/DPI/HDR、游戏、锁屏与长时间资源均需独立证据 |
+| 本地归档与推送 | 源码与必要日志正在归档至 `.packaging/archives/20261209-strict-window-capture/`；只普通推送通过审查的显式源码、测试与文档，本记录不代表已提交或推送 |
+| 新提交 CI | **待运行/核对**，以新 SHA 对应 Actions 为准；不借用旧提交结果 |
+
+Stage15 的 Windows CI 曾因 fixed-tick 播放断言 fixture 失败；本阶段已修复该 fixture，失败运行仍按失败记录，不因本地门槛通过而改写为 CI 成功。新提交是否通过全部 CI 需取得对应 SHA 的独立结果。
+
+下一步完成源码归档与普通推送、核对新提交 CI，再执行显式真实窗口和设备矩阵；GPU 硬件媒体、进程 loopback、Android 屏幕共享/helper、其他平台及拓扑任务继续列为未完成。Stage16 不等于完整文档路线图完成。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。
-4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器。阶段 15 已实现 Windows 全局 PTT，浏览器/Android 保留窗口内输入；AEC、真实 DeepFilterNet3、进程 loopback 继续分段实施，未实现开关保持待接入。
-5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
+4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器。阶段 15 已实现 Windows 全局 PTT，浏览器/Android 保留窗口内输入；AEC、真实 DeepFilterNet3、进程 loopback 继续分段实施，未实现开关保持待接入。进程 loopback API 最低 Windows build 20348，旧 20H1 资格不能替代。
+5. **硬件媒体和平台客户端**：WGC CPU 源码接线后的真实窗口与清理设备验收、HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
 6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移，阶段 10 已移除 SSE URL token；继续完善原生网络凭据所有权及 HTTP 资源边界，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。

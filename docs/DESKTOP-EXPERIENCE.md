@@ -74,11 +74,11 @@
 
 | 功能 | 当前实际边界 |
 | --- | --- |
-| Windows 采集与编码 | 当前采集实现使用 DXGI／GDI 与 CPU 帧输出，H.264 使用 OpenH264 软件编码；WGC 版本资格探测不等于 WGC 采集已启用，60／120 FPS 选项不是实测链路帧率承诺 |
+| Windows 采集与编码 | 阶段 16 源码已接 WindowStrict WGC → CPU RGBA → OpenH264；MonitorCompatible 保留 DXGI/GDI。窗口失败或关闭不回退桌面裁剪；WGC 系统资格仍不等于运行时成功，本地源码门槛已完成，新提交 CI 与真实窗口、设备验收边界见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。60／120 FPS 选项不是实测链路帧率承诺 |
 | Windows 独立观看 | 已接入 GDI CPU 子窗口路径及 Canvas 回退，D3D11／wgpu swapchain、GPU 硬解与零拷贝仍待实现 |
 | 游戏内透明 overlay | 未实现，设置显示待接入并禁用；可用的是房间浮动小窗或独立置顶观看窗口 |
-| 进程 loopback | 未接入，进程内录选择禁用；当前共享提示仅声明麦克风语音，系统版本支持标志不等于正在录制进程声音 |
-| AEC／语音 FEC | 未接入，设置显示待接入并禁用；当前已按认证连接协商 Opus 或 IMA-ADPCM，但 Opus FEC 与回声参考消除仍未接入 |
+| 进程 loopback | 未接入，进程内录选择禁用；该 API 最低 Windows build 20348，不能以 20H1 代替。当前共享提示仅声明麦克风语音，系统版本支持标志不等于正在录制进程声音 |
+| AEC／语音 FEC | AEC 尚未接入；Opus in-band FEC 已在阶段 13 按认证连接协商并检查真实 LBRR，无冗余时执行 PLC。FEC 丢包恢复不等于回声消除 |
 | 降噪与静音省包 | RNNoise 已接入；兼容旧 `DeepFilterNet3` 选项的实现是轻量扩展器，未加载 DFN3 模型；静音省包采用 VAD，不等于编码器原生 DTX 或 FEC |
 | 视频码率 | OpenH264 允许正常码率跳帧；跳帧不消耗传输帧号，不作为编码故障触发 IDR 重试。阶段 9 已接入真实发送压力及保守策略恢复，桌面满队列时采集前跳帧；详见 [NETWORK-FEEDBACK.md](NETWORK-FEEDBACK.md)，仍不等于 GCC 或可用带宽估算 |
 
@@ -100,6 +100,8 @@
 以上是交互和架构行为借鉴，不替换 LanVox 的 QUIC 协议，也不因此获得 ZViewer 的媒体能力、硬解、零拷贝或 GCC。
 
 ## 后续优化顺序
+
+阶段 16 已增加原生采集状态投影：仅 `capture_state=active` 且 `preview_valid=true` 显示 LIVE，等待首帧与 resize 不用目标分辨率冒充实际尺寸；旧后端缺字段显示未知。启动/停止、源列表刷新与迟到 JPEG 绘制分别检查显示代和 source generation，关闭后要求重新选择源；资源退出未确认单独显示。前端生产构建与全量 113 项回归通过，阶段 16 的两套 Rust 测试、严格 Clippy、Android ARM64 Rust check 等本地源码门槛也已完成；WARP 资源 smoke 未调用 StartCapture。新提交 CI、真实 WGC 窗口和音频设备、手机验收仍待执行，完整证据见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。本地归档正在准备至 `.packaging/archives/20261209-strict-window-capture/`，不代表已发布安装包。
 
 1. **原生渲染验收与演进**：先验证 Windows GDI 子窗口实际像素、颜色、布局、资源释放及回退，再对接 D3D11／wgpu 原生表面；全屏和小窗继续复用同一源。当前不能称为零拷贝或 60/120FPS 全链路实时渲染。
 2. **编码与传输**：验证 OpenH264 正常跳帧及动态目标设置，再接入真实带宽反馈与硬编解码能力实测；端到端延迟需建立可校准的测量方法。已有阶段耗时不能替代端到端指标，已有帧率选项也不代表实际观看帧率承诺。
