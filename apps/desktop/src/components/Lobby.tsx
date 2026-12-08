@@ -5,6 +5,7 @@ import {
   ClipboardPaste,
   Container,
   Copy,
+  ExternalLink,
   Globe2,
   LogOut,
   Plus,
@@ -262,14 +263,25 @@ function DockerServerBar() {
           </div>
           <div className="server-bar-actions">
             {!dockerServer.simulated && (
-              <button
-                type="button"
-                className="btn btn-subtle btn-sm"
-                disabled={dockerBusy}
-                onClick={() => void refreshDockerRooms()}
-              >
-                {dockerBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新房间
-              </button>
+              <>
+                <a
+                  href={`${dockerServer.serverUrl.replace(/\/+$/, "")}/admin`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-subtle btn-sm"
+                  title="在浏览器中打开 Docker 服务器管理后台"
+                >
+                  <ExternalLink size={12} /> 管理后台
+                </a>
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  disabled={dockerBusy}
+                  onClick={() => void refreshDockerRooms()}
+                >
+                  {dockerBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新房间
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -288,8 +300,15 @@ function DockerServerBar() {
         </div>
 
         <div className="server-bar-meta mono">
-          <span>私有中继: {dockerServer.autoInjectRelay ? dockerServer.assistEasyTierRelay : "未启用"}</span>
-          <span>SFU 兜底: {dockerServer.sfuFallbackEnabled ? dockerServer.sfuEndpoint : "关闭"}</span>
+          <span>
+            EasyTier 辅助:{" "}
+            {dockerServer.autoInjectRelay && dockerServer.assistEasyTierNodes.length > 0
+              ? dockerServer.easyTierNodeGroups.length > 0
+                ? `${dockerServer.easyTierNodeGroups.filter((g) => g.enabled).length} 组 · ${dockerServer.assistEasyTierNodes.length} 节点`
+                : dockerServer.assistEasyTierNodes[0]
+              : "未启用"}
+          </span>
+          <span>SFU 兜底: {dockerServer.sfuFallbackEnabled ? dockerServer.sfuEndpoint || "未配置" : "关闭"}</span>
         </div>
 
         {newRoomOpen && (
@@ -452,7 +471,13 @@ function CreateRoomPanel() {
   const [bootstrap, setBootstrap] = usePreference("bootstrap");
   const [validation, setValidation] = useState("");
 
-  const dockerRelayActive = dockerServer.connected && dockerServer.autoInjectRelay && Boolean(dockerServer.assistEasyTierRelay);
+  const serverEasyTierNodes =
+    dockerServer.assistEasyTierNodes.length > 0
+      ? dockerServer.assistEasyTierNodes
+      : dockerServer.assistEasyTierRelay
+        ? [dockerServer.assistEasyTierRelay]
+        : [];
+  const dockerRelayActive = dockerServer.connected && dockerServer.autoInjectRelay && serverEasyTierNodes.length > 0;
   const effectiveSfuAddr = dockerServer.connected ? dockerServer.relayV2Endpoint ?? "" : "";
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -473,12 +498,12 @@ function CreateRoomPanel() {
       mode === "easytier"
         ? Array.from(
             new Set([
-              ...(dockerRelayActive && dockerServer.assistEasyTierRelay ? [dockerServer.assistEasyTierRelay] : []),
+              ...(dockerRelayActive ? serverEasyTierNodes : []),
               ...manualBootstrap,
             ]),
           )
         : [];
-    if (bootstrapPeers.some((peer) => !/^(tcp|udp|ws|wss|quic):\/\/\S+$/.test(peer))) {
+    if (bootstrapPeers.some((peer) => !/^(tcp|udp|wg|ws|wss|quic):\/\/\S+$/.test(peer))) {
       setValidation("引导节点格式如 tcp://public.easytier.top:11010");
       return;
     }
@@ -561,7 +586,13 @@ function CreateRoomPanel() {
           <label className="field">
             <div className="field-head">
               <span>引导节点（可选）</span>
-              {dockerRelayActive && <span className="mono text-green">+ {dockerServer.assistEasyTierRelay}</span>}
+              {dockerRelayActive && (
+                <span className="mono text-green">
+                  + {serverEasyTierNodes.length > 1
+                    ? `${serverEasyTierNodes.length} 个服务器节点（${serverEasyTierNodes[0]} 等）`
+                    : serverEasyTierNodes[0]}
+                </span>
+              )}
             </div>
             <textarea
               rows={2}

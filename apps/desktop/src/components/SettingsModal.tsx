@@ -3,6 +3,7 @@ import {
   Check,
   Container,
   Download,
+  ExternalLink,
   FileJson,
   Headphones,
   LogOut,
@@ -504,14 +505,24 @@ function DockerTab() {
             </div>
             <div className="server-bar-actions">
               {!dockerServer.simulated && (
-                <button
-                  type="button"
-                  className="btn btn-subtle btn-sm"
-                  disabled={dockerBusy}
-                  onClick={() => void refreshDockerRooms()}
-                >
-                  {dockerBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新
-                </button>
+                <>
+                  <a
+                    href={`${dockerServer.serverUrl.replace(/\/+$/, "")}/admin`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-subtle btn-sm"
+                  >
+                    <ExternalLink size={12} /> 管理后台
+                  </a>
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={dockerBusy}
+                    onClick={() => void refreshDockerRooms()}
+                  >
+                    {dockerBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新
+                  </button>
+                </>
               )}
               <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => void disconnectDockerServer()}>
                 <LogOut size={12} /> 断开账户
@@ -574,11 +585,38 @@ function DockerTab() {
       <div className="settings-group">
         <h4>辅助组网策略</h4>
         <SwitchRow
-          label="自动注入私有 EasyTier 引导节点"
-          hint={dockerServer.assistEasyTierRelay ? `当前地址：${dockerServer.assistEasyTierRelay}` : "挂载服务器后自动获取"}
+          label="自动注入服务器 EasyTier 引导 / 中继节点"
+          hint={
+            dockerServer.assistEasyTierNodes.length > 0
+              ? `已同步 ${dockerServer.easyTierNodeGroups.filter((g) => g.enabled).length || 1} 组共 ${dockerServer.assistEasyTierNodes.length} 个节点（优先：${dockerServer.assistEasyTierNodes[0]}）`
+              : dockerServer.assistEasyTierRelay
+                ? `当前地址：${dockerServer.assistEasyTierRelay}`
+                : "挂载服务器后自动获取；可在服务器管理后台配置多组节点"
+          }
           checked={dockerServer.autoInjectRelay}
           onChange={(autoInjectRelay) => updateDockerAssistConfig({ autoInjectRelay })}
         />
+        {dockerServer.connected && dockerServer.easyTierNodeGroups.length > 0 && (
+          <div className="settings-stack">
+            {dockerServer.easyTierNodeGroups.map((group) => (
+              <div className="connected-box" key={group.id}>
+                <div>
+                  <strong>
+                    {group.name}
+                    {group.region ? ` · ${group.region}` : ""}{" "}
+                    <Tag tone={group.enabled ? "green" : "neutral"}>
+                      {group.enabled ? `${group.nodes.length} 节点` : "已停用"}
+                    </Tag>
+                  </strong>
+                  <small className="mono">{group.nodes.join(", ")}</small>
+                </div>
+                <Tag tone={group.role === "relay" ? "amber" : group.role === "mesh" ? "accent" : "green"}>
+                  {group.role === "relay" ? "中继" : group.role === "mesh" ? "组网" : "组网+中继"}
+                </Tag>
+              </div>
+            ))}
+          </div>
+        )}
         <SwitchRow
           label="自动回落 SFU（待接入）"
           hint={dockerServer.sfuEndpoint ? `已配置节点：${dockerServer.sfuEndpoint}；当前尚不切流` : "SFU 媒体协议接入完成后开放"}

@@ -8,7 +8,9 @@ use std::{
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use lanvox_proto::{NetworkMode, RoomTicket};
 use lanvox_server::relay::RelayV2Server;
-use lanvox_server::{router, sfu::SfuRelayServer, ServerConfig, ServerState};
+use lanvox_server::{
+    router, sfu::SfuRelayServer, state::build_env_easytier_groups, ServerConfig, ServerState,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -59,6 +61,12 @@ enum Commands {
         server_url: Option<String>,
         #[arg(long, env = "LANVOX_ASSIST_EASYTIER_RELAY", default_value = "")]
         assist_easytier_relay: String,
+        /// Additional comma/semicolon/newline-separated EasyTier bootstrap URLs.
+        #[arg(long, env = "LANVOX_ASSIST_EASYTIER_RELAYS", default_value = "")]
+        assist_easytier_relays: String,
+        /// Seed groups as a JSON array or Name[|Region[|Role]]=url1,url2;Name2=url3.
+        #[arg(long, env = "LANVOX_EASYTIER_NODE_GROUPS", default_value = "")]
+        easytier_node_groups: String,
         #[arg(long, env = "LANVOX_ASSIST_TAILSCALE_CONTROL_URL", default_value = "")]
         assist_tailscale_control_url: String,
         #[arg(long, env = "LANVOX_SFU_ENDPOINT", default_value = "")]
@@ -128,6 +136,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             server_url,
             assist_easytier_relay,
+            assist_easytier_relays,
+            easytier_node_groups,
             assist_tailscale_control_url,
             sfu_endpoint,
             sfu_bind,
@@ -151,6 +161,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 server_url: server_url.unwrap_or_else(|| {
                     format!("http://{}", loopback_if_unspecified(bound_address))
                 }),
+                assist_easytier_groups: if enable_easytier_relay {
+                    build_env_easytier_groups(
+                        &assist_easytier_relay,
+                        &assist_easytier_relays,
+                        &easytier_node_groups,
+                    )?
+                } else {
+                    Vec::new()
+                },
                 assist_easytier_relay: if enable_easytier_relay {
                     assist_easytier_relay
                 } else {

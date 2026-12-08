@@ -1,7 +1,13 @@
 use std::{fs, path::Path, process::Command, time::Duration};
 
 use lanvox_proto::{NetworkMode, RoomTicket};
-use lanvox_server::{router, ServerConfig, ServerState};
+use lanvox_server::{
+    router,
+    state::{
+        build_env_easytier_groups, parse_easytier_node_groups_env, validate_easytier_node_url,
+    },
+    ServerConfig, ServerState,
+};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
@@ -2429,6 +2435,7 @@ fn assisted_config() -> ServerConfig {
     ServerConfig {
         server_url: "https://guild.example/".into(),
         assist_easytier_relay: "tcp://relay.guild.example:11010".into(),
+        assist_easytier_groups: Vec::new(),
         assist_tailscale_control_url: "https://headscale.guild.example".into(),
         sfu_endpoint: "media.guild.example:5000".into(),
         relay_v2_endpoint: "relay.guild.example:5001".into(),
@@ -3177,6 +3184,8 @@ async fn start_process_with_sfu(
         .env_remove("LANVOX_RELAY_V2_BIND")
         .env_remove("LANVOX_RELAY_V2_ENDPOINT")
         .env("LANVOX_ASSIST_EASYTIER_RELAY", "tcp://relay.example:11010")
+        .env_remove("LANVOX_ASSIST_EASYTIER_RELAYS")
+        .env_remove("LANVOX_EASYTIER_NODE_GROUPS")
         .env(
             "LANVOX_ASSIST_TAILSCALE_CONTROL_URL",
             "https://headscale.example",
@@ -3491,6 +3500,1152 @@ async fn serve_binary_reads_environment_and_persists_across_process_restarts() {
     assert_eq!(login["account"]["userId"], session["account"]["userId"]);
     assert_eq!(login["lobbyRooms"], json!([room]));
     drop(process);
+}
+
+async fn admin_request(
+    server: &HttpServer,
+    session: &Value,
+    method: Method,
+    path: &str,
+    payload: Value,
+    status: StatusCode,
+) -> Value {
+    body(
+        server
+            .request(method, path, Some(token(session)))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap(),
+        status,
+    )
+    .await
+}
+
+async fn admin_groups(server: &HttpServer, session: &Value) -> Value {
+    admin_request(
+        server,
+        session,
+        Method::GET,
+        "/api/v1/admin/easytier-groups",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await
+}
+
+#[test]
+fn easytier_environment_parsing_validates_and_canonicalizes_all_nodes() {
+    for (raw, canonical) in [
+        (" TCP://Relay.Example:011010/ ", "tcp://relay.example:11010"),
+        ("udp://[2001:0db8::1]:65535", "udp://[2001:db8::1]:65535"),
+        ("wg://127.0.0.1:1", "wg://127.0.0.1:1"),
+        ("quic://relay.example:11010", "quic://relay.example:11010"),
+        ("ws://localhost:80/", "ws://localhost:80"),
+        ("wss://relay.example:443", "wss://relay.example:443"),
+    ] {
+        assert_eq!(validate_easytier_node_url(raw).as_deref(), Some(canonical));
+    }
+    for raw in [
+        "",
+        " ",
+        "https://relay.example:443",
+        "tcp://relay.example",
+        "tcp://:11010",
+        "tcp://relay.example:0",
+        "tcp://relay.example:65536",
+        "tcp://relay.example:-1",
+        "tcp://relay.example:+1",
+        "tcp://relay.example:abc",
+        "tcp://user@relay.example:11010",
+        "tcp://relay.example:11010?x",
+        "tcp://relay.example:11010#x",
+        "tcp://relay.example:11010/path",
+        "tcp://relay.example:11010//",
+        "tcp://relay.example :11010",
+        "tcp://relay.\nexample:11010",
+        "tcp://relay.example:11\x0010",
+        "tcp://[2001:db8::1]",
+        "tcp://[bad]:11010",
+        "udp://2001:db8::1:11010",
+        "tcp://[fe80::1%25eth0]:11010",
+        "tcp://relay%2eexample:11010",
+        "tcp://relay\\example:11010",
+        "tcp://999.0.0.1:11010",
+    ] {
+        assert!(
+            validate_easytier_node_url(raw).is_none(),
+            "accepted {raw:?}"
+        );
+    }
+    assert!(validate_easytier_node_url(&format!("tcp://{}:11010", "a".repeat(257))).is_none());
+    let compact = parse_easytier_node_groups_env(" ; 主节点|华东|relay= TCP://Relay.Example:11010/,udp://[2001:db8::1]:11010;\n备用=wg://backup.example:11010; ").unwrap();
+    assert_eq!(compact.len(), 2);
+    assert_eq!(compact[0].id, "env-group-1");
+    assert_eq!(compact[0].priority, 10);
+    assert_eq!(serde_json::to_value(compact[0].role).unwrap(), "relay");
+    assert_eq!(compact[0].region, "华东");
+    assert_eq!(
+        compact[0].nodes,
+        ["tcp://relay.example:11010", "udp://[2001:db8::1]:11010"]
+    );
+    assert_eq!(compact[1].priority, 20);
+    assert_eq!(serde_json::to_value(compact[1].role).unwrap(), "both");
+    let raw = r#"[{"name":"Later","nodes":["tcp://later.example:11010"]},{"name":"First","priority":1,"enabled":false,"role":"mesh","nodes":["udp://first.example:11010"]}]"#;
+    let groups = build_env_easytier_groups(
+        "tcp://later.example:11010",
+        "udp://extra.example:11010;udp://extra.example:11010\ntcp://last.example:11010",
+        raw,
+    )
+    .unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].name, "First");
+    assert!(!groups[0].enabled);
+    let default = groups
+        .iter()
+        .find(|group| group.id == "env-default")
+        .unwrap();
+    assert_eq!(default.name, "默认 EasyTier 节点组");
+    assert_eq!(
+        default.nodes,
+        ["udp://extra.example:11010", "tcp://last.example:11010"]
+    );
+    assert!(build_env_easytier_groups("", "", "").unwrap().is_empty());
+    let legacy = build_env_easytier_groups("tcp://relay.example:11010", "", "").unwrap();
+    assert_eq!(legacy[0].id, "env-default");
+    for raw in [
+        "Broken",
+        "Empty=",
+        "Bad|Region|invalid=tcp://a.example:1",
+        "A|B|both|D=tcp://a.example:1",
+        r#"[{"name":"A","nodes":["tcp://a.example:0"]}]"#,
+        r#"[{"name":" ","nodes":["tcp://a.example:1"]}]"#,
+        r#"[{"name":"A","nodes":[]}]"#,
+        "[{",
+        "A=tcp://a.example:1,",
+    ] {
+        assert!(
+            parse_easytier_node_groups_env(raw).is_err(),
+            "accepted {raw}"
+        );
+    }
+    assert!(build_env_easytier_groups("invalid", "", "").is_err());
+    assert!(build_env_easytier_groups("", "tcp://a.example:0", "").is_err());
+}
+
+#[tokio::test]
+async fn multi_group_seeds_drive_sessions_health_overview_and_new_easytier_tickets() {
+    let directory = tempfile::tempdir().unwrap();
+    let groups = parse_easytier_node_groups_env(&json!([
+        {"name":"Z later", "priority":30,"nodes":["tcp://shared.example:11010","quic://last.example:11010"]},
+        {"name":"Disabled", "priority":0,"enabled":false,"nodes":["tcp://disabled.example:11010"]},
+        {"name":"B second", "priority":10,"nodes":["udp://second.example:11010","tcp://shared.example:11010"]},
+        {"name":"A first", "priority":10,"role":"mesh","nodes":["tcp://first.example:11010","tcp://shared.example:11010"]}
+    ]).to_string()).unwrap();
+    let config = ServerConfig {
+        assist_easytier_groups: groups,
+        ..assisted_config()
+    };
+    let server = HttpServer::start(directory.path(), config).await;
+    let owner = server.register("owner").await;
+    let expected = json!([
+        "tcp://first.example:11010",
+        "tcp://shared.example:11010",
+        "udp://second.example:11010",
+        "quic://last.example:11010"
+    ]);
+    assert_eq!(owner["assistEasyTierRelay"], expected[0]);
+    assert_eq!(owner["assistEasyTierNodes"], expected);
+    assert_eq!(owner["easyTierNodeGroups"][0]["name"], "Disabled");
+    assert_eq!(owner["easyTierNodeGroups"][1]["name"], "A first");
+    let easytier = server
+        .create_room(token(&owner), "Grouped", "easytier")
+        .await;
+    let ticket = RoomTicket::from_uri(easytier["ticketUri"].as_str().unwrap()).unwrap();
+    assert_eq!(json!(ticket.bootstrap_peers), expected);
+    assert_eq!(easytier["assistedRelay"], true);
+    for mode in ["docker", "tailscale"] {
+        let room = server.create_room(token(&owner), mode, mode).await;
+        assert!(RoomTicket::from_uri(room["ticketUri"].as_str().unwrap())
+            .unwrap()
+            .bootstrap_peers
+            .is_empty());
+    }
+    server
+        .presence(token(&owner), room_id(&easytier), true)
+        .await;
+    let overview = admin_request(
+        &server,
+        &owner,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overview["activeEasyTierNodes"], expected);
+    assert_eq!(overview["envSeedGroups"], owner["easyTierNodeGroups"]);
+    assert_eq!(overview["easytierGroupsCustomized"], false);
+    assert_eq!(overview["onlineMemberCount"], 1);
+    assert_eq!(overview["totalMemberCount"], 3);
+    assert_eq!(overview["accounts"][0]["ownedRoomCount"], 3);
+    assert_eq!(overview["accounts"][0]["memberRoomCount"], 3);
+    assert_eq!(overview["tokenTtlSeconds"], 900);
+    assert!(overview["uptimeSeconds"].is_u64());
+    assert_eq!(overview["revision"], 4);
+    let health = body(
+        server
+            .request(Method::GET, "/healthz", None)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overview["health"], health);
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(health["adminWebEnabled"], true);
+    assert_eq!(health["easyTierGroupCount"], 4);
+    assert_eq!(health["activeEasyTierGroupCount"], 3);
+    assert_eq!(health["assistEasyTierNodeCount"], 4);
+    assert!(!overview.to_string().contains("passwordHash"));
+    assert!(!overview.to_string().contains(token(&owner)));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn active_easytier_nodes_are_bounded_and_disabled_groups_never_enable_legacy_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let groups = parse_easytier_node_groups_env(&json!([
+        {"name":"First", "priority":1,"nodes":(1..=48).map(|port| format!("tcp://first.example:{port}")).collect::<Vec<_>>()},
+        {"name":"Second", "priority":2,"nodes":(1..=24).map(|port| format!("udp://second.example:{port}")).collect::<Vec<_>>()}
+    ]).to_string()).unwrap();
+    let server = HttpServer::start(
+        directory.path(),
+        ServerConfig {
+            assist_easytier_groups: groups,
+            ..assisted_config()
+        },
+    )
+    .await;
+    let owner = server.register("owner").await;
+    assert_eq!(owner["assistEasyTierNodes"].as_array().unwrap().len(), 24);
+    let room = server
+        .create_room(token(&owner), "Bounded", "easytier")
+        .await;
+    let ticket = RoomTicket::from_uri(room["ticketUri"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        ticket.bootstrap_peers,
+        (1..=16)
+            .map(|port| format!("tcp://first.example:{port}"))
+            .collect::<Vec<_>>()
+    );
+    let disabled = json!([{"id":"disabled","name":"Disabled", "enabled":false,"nodes":["tcp://disabled.example:1"]}]);
+    admin_request(
+        &server,
+        &owner,
+        Method::PUT,
+        "/api/v1/admin/easytier-groups",
+        disabled,
+        StatusCode::OK,
+    )
+    .await;
+    let me = body(
+        server
+            .request(Method::GET, "/api/v1/auth/me", Some(token(&owner)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(me["assistEasyTierRelay"], "");
+    assert_eq!(me["assistEasyTierNodes"], json!([]));
+    let room = server
+        .create_room(token(&owner), "Disabled", "easytier")
+        .await;
+    assert_eq!(room["assistedRelay"], false);
+    assert!(RoomTicket::from_uri(room["ticketUri"].as_str().unwrap())
+        .unwrap()
+        .bootstrap_peers
+        .is_empty());
+    assert_eq!(
+        server
+            .request(
+                Method::DELETE,
+                "/api/v1/admin/easytier-groups/disabled",
+                Some(token(&owner))
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), assisted_config()).await;
+    let owner = restarted.login("owner").await;
+    assert_eq!(
+        owner["assistEasyTierNodes"],
+        json!([]),
+        "Deleting the last group must persist an intentional empty override"
+    );
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn admin_easytier_crud_bulk_empty_reset_and_sse_are_durable() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), assisted_config()).await;
+    let owner = server.register("owner").await;
+    let seeds = admin_groups(&server, &owner).await;
+    assert_eq!(seeds[0]["id"], "env-default");
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&owner)))).await;
+    assert_eq!(events.next().await["revision"], 0);
+    let created = admin_request(&server, &owner, Method::POST, "/api/v1/admin/easytier-groups", json!({
+        "name":" Custom ","region":" Europe ","description":" New nodes ","role":"relay","priority":5,
+        "nodes":[" TCP://Custom.Example:11010/ ","tcp://custom.example:11010"]
+    }), StatusCode::CREATED).await;
+    assert_eq!(created["name"], "Custom");
+    assert_eq!(created["region"], "Europe");
+    assert_eq!(created["nodes"], json!(["tcp://custom.example:11010"]));
+    assert!(created["updatedAt"].as_u64().unwrap() > 0);
+    events.expect_update(1, None).await;
+    assert_eq!(admin_groups(&server, &owner).await[0], created);
+    let path = format!(
+        "/api/v1/admin/easytier-groups/{}",
+        created["id"].as_str().unwrap()
+    );
+    let patched = admin_request(&server, &owner, Method::PATCH, &path, json!({"name":"Patched", "enabled":false, "priority":200, "nodes":["udp://[2001:db8::2]:1234"]}), StatusCode::OK).await;
+    assert_eq!(patched["id"], created["id"]);
+    assert_eq!(patched["description"], "New nodes");
+    assert_eq!(patched["enabled"], false);
+    events.expect_update(2, None).await;
+    for invalid in [
+        json!({"name":" "}),
+        json!({"nodes":[]}),
+        json!({"nodes":["tcp://a.example:0"]}),
+        json!({"priority":65536}),
+        json!({"id":"replacement"}),
+    ] {
+        let response = server
+            .request(Method::PATCH, &path, Some(token(&owner)))
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.status(),
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ));
+    }
+    assert_eq!(
+        server
+            .request(Method::DELETE, &path, Some(token(&owner)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    events.expect_update(3, None).await;
+    assert_eq!(admin_groups(&server, &owner).await, seeds);
+    body(
+        server
+            .request(Method::DELETE, &path, Some(token(&owner)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let bulk = admin_request(
+        &server,
+        &owner,
+        Method::PUT,
+        "/api/v1/admin/easytier-groups",
+        json!({"groups":[
+            {"id":"bulk-b","name":"B","priority":20,"nodes":["tcp://b.example:1"]},
+            {"id":"bulk-a","name":"A","priority":10,"nodes":["udp://a.example:2"]}
+        ]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(bulk[0]["id"], "bulk-a");
+    events.expect_update(4, None).await;
+    admin_request(
+        &server,
+        &owner,
+        Method::PUT,
+        "/api/v1/admin/easytier-groups",
+        json!([
+            {"id":"duplicate","name":"A","nodes":["tcp://a.example:1"]},
+            {"id":"duplicate","name":"B","nodes":["tcp://b.example:1"]}
+        ]),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(admin_groups(&server, &owner).await, bulk);
+    drop(events);
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), assisted_config()).await;
+    let owner = restarted.login("owner").await;
+    assert_eq!(owner["easyTierNodeGroups"], bulk);
+    let overview = admin_request(
+        &restarted,
+        &owner,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overview["easytierGroupsCustomized"], true);
+    assert_eq!(overview["revision"], 4);
+    admin_request(
+        &restarted,
+        &owner,
+        Method::PUT,
+        "/api/v1/admin/easytier-groups",
+        json!([]),
+        StatusCode::OK,
+    )
+    .await;
+    restarted.stop().await;
+    let restarted = HttpServer::start(directory.path(), assisted_config()).await;
+    let owner = restarted.login("owner").await;
+    assert_eq!(owner["easyTierNodeGroups"], json!([]));
+    assert_eq!(owner["assistEasyTierNodes"], json!([]));
+    assert_eq!(owner["assistEasyTierRelay"], "");
+    let mut events =
+        EventStream::open(restarted.request(Method::GET, "/api/v1/events", Some(token(&owner))))
+            .await;
+    assert_eq!(events.next().await["revision"], 5);
+    let room = restarted
+        .create_room(token(&owner), "No fallback", "easytier")
+        .await;
+    assert_eq!(room["assistedRelay"], false);
+    events.expect_update(6, Some(room_id(&room))).await;
+    let reset = admin_request(
+        &restarted,
+        &owner,
+        Method::POST,
+        "/api/v1/admin/easytier-groups/reset",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(reset, seeds);
+    events.expect_update(7, None).await;
+    drop(events);
+    restarted.stop().await;
+    let restarted = HttpServer::start(directory.path(), assisted_config()).await;
+    let owner = restarted.login("owner").await;
+    assert_eq!(owner["easyTierNodeGroups"], seeds);
+    let overview = admin_request(
+        &restarted,
+        &owner,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overview["easytierGroupsCustomized"], false);
+    assert_eq!(overview["revision"], 7);
+    let stored: Value =
+        serde_json::from_slice(&fs::read(directory.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(stored["easytierNodeGroups"], json!([]));
+    assert_eq!(stored["easytierGroupsCustomized"], false);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn bulk_group_put_alone_accepts_64kib_and_cors_allows_put() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let owner = server.register("owner").await;
+    let groups: Vec<_> = (0..40).map(|index| json!({"name":format!("Group {index}"), "description":"x".repeat(450), "nodes":[format!("tcp://node{index}.example:11010")]})).collect();
+    let serialized = serde_json::to_vec(&groups).unwrap();
+    assert!(serialized.len() > 16 * 1024 && serialized.len() < 64 * 1024);
+    let updated = admin_request(
+        &server,
+        &owner,
+        Method::PUT,
+        "/api/v1/admin/easytier-groups",
+        json!(groups),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated.as_array().unwrap().len(), 40);
+    for (method, path, size) in [
+        (Method::POST, "/api/v1/auth/register", 17 * 1024),
+        (Method::POST, "/api/v1/admin/easytier-groups", 17 * 1024),
+        (Method::PUT, "/api/v1/admin/easytier-groups", 65 * 1024),
+    ] {
+        body(
+            server
+                .request(method, path, Some(token(&owner)))
+                .json(&json!({"padding":"x".repeat(size)}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        )
+        .await;
+    }
+    assert_eq!(admin_groups(&server, &owner).await, updated);
+    let preflight = server
+        .request(Method::OPTIONS, "/api/v1/admin/easytier-groups", None)
+        .header("origin", "http://localhost:19443")
+        .header("access-control-request-method", "PUT")
+        .header(
+            "access-control-request-headers",
+            "authorization,content-type",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::OK);
+    assert!(preflight.headers()["access-control-allow-methods"]
+        .to_str()
+        .unwrap()
+        .split(',')
+        .any(|method| method.trim() == "PUT"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn all_admin_endpoints_require_a_current_server_owner_before_reading_payloads() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let owner = server.register("owner").await;
+    let member = server.register("member").await;
+    let stored = fs::read(directory.path().join("state.json")).unwrap();
+    let role_path = format!(
+        "/api/v1/admin/accounts/{}/role",
+        owner["account"]["userId"].as_str().unwrap()
+    );
+    let account_path = role_path.trim_end_matches("/role");
+    for (method, path) in [
+        (Method::GET, "/api/v1/admin/overview"),
+        (Method::GET, "/api/v1/admin/easytier-groups"),
+        (Method::POST, "/api/v1/admin/easytier-groups"),
+        (Method::PUT, "/api/v1/admin/easytier-groups"),
+        (Method::PATCH, "/api/v1/admin/easytier-groups/missing"),
+        (Method::DELETE, "/api/v1/admin/easytier-groups/missing"),
+        (Method::POST, "/api/v1/admin/easytier-groups/reset"),
+        (Method::PATCH, role_path.as_str()),
+        (Method::DELETE, account_path),
+    ] {
+        for (caller, status) in [
+            (Some(token(&member)), StatusCode::FORBIDDEN),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let rejection = body(
+                server
+                    .request(method.clone(), path, caller)
+                    .header("content-type", "application/json")
+                    .body("{")
+                    .send()
+                    .await
+                    .unwrap(),
+                status,
+            )
+            .await;
+            assert_eq!(
+                rejection["error"],
+                if caller.is_some() {
+                    "forbidden"
+                } else {
+                    "unauthorized"
+                }
+            );
+        }
+    }
+    assert_eq!(
+        fs::read(directory.path().join("state.json")).unwrap(),
+        stored
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn admin_account_roles_and_deletion_preserve_owners_memberships_and_session_security() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let owner = server.register("owner").await;
+    let bob = server.register("bob").await;
+    server.register("charlie").await;
+    let owner_id = owner["account"]["userId"].as_str().unwrap().to_owned();
+    let bob_id = bob["account"]["userId"].as_str().unwrap().to_owned();
+    let owner_role = format!("/api/v1/admin/accounts/{owner_id}/role");
+    let bob_role = format!("/api/v1/admin/accounts/{bob_id}/role");
+    let bob_path = format!("/api/v1/admin/accounts/{bob_id}");
+    admin_request(
+        &server,
+        &owner,
+        Method::PATCH,
+        &owner_role,
+        json!({"role":"member"}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    body(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/admin/accounts/{owner_id}"),
+                Some(token(&owner)),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let room = server
+        .create_room(token(&owner), "Owner room", "easytier")
+        .await;
+    let bob_room = server
+        .create_room(token(&bob), "Bob room", "easytier")
+        .await;
+    body(
+        server
+            .request(Method::DELETE, &bob_path, Some(token(&owner)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let promoted = admin_request(
+        &server,
+        &owner,
+        Method::PATCH,
+        &bob_role,
+        json!({"role":"owner"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(promoted["role"], "owner");
+    assert_eq!(promoted["ownedRoomCount"], 1);
+    assert_eq!(promoted["memberRoomCount"], 1);
+    admin_request(
+        &server,
+        &bob,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    // Two owners must be accepted by the durable state validator on restart.
+    server.stop().await;
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let owner = server.login("owner").await;
+    let bob = server.login("bob").await;
+    let bob_second = server.login("bob").await;
+    admin_request(
+        &server,
+        &owner,
+        Method::PATCH,
+        &owner_role,
+        json!({"role":"member"}),
+        StatusCode::OK,
+    )
+    .await;
+    admin_request(
+        &server,
+        &owner,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    admin_request(
+        &server,
+        &bob,
+        Method::PATCH,
+        &bob_role,
+        json!({"role":"member"}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    admin_request(
+        &server,
+        &bob,
+        Method::PATCH,
+        &owner_role,
+        json!({"role":"owner"}),
+        StatusCode::OK,
+    )
+    .await;
+    admin_request(
+        &server,
+        &owner,
+        Method::PATCH,
+        &bob_role,
+        json!({"role":"member"}),
+        StatusCode::OK,
+    )
+    .await;
+    admin_request(
+        &server,
+        &bob,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let rooms = server.rooms(token(&owner)).await;
+    assert_eq!(
+        member(
+            rooms
+                .iter()
+                .find(|item| room_id(item) == room_id(&bob_room))
+                .unwrap(),
+            "bob"
+        )["role"],
+        "owner",
+        "Server demotion must not transfer room ownership"
+    );
+    assert_eq!(
+        server
+            .request(
+                Method::DELETE,
+                &format!("/api/v1/rooms/{}", room_id(&bob_room)),
+                Some(token(&owner))
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let id = room_id(&room);
+    server.invite(token(&owner), id, "bob").await;
+    server.invite(token(&bob), id, "charlie").await;
+    server.presence(token(&bob), id, true).await;
+    server
+        .announce(token(&bob), id, "bob-peer", json!({"opaque":true}))
+        .await;
+    server
+        .assist(
+            token(&bob),
+            id,
+            "bob-peer",
+            &["udp://[2606:4700::1111]:11010"],
+        )
+        .await;
+    let mut bob_events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&bob)))).await;
+    bob_events.next().await;
+    let mut owner_events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&owner)))).await;
+    let deletion_revision = owner_events.next().await["revision"].as_u64().unwrap() + 1;
+    let deletion = server
+        .request(Method::DELETE, &bob_path, Some(token(&owner)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deletion.status(), StatusCode::NO_CONTENT);
+    assert!(deletion.bytes().await.unwrap().is_empty());
+    owner_events.expect_update(deletion_revision, None).await;
+    owner_events
+        .expect_announcements(deletion_revision, id)
+        .await;
+    owner_events.expect_ipv6_assist(deletion_revision, id).await;
+    drop(owner_events);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), bob_events.response.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    drop(bob_events);
+    for session in [&bob, &bob_second] {
+        body(
+            server
+                .request(Method::GET, "/api/v1/auth/me", Some(token(session)))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+    body(
+        server
+            .request(Method::POST, "/api/v1/auth/login", None)
+            .json(&json!({"username":"bob","password":PASSWORD}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let rooms = server.rooms(token(&owner)).await;
+    assert_eq!(rooms.len(), 1);
+    assert!(!rooms[0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|member| member["username"] == "bob"));
+    assert!(member(&rooms[0], "charlie")["invitedBy"].is_null());
+    assert_eq!(
+        server.announcements(token(&owner), id).await["announcements"],
+        json!([])
+    );
+    assert_eq!(
+        server.ipv6_assist(token(&owner), id).await["helpers"],
+        json!([])
+    );
+    body(
+        server
+            .request(Method::DELETE, &bob_path, Some(token(&owner)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let owner = restarted.login("owner").await;
+    let overview = admin_request(
+        &restarted,
+        &owner,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(overview["accounts"].as_array().unwrap().len(), 2);
+    let new_bob = restarted.register("bob").await;
+    assert_ne!(new_bob["account"]["userId"], bob_id);
+    assert_eq!(new_bob["account"]["role"], "member");
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn embedded_admin_assets_have_exact_security_headers_and_do_not_mask_json_404s() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    for (path, content_type) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/admin", "text/html; charset=utf-8"),
+        ("/admin/", "text/html; charset=utf-8"),
+        ("/admin/styles.css", "text/css; charset=utf-8"),
+        ("/admin/app.js", "text/javascript; charset=utf-8"),
+    ] {
+        let response = server
+            .request(Method::GET, path, None)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], content_type);
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
+        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(response.headers()["content-security-policy"], "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let text = response.text().await.unwrap();
+        assert!(!text.is_empty());
+        if content_type.starts_with("text/html") {
+            assert!(text.to_ascii_lowercase().contains("<html"));
+        }
+    }
+    for path in ["/not-a-route", "/admin/unknown.js", "/api/v1/unknown"] {
+        let response = server
+            .request(Method::GET, path, None)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(
+            body(response, StatusCode::NOT_FOUND).await["error"],
+            "not_found"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn failed_admin_group_and_account_commits_leave_state_sessions_and_revisions_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), assisted_config()).await;
+    let owner = server.register("owner").await;
+    let bob = server.register("bob").await;
+    let seeds = admin_groups(&server, &owner).await;
+    let mut events =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&owner)))).await;
+    assert_eq!(events.next().await["revision"], 0);
+    let state_path = directory.path().join("state.json");
+    let backup = directory.path().join("backup.json");
+    fs::rename(&state_path, &backup).unwrap();
+    fs::create_dir(&state_path).unwrap();
+    for request in [
+        server
+            .request(
+                Method::POST,
+                "/api/v1/admin/easytier-groups",
+                Some(token(&owner)),
+            )
+            .json(&json!({"name":"Uncommitted","nodes":["tcp://new.example:1"]})),
+        server
+            .request(
+                Method::PUT,
+                "/api/v1/admin/easytier-groups",
+                Some(token(&owner)),
+            )
+            .json(&json!([])),
+        server
+            .request(
+                Method::PATCH,
+                "/api/v1/admin/easytier-groups/env-default",
+                Some(token(&owner)),
+            )
+            .json(&json!({"enabled":false})),
+        server.request(
+            Method::DELETE,
+            "/api/v1/admin/easytier-groups/env-default",
+            Some(token(&owner)),
+        ),
+        server.request(
+            Method::POST,
+            "/api/v1/admin/easytier-groups/reset",
+            Some(token(&owner)),
+        ),
+        server
+            .request(
+                Method::PATCH,
+                &format!(
+                    "/api/v1/admin/accounts/{}/role",
+                    bob["account"]["userId"].as_str().unwrap()
+                ),
+                Some(token(&owner)),
+            )
+            .json(&json!({"role":"owner"})),
+        server.request(
+            Method::DELETE,
+            &format!(
+                "/api/v1/admin/accounts/{}",
+                bob["account"]["userId"].as_str().unwrap()
+            ),
+            Some(token(&owner)),
+        ),
+    ] {
+        body(
+            request.send().await.unwrap(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+    }
+    assert_eq!(admin_groups(&server, &owner).await, seeds);
+    let me = body(
+        server
+            .request(Method::GET, "/api/v1/auth/me", Some(token(&bob)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(me["account"]["role"], "member");
+    fs::remove_dir(&state_path).unwrap();
+    fs::rename(&backup, &state_path).unwrap();
+    admin_request(
+        &server,
+        &owner,
+        Method::POST,
+        "/api/v1/admin/easytier-groups/reset",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    events.expect_update(1, None).await;
+    drop(events);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn serve_cli_accepts_multi_relay_and_group_seed_arguments_and_disable_switch() {
+    for raw in [
+        "CLI|West|relay=tcp://cli.example:11010,udp://[2001:db8::1]:11010",
+        r#"[{"name":"CLI","region":"West","role":"relay","priority":10,"nodes":["tcp://cli.example:11010","udp://[2001:db8::1]:11010"]}]"#,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (process, client, url, _) = start_process_with_sfu(
+            directory.path(),
+            None,
+            &[
+                "--assist-easytier-relays",
+                "tcp://cli.example:11010;quic://extra.example:11010",
+                "--easytier-node-groups",
+                raw,
+            ],
+        )
+        .await;
+        let session = body(
+            client
+                .post(format!("{url}/api/v1/auth/register"))
+                .json(&json!({"username":"owner","password":PASSWORD}))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(
+            session["assistEasyTierNodes"],
+            json!([
+                "tcp://cli.example:11010",
+                "udp://[2001:db8::1]:11010",
+                "quic://extra.example:11010",
+                "tcp://relay.example:11010"
+            ])
+        );
+        assert_eq!(session["easyTierNodeGroups"].as_array().unwrap().len(), 2);
+        drop(process);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (process, client, url, _) = start_process_with_sfu(
+        directory.path(),
+        None,
+        &[
+            "--enable-easytier-relay",
+            "false",
+            "--assist-easytier-relays",
+            "invalid",
+            "--easytier-node-groups",
+            "invalid",
+        ],
+    )
+    .await;
+    let health = body(
+        client.get(format!("{url}/healthz")).send().await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(health["easyTierGroupCount"], 0);
+    assert_eq!(health["assistEasyTierNodeCount"], 0);
+    assert_eq!(health["assistEasyTierRelay"], "");
+    drop(process);
+}
+
+#[tokio::test]
+async fn concurrent_owner_demotions_cannot_remove_the_last_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = server.register("alice").await;
+    let bob = server.register("bob").await;
+    let alice_role = format!(
+        "/api/v1/admin/accounts/{}/role",
+        alice["account"]["userId"].as_str().unwrap()
+    );
+    let bob_role = format!(
+        "/api/v1/admin/accounts/{}/role",
+        bob["account"]["userId"].as_str().unwrap()
+    );
+    admin_request(
+        &server,
+        &alice,
+        Method::PATCH,
+        &bob_role,
+        json!({"role":"owner"}),
+        StatusCode::OK,
+    )
+    .await;
+    let first = server
+        .request(Method::PATCH, &alice_role, Some(token(&alice)))
+        .json(&json!({"role":"member"}));
+    let second = server
+        .request(Method::PATCH, &bob_role, Some(token(&bob)))
+        .json(&json!({"role":"member"}));
+    let (first, second) = tokio::join!(first.send(), second.send());
+    let first = first.unwrap();
+    let second = second.unwrap();
+    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    let remaining = if first.status() == StatusCode::OK {
+        &bob
+    } else {
+        &alice
+    };
+    let overview = admin_request(
+        &server,
+        remaining,
+        Method::GET,
+        "/api/v1/admin/overview",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        overview["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|account| account["role"] == "owner")
+            .count(),
+        1
+    );
+    server.stop().await;
+    let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let alice = restarted.login("alice").await;
+    let bob = restarted.login("bob").await;
+    assert_ne!(alice["account"]["role"], bob["account"]["role"]);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_persisted_groups_and_ownerless_accounts_fail_closed_without_overwriting_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
+    let owner = server.register("owner").await;
+    admin_request(
+        &server,
+        &owner,
+        Method::POST,
+        "/api/v1/admin/easytier-groups",
+        json!({"name":"Persisted", "nodes":["tcp://node.example:11010"]}),
+        StatusCode::CREATED,
+    )
+    .await;
+    server.stop().await;
+    let state_path = directory.path().join("state.json");
+    let valid: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    for corruption in 0..4 {
+        let mut stored = valid.clone();
+        match corruption {
+            0 => stored["easytierNodeGroups"][0]["nodes"] = json!(["tcp://node.example:0"]),
+            1 => {
+                let duplicate = stored["easytierNodeGroups"][0].clone();
+                stored["easytierNodeGroups"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(duplicate);
+            }
+            2 => stored["easytierNodeGroups"][0]["id"] = json!("../unsafe-id"),
+            _ => stored["accounts"][0]["role"] = json!("member"),
+        }
+        let bytes = serde_json::to_vec(&stored).unwrap();
+        fs::write(&state_path, &bytes).unwrap();
+        let error = ServerState::open(directory.path(), ServerConfig::default())
+            .await
+            .err()
+            .expect("reject invalid state");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&state_path).unwrap(), bytes);
+    }
 }
 
 #[tokio::test]

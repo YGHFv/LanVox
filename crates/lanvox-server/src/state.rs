@@ -2,10 +2,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
-    net::Ipv6Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use lanvox_proto::{NetworkMode, RoomTicket};
@@ -16,8 +16,10 @@ use crate::{
     auth::{self, Authenticated},
     error::ApiError,
     models::{
-        Account, Ipv6AssistHelper, LobbyRoom, Role, RoomAnnouncements, RoomIpv6AssistPool,
-        RoomMember, RoomPeerAnnouncement, ServerEvent, ServerHealth, ServerSession,
+        default_priority, default_true, Account, AdminAccountSummary, AdminOverview,
+        EasyTierNodeGroup, EasyTierNodeRole, Ipv6AssistHelper, LobbyRoom, Role, RoomAnnouncements,
+        RoomIpv6AssistPool, RoomMember, RoomPeerAnnouncement, ServerEvent, ServerHealth,
+        ServerSession,
     },
 };
 
@@ -30,6 +32,7 @@ pub struct ServerConfig {
     pub server_url: String,
     /// Empty means disabled/unconfigured. This API does not launch a relay or SFU.
     pub assist_easytier_relay: String,
+    pub assist_easytier_groups: Vec<EasyTierNodeGroup>,
     pub assist_tailscale_control_url: String,
     pub sfu_endpoint: String,
     /// Explicit LVSF v2 endpoint; empty disables provisioned Docker relay rooms.
@@ -44,6 +47,7 @@ impl Default for ServerConfig {
         Self {
             server_url: "http://localhost:19443".into(),
             assist_easytier_relay: String::new(),
+            assist_easytier_groups: Vec::new(),
             assist_tailscale_control_url: String::new(),
             sfu_endpoint: String::new(),
             relay_v2_endpoint: String::new(),
@@ -54,6 +58,16 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    pub fn effective_seed_groups(&self) -> Vec<EasyTierNodeGroup> {
+        let mut groups = self.assist_easytier_groups.clone();
+        if groups.is_empty() && !self.assist_easytier_relay.is_empty() {
+            groups =
+                build_env_easytier_groups(&self.assist_easytier_relay, "", "").unwrap_or_default();
+        }
+        sort_easytier_groups(&mut groups);
+        groups
+    }
+
     fn validate(&mut self) -> io::Result<()> {
         self.server_url = self.server_url.trim().trim_end_matches('/').to_owned();
         let uri = self
@@ -82,6 +96,20 @@ impl ServerConfig {
                 ));
             }
         }
+        if !self.assist_easytier_relay.trim().is_empty() {
+            self.assist_easytier_relay = validate_easytier_node_url(&self.assist_easytier_relay)
+                .ok_or_else(|| invalid_data("Invalid EasyTier relay URL."))?;
+        } else {
+            self.assist_easytier_relay.clear();
+        }
+        if self.assist_easytier_groups.is_empty() {
+            self.assist_easytier_groups =
+                build_env_easytier_groups(&self.assist_easytier_relay, "", "")?;
+        } else {
+            self.assist_easytier_groups =
+                normalize_easytier_groups(self.assist_easytier_groups.clone())
+                    .map_err(|error| invalid_data(error.message))?;
+        }
         if !self.relay_v2_endpoint.is_empty() {
             let authority = self
                 .relay_v2_endpoint
@@ -101,6 +129,333 @@ impl ServerConfig {
     }
 }
 
+const MAX_EASYTIER_GROUPS: usize = 64;
+const MAX_EASYTIER_GROUP_NODES: usize = 64;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EasyTierGroupInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub role: EasyTierNodeRole,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_priority")]
+    pub priority: u16,
+    pub nodes: Vec<String>,
+}
+
+impl EasyTierGroupInput {
+    fn into_group(self, id: String, updated_at: u64) -> Result<EasyTierNodeGroup, ApiError> {
+        normalize_easytier_group(EasyTierNodeGroup {
+            id,
+            name: self.name,
+            region: self.region,
+            description: self.description,
+            role: self.role,
+            enabled: self.enabled,
+            priority: self.priority,
+            nodes: self.nodes,
+            updated_at,
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EasyTierGroupPatch {
+    pub name: Option<String>,
+    pub region: Option<String>,
+    pub description: Option<String>,
+    pub role: Option<EasyTierNodeRole>,
+    pub enabled: Option<bool>,
+    pub priority: Option<u16>,
+    pub nodes: Option<Vec<String>>,
+}
+
+/// Parse only a bounded endpoint grammar; no credentials, paths, escapes or queries.
+/// A single trailing slash is accepted and removed from the canonical endpoint.
+pub fn validate_easytier_node_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+        || raw.contains(['@', '?', '#'])
+    {
+        return None;
+    }
+    let (scheme, authority) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "tcp" | "udp" | "wg" | "quic" | "ws" | "wss"
+    ) {
+        return None;
+    }
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+        let (address, port) = ipv6.split_once("]:")?;
+        let address: Ipv6Addr = address.parse().ok()?;
+        (format!("[{address}]"), port)
+    } else {
+        let (host, port) = authority.split_once(':')?;
+        if host.is_empty() || host.len() > 253 {
+            return None;
+        }
+        let host = if let Ok(address) = host.parse::<Ipv4Addr>() {
+            address.to_string()
+        } else {
+            // DNS names are ASCII and label-bounded; percent escapes and numeric
+            // IPv4 lookalikes must not acquire different meanings in client parsers.
+            let dns = host.strip_suffix('.').unwrap_or(host);
+            if dns.is_empty()
+                || dns
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                || dns.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+            {
+                return None;
+            }
+            host.to_ascii_lowercase()
+        };
+        (host, port)
+    };
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    (port != 0).then(|| format!("{scheme}://{host}:{port}"))
+}
+
+pub fn parse_easytier_node_groups_env(raw: &str) -> io::Result<Vec<EasyTierNodeGroup>> {
+    let raw = raw.trim();
+    let inputs: Vec<EasyTierGroupInput> = if raw.is_empty() {
+        Vec::new()
+    } else if raw.starts_with('[') {
+        serde_json::from_str(raw).map_err(invalid_data)?
+    } else {
+        raw.split([';', '\n'])
+            .map(str::trim)
+            .filter(|segment| !segment.is_empty())
+            .enumerate()
+            .map(|(index, segment)| {
+                let (label, nodes) = segment.split_once('=').ok_or_else(|| {
+                    invalid_data("EasyTier groups require Name[|Region[|Role]]=url1,url2.")
+                })?;
+                let fields: Vec<_> = label.split('|').map(str::trim).collect();
+                if fields.len() > 3 {
+                    return Err(invalid_data("Too many EasyTier group label fields."));
+                }
+                let role = match fields.get(2).copied().unwrap_or("both") {
+                    "mesh" => EasyTierNodeRole::Mesh,
+                    "relay" => EasyTierNodeRole::Relay,
+                    "both" => EasyTierNodeRole::Both,
+                    _ => return Err(invalid_data("EasyTier role must be mesh, relay or both.")),
+                };
+                Ok(EasyTierGroupInput {
+                    id: None,
+                    name: fields[0].to_owned(),
+                    region: fields.get(1).copied().unwrap_or("").to_owned(),
+                    description: String::new(),
+                    role,
+                    enabled: true,
+                    priority: u16::try_from((index + 1) * 10).map_err(invalid_data)?,
+                    nodes: nodes
+                        .split(',')
+                        .map(|node| node.trim().to_owned())
+                        .collect(),
+                })
+            })
+            .collect::<io::Result<_>>()?
+    };
+    if inputs.len() > MAX_EASYTIER_GROUPS {
+        return Err(invalid_data("At most 64 EasyTier groups are allowed."));
+    }
+    let groups = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, input)| {
+            input
+                .into_group(format!("env-group-{}", index + 1), 0)
+                .map_err(|error| invalid_data(error.message))
+        })
+        .collect::<io::Result<_>>()?;
+    normalize_easytier_groups(groups).map_err(|error| invalid_data(error.message))
+}
+
+pub fn build_env_easytier_groups(
+    single_relay: &str,
+    multi_relays: &str,
+    groups_raw: &str,
+) -> io::Result<Vec<EasyTierNodeGroup>> {
+    let mut groups = parse_easytier_node_groups_env(groups_raw)?;
+    let mut seen: HashSet<_> = groups
+        .iter()
+        .flat_map(|group| group.nodes.clone())
+        .collect();
+    let mut nodes = Vec::new();
+    for raw in multi_relays
+        .split([',', ';', '\n'])
+        .chain(std::iter::once(single_relay))
+    {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let node = validate_easytier_node_url(raw)
+            .ok_or_else(|| invalid_data("Invalid EasyTier relay URL."))?;
+        if seen.insert(node.clone()) {
+            nodes.push(node);
+        }
+    }
+    if !nodes.is_empty() {
+        groups.push(EasyTierNodeGroup {
+            id: "env-default".into(),
+            name: "默认 EasyTier 节点组".into(),
+            region: String::new(),
+            description: String::new(),
+            role: EasyTierNodeRole::Both,
+            enabled: true,
+            priority: 100,
+            nodes,
+            updated_at: 0,
+        });
+    }
+    normalize_easytier_groups(groups).map_err(|error| invalid_data(error.message))
+}
+
+fn normalize_easytier_group(mut group: EasyTierNodeGroup) -> Result<EasyTierNodeGroup, ApiError> {
+    if group.id.is_empty()
+        || group.id.len() > 96
+        || !group
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(ApiError::bad_request(
+            "Group id requires 1-96 ASCII letters, digits, hyphens or underscores.",
+        ));
+    }
+    group.name = clean_name(&group.name, 80, "Group name")?;
+    for (field, value, limit) in [
+        ("Region", &mut group.region, 64),
+        ("Description", &mut group.description, 512),
+    ] {
+        *value = value.trim().to_owned();
+        if value.chars().count() > limit || value.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(format!(
+                "{field} must contain at most {limit} characters without control characters."
+            )));
+        }
+    }
+    if !(1..=MAX_EASYTIER_GROUP_NODES).contains(&group.nodes.len()) {
+        return Err(ApiError::bad_request(
+            "Group nodes must contain 1-64 EasyTier URLs.",
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut nodes = Vec::new();
+    for node in &group.nodes {
+        let node = validate_easytier_node_url(node).ok_or_else(|| {
+            ApiError::bad_request(
+                "Invalid EasyTier node URL; use scheme://host:port or scheme://[IPv6]:port.",
+            )
+        })?;
+        if seen.insert(node.clone()) {
+            nodes.push(node);
+        }
+    }
+    group.nodes = nodes;
+    Ok(group)
+}
+
+fn normalize_easytier_groups(
+    groups: Vec<EasyTierNodeGroup>,
+) -> Result<Vec<EasyTierNodeGroup>, ApiError> {
+    if groups.len() > MAX_EASYTIER_GROUPS {
+        return Err(ApiError::bad_request(
+            "At most 64 EasyTier groups are allowed.",
+        ));
+    }
+    let mut ids = HashSet::new();
+    let mut groups = groups
+        .into_iter()
+        .map(|group| {
+            let group = normalize_easytier_group(group)?;
+            if !ids.insert(group.id.clone()) {
+                return Err(ApiError::bad_request("EasyTier group ids must be unique."));
+            }
+            Ok(group)
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    sort_easytier_groups(&mut groups);
+    Ok(groups)
+}
+
+fn sort_easytier_groups(groups: &mut [EasyTierNodeGroup]) {
+    groups.sort_by(|left, right| {
+        (left.priority, &left.name, &left.id).cmp(&(right.priority, &right.name, &right.id))
+    });
+}
+
+fn effective_easytier_groups(database: &Database, config: &ServerConfig) -> Vec<EasyTierNodeGroup> {
+    if database.easytier_groups_customized || !database.easytier_node_groups.is_empty() {
+        let mut groups = database.easytier_node_groups.clone();
+        sort_easytier_groups(&mut groups);
+        groups
+    } else {
+        config.effective_seed_groups()
+    }
+}
+
+fn active_easytier_nodes(groups: &[EasyTierNodeGroup], fallback_single: &str) -> Vec<String> {
+    let mut sorted = groups.to_vec();
+    sort_easytier_groups(&mut sorted);
+    let mut seen = HashSet::new();
+    let mut nodes: Vec<_> = sorted
+        .iter()
+        .filter(|group| group.enabled)
+        .flat_map(|group| group.nodes.iter())
+        .filter(|node| seen.insert((*node).clone()))
+        .take(24)
+        .cloned()
+        .collect();
+    if nodes.is_empty() && groups.is_empty() && !fallback_single.is_empty() {
+        nodes.push(fallback_single.to_owned());
+    }
+    nodes
+}
+
+fn database_easytier_nodes(
+    database: &Database,
+    config: &ServerConfig,
+    groups: &[EasyTierNodeGroup],
+) -> Vec<String> {
+    // An intentionally empty custom set must never resurrect environment defaults.
+    active_easytier_nodes(
+        groups,
+        if database.easytier_groups_customized {
+            ""
+        } else {
+            &config.assist_easytier_relay
+        },
+    )
+}
+
 #[derive(Clone)]
 pub struct ServerState {
     inner: Arc<Inner>,
@@ -110,7 +465,8 @@ struct Inner {
     config: ServerConfig,
     data_file: PathBuf,
     database: Arc<Mutex<Database>>,
-    sessions: Mutex<HashMap<[u8; 32], Session>>,
+    sessions: Arc<Mutex<HashMap<[u8; 32], Session>>>,
+    started_at: Instant,
     events: broadcast::Sender<ServerEvent>,
     relay_v2_provisions: crate::relay::SharedRelayProvisions,
     password_workers: Arc<Semaphore>,
@@ -155,6 +511,10 @@ struct Database {
     revision: u64,
     accounts: Vec<StoredAccount>,
     rooms: Vec<LobbyRoom>,
+    #[serde(default)]
+    easytier_node_groups: Vec<EasyTierNodeGroup>,
+    #[serde(default)]
+    easytier_groups_customized: bool,
     /// Ephemeral bindings: one per remembered username, never written to disk.
     /// Keeping them under the transaction lock makes removal/publication atomic.
     #[serde(skip)]
@@ -171,6 +531,8 @@ impl Default for Database {
             revision: 0,
             accounts: Vec::new(),
             rooms: Vec::new(),
+            easytier_node_groups: Vec::new(),
+            easytier_groups_customized: false,
             announcements: HashMap::new(),
             ipv6_assist: HashMap::new(),
         }
@@ -227,7 +589,8 @@ impl ServerState {
                 config,
                 data_file,
                 database: Arc::new(Mutex::new(database)),
-                sessions: Mutex::new(HashMap::new()),
+                sessions: Arc::new(Mutex::new(HashMap::new())),
+                started_at: Instant::now(),
                 events: broadcast::channel(256).0,
                 relay_v2_provisions: Arc::new(std::sync::RwLock::new(relay_v2_provisions)),
                 password_workers: Arc::new(Semaphore::new(2)),
@@ -285,9 +648,22 @@ impl ServerState {
                         revision,
                         room_id: None,
                     });
-                    // Profile changes also invalidate each active helper pool whose
-                    // display name changed, in stable room order at the same revision.
+                    // Account removal invalidates opaque announcements as well as
+                    // helper pools. Profile changes also refresh affected helpers.
+                    // Emit in stable room order at the same durable revision.
                     for room in &next.rooms {
+                        let announcement_count = |database: &Database| {
+                            database
+                                .announcements
+                                .get(&room.room_id)
+                                .map_or(0, HashMap::len)
+                        };
+                        if announcement_count(&current) != announcement_count(&next) {
+                            updates.push(ServerEvent::AnnouncementsUpdated {
+                                revision,
+                                room_id: room.room_id.clone(),
+                            });
+                        }
                         if current.ipv6_assist.get(&room.room_id)
                             != next.ipv6_assist.get(&room.room_id)
                         {
@@ -300,6 +676,16 @@ impl ServerState {
                 }
             }
         }
+        let mut removed_sessions = if current.accounts.iter().any(|account| {
+            !next
+                .accounts
+                .iter()
+                .any(|stored| stored.user_id == account.user_id)
+        }) {
+            Some(self.inner.sessions.clone().lock_owned().await)
+        } else {
+            None
+        };
         let path = self.inner.data_file.clone();
         let events = self.inner.events.clone();
         let provisions = self.inner.relay_v2_provisions.clone();
@@ -311,6 +697,13 @@ impl ServerState {
                 relay_provisions_for_database(&next, &config, provisions.read().unwrap().clone())?;
             persist_database(&path, &next)?;
             *provisions.write().unwrap() = next_provisions;
+            if let Some(sessions) = &mut removed_sessions {
+                sessions.retain(|_, session| {
+                    next.accounts
+                        .iter()
+                        .any(|account| account.user_id == session.user_id)
+                });
+            }
             *current = next;
             // Publish while holding the transaction lock: revisions stay ordered,
             // even if the caller disconnects before this worker finishes.
@@ -385,9 +778,8 @@ impl ServerState {
         };
         let mut next = current.clone();
         next.accounts.push(account.clone());
-        let rooms = next.rooms.clone();
         self.commit(current, next, None).await?;
-        Ok(self.issue_session(account, rooms).await)
+        self.issue_session(account).await
     }
 
     pub(crate) async fn login(
@@ -429,20 +821,18 @@ impl ServerState {
         let account = account
             .filter(|_| valid)
             .ok_or_else(ApiError::unauthorized)?;
+        self.issue_session(account).await
+    }
+
+    async fn issue_session(&self, account: StoredAccount) -> Result<ServerSession, ApiError> {
+        // Serialize issuance with account deletion, role changes and group updates.
+        // Every nested acquisition uses database -> sessions lock order.
         let current = self.inner.database.lock().await;
-        // Password verification may overlap a profile update; use its committed name.
         let account = current
             .accounts
             .iter()
             .find(|stored| stored.user_id == account.user_id)
-            .cloned()
             .ok_or_else(ApiError::unauthorized)?;
-        let rooms = current.rooms.clone();
-        drop(current);
-        Ok(self.issue_session(account, rooms).await)
-    }
-
-    async fn issue_session(&self, account: StoredAccount, rooms: Vec<LobbyRoom>) -> ServerSession {
         let now = now_ms();
         let expires_at = now + self.inner.config.token_ttl.as_millis() as u64;
         let token = auth::random_hex::<32>();
@@ -456,7 +846,7 @@ impl ServerState {
                 expires_at,
             },
         );
-        self.session_response(account.account(now), expires_at, Some(token), rooms)
+        Ok(self.session_response(account.account(now), expires_at, Some(token), &current))
     }
 
     pub(crate) async fn authenticate(&self, token: &str) -> Result<Authenticated, ApiError> {
@@ -537,9 +927,9 @@ impl ServerState {
                 helper.display_name = display_name.clone();
             }
         }
-        let rooms = next.rooms.clone();
+        let response = self.session_response(account, auth.expires_at, None, &next);
         self.commit(current, next, Some(RoomUpdate::All)).await?;
-        Ok(self.session_response(account, auth.expires_at, None, rooms))
+        Ok(response)
     }
 
     fn session_response(
@@ -547,20 +937,24 @@ impl ServerState {
         account: Account,
         expires_at: u64,
         token: Option<String>,
-        lobby_rooms: Vec<LobbyRoom>,
+        database: &Database,
     ) -> ServerSession {
         let config = &self.inner.config;
+        let groups = effective_easytier_groups(database, config);
+        let nodes = database_easytier_nodes(database, config, &groups);
         ServerSession {
             token,
             token_type: "Bearer".into(),
             expires_at,
             server_url: config.server_url.clone(),
             account,
-            assist_easy_tier_relay: config.assist_easytier_relay.clone(),
+            assist_easy_tier_relay: nodes.first().cloned().unwrap_or_default(),
+            assist_easy_tier_nodes: nodes,
+            easy_tier_node_groups: groups,
             assist_tailscale_control_url: config.assist_tailscale_control_url.clone(),
             sfu_endpoint: config.sfu_endpoint.clone(),
             relay_v2_endpoint: config.relay_v2_endpoint.clone(),
-            lobby_rooms,
+            lobby_rooms: database.rooms.clone(),
             simulated: false,
         }
     }
@@ -573,7 +967,7 @@ impl ServerState {
             .find(|account| account.user_id == auth.account.user_id)
             .ok_or_else(ApiError::unauthorized)?
             .account(auth.account.logged_in_at);
-        Ok(self.session_response(account, auth.expires_at, None, current.rooms.clone()))
+        Ok(self.session_response(account, auth.expires_at, None, &current))
     }
 
     pub(crate) async fn rooms(&self) -> Vec<LobbyRoom> {
@@ -754,11 +1148,6 @@ impl ServerState {
         }
         let config = &self.inner.config;
         let mut ticket = RoomTicket::generate(mode, &room_name);
-        if mode == NetworkMode::EasyTier && !config.assist_easytier_relay.is_empty() {
-            ticket
-                .bootstrap_peers
-                .push(config.assist_easytier_relay.clone());
-        }
         if mode == NetworkMode::Docker {
             ticket.sfu_addr =
                 (!config.relay_v2_endpoint.is_empty()).then(|| config.relay_v2_endpoint.clone());
@@ -772,6 +1161,17 @@ impl ServerState {
             .iter()
             .find(|account| account.user_id == auth.account.user_id)
             .ok_or_else(ApiError::unauthorized)?;
+        if mode == NetworkMode::EasyTier {
+            let groups = effective_easytier_groups(&current, config);
+            for node in database_easytier_nodes(&current, config, &groups)
+                .into_iter()
+                .take(16)
+            {
+                if !ticket.bootstrap_peers.contains(&node) {
+                    ticket.bootstrap_peers.push(node);
+                }
+            }
+        }
         let room = LobbyRoom {
             room_id: ticket.room_id_hex(),
             room_name,
@@ -780,7 +1180,7 @@ impl ServerState {
             max_members,
             ticket_uri: ticket.to_uri().map_err(ApiError::internal)?,
             assisted_relay: match mode {
-                NetworkMode::EasyTier => !config.assist_easytier_relay.is_empty(),
+                NetworkMode::EasyTier => !ticket.bootstrap_peers.is_empty(),
                 NetworkMode::Tailscale => !config.assist_tailscale_control_url.is_empty(),
                 NetworkMode::Docker => !config.relay_v2_endpoint.is_empty(),
             },
@@ -990,16 +1390,331 @@ impl ServerState {
 
     pub(crate) async fn health(&self) -> ServerHealth {
         let current = self.inner.database.lock().await;
+        self.health_response(&current)
+    }
+
+    fn health_response(&self, database: &Database) -> ServerHealth {
         let config = &self.inner.config;
+        let groups = effective_easytier_groups(database, config);
+        let nodes = database_easytier_nodes(database, config, &groups);
         ServerHealth {
             status: "ok".into(),
-            room_count: current.rooms.len(),
-            account_count: current.accounts.len(),
-            assist_easy_tier_relay: config.assist_easytier_relay.clone(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            room_count: database.rooms.len(),
+            account_count: database.accounts.len(),
+            assist_easy_tier_relay: nodes.first().cloned().unwrap_or_default(),
+            assist_easy_tier_node_count: nodes.len(),
+            easy_tier_group_count: groups.len(),
+            active_easy_tier_group_count: groups.iter().filter(|group| group.enabled).count(),
             assist_tailscale_control_url: config.assist_tailscale_control_url.clone(),
             sfu_endpoint: config.sfu_endpoint.clone(),
             relay_v2_endpoint: config.relay_v2_endpoint.clone(),
+            admin_web_enabled: true,
         }
+    }
+
+    pub(crate) async fn admin_overview(
+        &self,
+        auth: Authenticated,
+    ) -> Result<AdminOverview, ApiError> {
+        let current = self.inner.database.lock().await;
+        require_owner(&current, &auth)?;
+        let config = &self.inner.config;
+        let groups = effective_easytier_groups(&current, config);
+        let mut accounts: Vec<_> = current
+            .accounts
+            .iter()
+            .map(|account| admin_account_summary(account, &current.rooms))
+            .collect();
+        accounts.sort_by(|left, right| left.username.cmp(&right.username));
+        let members = || current.rooms.iter().flat_map(|room| &room.members);
+        Ok(AdminOverview {
+            health: self.health_response(&current),
+            server_url: config.server_url.clone(),
+            relay_v2_endpoint: config.relay_v2_endpoint.clone(),
+            sfu_endpoint: config.sfu_endpoint.clone(),
+            assist_tailscale_control_url: config.assist_tailscale_control_url.clone(),
+            token_ttl_seconds: config.token_ttl.as_secs(),
+            revision: current.revision,
+            uptime_seconds: self.inner.started_at.elapsed().as_secs(),
+            active_easy_tier_nodes: database_easytier_nodes(&current, config, &groups),
+            easy_tier_node_groups: groups,
+            env_seed_groups: config.effective_seed_groups(),
+            easytier_groups_customized: current.easytier_groups_customized,
+            accounts,
+            rooms: current.rooms.clone(),
+            online_member_count: members().filter(|member| member.online).count(),
+            total_member_count: members().count(),
+        })
+    }
+
+    pub(crate) async fn admin_easytier_groups(
+        &self,
+        auth: Authenticated,
+    ) -> Result<Vec<EasyTierNodeGroup>, ApiError> {
+        let current = self.inner.database.lock().await;
+        require_owner(&current, &auth)?;
+        Ok(effective_easytier_groups(&current, &self.inner.config))
+    }
+
+    pub(crate) async fn admin_create_easytier_group(
+        &self,
+        auth: Authenticated,
+        input: EasyTierGroupInput,
+    ) -> Result<EasyTierNodeGroup, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        require_owner(&current, &auth)?;
+        let group = input.into_group(format!("group-{}", auth::random_hex::<16>()), now_ms())?;
+        let mut groups = effective_easytier_groups(&current, &self.inner.config);
+        groups.push(group.clone());
+        let mut next = current.clone();
+        next.easytier_node_groups = normalize_easytier_groups(groups)?;
+        next.easytier_groups_customized = true;
+        self.commit(current, next, Some(RoomUpdate::All)).await?;
+        Ok(group)
+    }
+
+    pub(crate) async fn admin_patch_easytier_group(
+        &self,
+        auth: Authenticated,
+        group_id: &str,
+        patch: EasyTierGroupPatch,
+    ) -> Result<EasyTierNodeGroup, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        require_owner(&current, &auth)?;
+        let mut groups = effective_easytier_groups(&current, &self.inner.config);
+        let group = groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .ok_or_else(|| ApiError::not_found("EasyTier group not found."))?;
+        if let Some(name) = patch.name {
+            group.name = name;
+        }
+        if let Some(region) = patch.region {
+            group.region = region;
+        }
+        if let Some(description) = patch.description {
+            group.description = description;
+        }
+        if let Some(role) = patch.role {
+            group.role = role;
+        }
+        if let Some(enabled) = patch.enabled {
+            group.enabled = enabled;
+        }
+        if let Some(priority) = patch.priority {
+            group.priority = priority;
+        }
+        if let Some(nodes) = patch.nodes {
+            group.nodes = nodes;
+        }
+        group.updated_at = now_ms();
+        *group = normalize_easytier_group(group.clone())?;
+        let response = group.clone();
+        sort_easytier_groups(&mut groups);
+        let mut next = current.clone();
+        next.easytier_node_groups = groups;
+        next.easytier_groups_customized = true;
+        self.commit(current, next, Some(RoomUpdate::All)).await?;
+        Ok(response)
+    }
+
+    pub(crate) async fn admin_delete_easytier_group(
+        &self,
+        auth: Authenticated,
+        group_id: &str,
+    ) -> Result<(), ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        require_owner(&current, &auth)?;
+        let mut groups = effective_easytier_groups(&current, &self.inner.config);
+        let index = groups
+            .iter()
+            .position(|group| group.id == group_id)
+            .ok_or_else(|| ApiError::not_found("EasyTier group not found."))?;
+        groups.remove(index);
+        let mut next = current.clone();
+        next.easytier_node_groups = groups;
+        next.easytier_groups_customized = true;
+        self.commit(current, next, Some(RoomUpdate::All)).await
+    }
+
+    pub(crate) async fn admin_replace_easytier_groups(
+        &self,
+        auth: Authenticated,
+        inputs: Vec<EasyTierGroupInput>,
+    ) -> Result<Vec<EasyTierNodeGroup>, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        require_owner(&current, &auth)?;
+        let updated_at = now_ms();
+        let groups = inputs
+            .into_iter()
+            .map(|input| {
+                let id = input
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("group-{}", auth::random_hex::<16>()));
+                input.into_group(id, updated_at)
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        let groups = normalize_easytier_groups(groups)?;
+        let mut next = current.clone();
+        next.easytier_node_groups = groups.clone();
+        next.easytier_groups_customized = true;
+        self.commit(current, next, Some(RoomUpdate::All)).await?;
+        Ok(groups)
+    }
+
+    pub(crate) async fn admin_reset_easytier_groups(
+        &self,
+        auth: Authenticated,
+    ) -> Result<Vec<EasyTierNodeGroup>, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        require_owner(&current, &auth)?;
+        let mut next = current.clone();
+        next.easytier_node_groups.clear();
+        next.easytier_groups_customized = false;
+        let groups = effective_easytier_groups(&next, &self.inner.config);
+        self.commit(current, next, Some(RoomUpdate::All)).await?;
+        Ok(groups)
+    }
+
+    pub(crate) async fn admin_set_account_role(
+        &self,
+        auth: Authenticated,
+        user_id: &str,
+        role: Role,
+    ) -> Result<AdminAccountSummary, ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        require_owner(&current, &auth)?;
+        let account = current
+            .accounts
+            .iter()
+            .find(|account| account.user_id == user_id)
+            .ok_or_else(|| ApiError::not_found("Account not found."))?;
+        if account.role == Role::Owner
+            && role != Role::Owner
+            && current
+                .accounts
+                .iter()
+                .filter(|account| account.role == Role::Owner)
+                .count()
+                <= 1
+        {
+            return Err(ApiError::conflict(
+                "The last server owner cannot be demoted.",
+            ));
+        }
+        let mut next = current.clone();
+        let account = next
+            .accounts
+            .iter_mut()
+            .find(|account| account.user_id == user_id)
+            .expect("account checked under transaction lock");
+        // Server roles are independent of each room's owner/member roles.
+        account.role = role;
+        let summary = admin_account_summary(account, &next.rooms);
+        self.commit(current, next, Some(RoomUpdate::All)).await?;
+        Ok(summary)
+    }
+
+    pub(crate) async fn admin_delete_account(
+        &self,
+        auth: Authenticated,
+        user_id: &str,
+    ) -> Result<(), ApiError> {
+        let current = self.inner.database.clone().lock_owned().await;
+        require_owner(&current, &auth)?;
+        let account = current
+            .accounts
+            .iter()
+            .find(|account| account.user_id == user_id)
+            .ok_or_else(|| ApiError::not_found("Account not found."))?;
+        if account.user_id == auth.account.user_id {
+            return Err(ApiError::bad_request("You cannot delete your own account."));
+        }
+        if account.role == Role::Owner
+            && current
+                .accounts
+                .iter()
+                .filter(|account| account.role == Role::Owner)
+                .count()
+                <= 1
+        {
+            return Err(ApiError::conflict(
+                "The last server owner cannot be deleted.",
+            ));
+        }
+        if current.rooms.iter().any(|room| {
+            room.members
+                .iter()
+                .any(|member| member.username == account.username && member.role == Role::Owner)
+        }) {
+            return Err(ApiError::conflict(
+                "Delete the account's owned rooms before deleting the account.",
+            ));
+        }
+        let mut next = current.clone();
+        next.accounts.retain(|stored| stored.user_id != user_id);
+        for room in &mut next.rooms {
+            room.members
+                .retain(|member| member.username != account.username);
+            for member in &mut room.members {
+                if member.invited_by.as_deref() == Some(&account.username) {
+                    member.invited_by = None;
+                }
+            }
+        }
+        next.announcements.retain(|_, announcements| {
+            announcements.remove(&account.username);
+            !announcements.is_empty()
+        });
+        next.ipv6_assist.retain(|_, helpers| {
+            helpers.remove(&account.username);
+            !helpers.is_empty()
+        });
+        // commit revokes all sessions together with disk/memory, even if this
+        // request is cancelled, and before waking any existing SSE streams.
+        self.commit(current, next, Some(RoomUpdate::All)).await
+    }
+}
+
+fn require_owner(database: &Database, auth: &Authenticated) -> Result<(), ApiError> {
+    // Recheck the committed role, not just the HTTP extractor's earlier snapshot.
+    let account = database
+        .accounts
+        .iter()
+        .find(|account| account.user_id == auth.account.user_id)
+        .ok_or_else(ApiError::unauthorized)?;
+    if auth.account.role != Role::Owner || account.role != Role::Owner {
+        return Err(ApiError::forbidden(
+            "Only server owners can administer this server.",
+        ));
+    }
+    Ok(())
+}
+
+fn admin_account_summary(account: &StoredAccount, rooms: &[LobbyRoom]) -> AdminAccountSummary {
+    AdminAccountSummary {
+        user_id: account.user_id.clone(),
+        username: account.username.clone(),
+        display_name: account.display_name.clone(),
+        role: account.role,
+        owned_room_count: rooms
+            .iter()
+            .filter(|room| {
+                room.members
+                    .iter()
+                    .any(|member| member.username == account.username && member.role == Role::Owner)
+            })
+            .count(),
+        member_room_count: rooms
+            .iter()
+            .filter(|room| {
+                room.members
+                    .iter()
+                    .any(|member| member.username == account.username)
+            })
+            .count(),
     }
 }
 
@@ -1192,13 +1907,18 @@ fn validate_database(database: &Database) -> io::Result<()> {
         && database
             .accounts
             .iter()
-            .filter(|a| a.role == Role::Owner)
-            .count()
-            != 1
+            .all(|account| account.role != Role::Owner)
     {
         return Err(invalid_data(
-            "State file must contain exactly one server owner.",
+            "State file must contain at least one server owner.",
         ));
+    }
+    let groups = normalize_easytier_groups(database.easytier_node_groups.clone())
+        .map_err(|error| invalid_data(error.message))?;
+    for group in &database.easytier_node_groups {
+        if !groups.contains(group) {
+            return Err(invalid_data("Noncanonical EasyTier group in state file."));
+        }
     }
     let mut room_ids = HashSet::new();
     for room in &database.rooms {

@@ -17,6 +17,7 @@ import {
   type DockerLobbyRoom,
   type DockerRoomMember,
   type DockerServerConnectOptions,
+  type EasyTierNodeGroup,
   type Ipv6AssistStatus,
   type Ipv6Capabilities,
   type JoinRoomOptions,
@@ -57,6 +58,8 @@ export interface DockerAssistState {
   tokenExpiresAt: number | null;
   account: DockerAccount | null;
   assistEasyTierRelay: string | null;
+  assistEasyTierNodes: string[];
+  easyTierNodeGroups: EasyTierNodeGroup[];
   assistTailscaleControlUrl: string | null;
   sfuEndpoint: string | null;
   relayV2Endpoint: string | null;
@@ -74,6 +77,8 @@ const defaultDockerAssist: DockerAssistState = {
   tokenExpiresAt: null,
   account: null,
   assistEasyTierRelay: null,
+  assistEasyTierNodes: [],
+  easyTierNodeGroups: [],
   assistTailscaleControlUrl: null,
   sfuEndpoint: null,
   relayV2Endpoint: null,
@@ -83,6 +88,22 @@ const defaultDockerAssist: DockerAssistState = {
   activeRoomId: null,
   simulated: false,
 };
+
+function resolveAssistEasyTierNodes(session: {
+  assistEasyTierRelay?: string | null;
+  assistEasyTierNodes?: string[] | null;
+}): string[] {
+  if (Array.isArray(session.assistEasyTierNodes) && session.assistEasyTierNodes.length > 0) {
+    return Array.from(new Set(session.assistEasyTierNodes.map((v) => v.trim()).filter(Boolean)));
+  }
+  return session.assistEasyTierRelay?.trim() ? [session.assistEasyTierRelay.trim()] : [];
+}
+
+function resolveEasyTierNodeGroups(session: {
+  easyTierNodeGroups?: EasyTierNodeGroup[] | null;
+}): EasyTierNodeGroup[] {
+  return Array.isArray(session.easyTierNodeGroups) ? session.easyTierNodeGroups : [];
+}
 
 function applyTheme(theme: ThemePreset) {
   if (typeof document === "undefined") return;
@@ -380,10 +401,15 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     if (isTauri && vaultSupported !== false) await lanvoxApi.deleteDockerCredential();
   });
   const activate = (session: Awaited<ReturnType<typeof lanvoxApi.fetchDockerMe>>, token: string | null, expiresAt: number | null) => {
+    const assistEasyTierNodes = resolveAssistEasyTierNodes(session);
+    const easyTierNodeGroups = resolveEasyTierNodeGroups(session);
     set({ dockerServer: {
       ...get().dockerServer, connected: true, serverUrl: session.serverUrl,
       token, tokenExpiresAt: expiresAt, account: session.account,
-      assistEasyTierRelay: session.assistEasyTierRelay, assistTailscaleControlUrl: session.assistTailscaleControlUrl,
+      assistEasyTierRelay: session.assistEasyTierRelay || assistEasyTierNodes[0] || null,
+      assistEasyTierNodes,
+      easyTierNodeGroups,
+      assistTailscaleControlUrl: session.assistTailscaleControlUrl,
       sfuEndpoint: session.sfuEndpoint, relayV2Endpoint: session.relayV2Endpoint || null,
       lobbyRooms: session.lobbyRooms.map(normalizeLobbyRoom), activeRoomId: null, simulated: session.simulated,
     } });
@@ -691,8 +717,23 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             const room = roomContext();
             try {
               if (kind === "rooms") {
-                const rooms = await lanvoxApi.listDockerRooms(ds.serverUrl, ds.token, controller.signal);
-                if (current()) set({ dockerServer: { ...get().dockerServer, lobbyRooms: rooms.map(normalizeLobbyRoom) } });
+                const session = await lanvoxApi.fetchDockerMe(ds.serverUrl, ds.token, controller.signal).catch(() => null);
+                if (session && current()) {
+                  const assistEasyTierNodes = resolveAssistEasyTierNodes(session);
+                  set({
+                    dockerServer: {
+                      ...get().dockerServer,
+                      account: session.account,
+                      assistEasyTierRelay: session.assistEasyTierRelay || assistEasyTierNodes[0] || null,
+                      assistEasyTierNodes,
+                      easyTierNodeGroups: resolveEasyTierNodeGroups(session),
+                      lobbyRooms: session.lobbyRooms.map(normalizeLobbyRoom),
+                    },
+                  });
+                } else {
+                  const rooms = await lanvoxApi.listDockerRooms(ds.serverUrl, ds.token, controller.signal);
+                  if (current()) set({ dockerServer: { ...get().dockerServer, lobbyRooms: rooms.map(normalizeLobbyRoom) } });
+                }
               } else if (kind === "announcements") {
                 await fetchRoomVoiceAnnouncements(expected, room, current, controller.signal);
               } else {
@@ -1098,12 +1139,17 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       if (!isLiveDocker(ds)) return;
       set({ dockerBusy: true });
       try {
-        const rooms = await lanvoxApi.listDockerRooms(ds.serverUrl, ds.token);
+        const session = await lanvoxApi.fetchDockerMe(ds.serverUrl, ds.token);
         if (!isDockerCurrent(expected)) return;
+        const assistEasyTierNodes = resolveAssistEasyTierNodes(session);
         set({
           dockerServer: {
             ...get().dockerServer,
-            lobbyRooms: rooms.map((item) => normalizeLobbyRoom(item)),
+            account: session.account,
+            assistEasyTierRelay: session.assistEasyTierRelay || assistEasyTierNodes[0] || null,
+            assistEasyTierNodes,
+            easyTierNodeGroups: resolveEasyTierNodeGroups(session),
+            lobbyRooms: session.lobbyRooms.map((item) => normalizeLobbyRoom(item)),
           },
         });
         persistDocker();
@@ -1134,6 +1180,9 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       const prevRoomId = dockerServer.activeRoomId;
       const nickname = displayName.trim() || dockerServer.account?.displayName || "Player One";
       let extraBootstrapPeers: string[] = [];
+      if (room.mode === "easytier" && dockerServer.autoInjectRelay && dockerServer.assistEasyTierNodes.length > 0) {
+        extraBootstrapPeers.push(...dockerServer.assistEasyTierNodes);
+      }
       if (isLiveDocker(dockerServer)) {
         try {
           const pool = await lanvoxApi.fetchDockerRoomIpv6Helpers(
@@ -1143,11 +1192,12 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           );
           if (!isDockerCurrent(expected)) return;
           set({ roomIpv6Helpers: pool.helpers });
-          extraBootstrapPeers = pool.helpers.flatMap((h) => h.ipv6Urls).slice(0, 8);
+          extraBootstrapPeers.push(...pool.helpers.flatMap((h) => h.ipv6Urls).slice(0, 8));
         } catch {
           /* proceed with base ticket bootstrap peers */
         }
       }
+      extraBootstrapPeers = Array.from(new Set(extraBootstrapPeers)).slice(0, 24);
       if (!isDockerCurrent(expected)) return;
       await roomAction("join", () =>
         lanvoxApi.joinRoom({

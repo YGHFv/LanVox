@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use axum::{
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Request, State},
-    http::{header, HeaderValue, Method, StatusCode, Uri},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, FromRequestParts, Path, Request, State},
+    handler::Handler,
+    http::{header, request::Parts, HeaderValue, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive},
@@ -18,12 +19,14 @@ use tokio::sync::broadcast;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::{
+    admin_ui,
     auth::{Authenticated, EventAuthenticated},
     error::ApiError,
     models::{
-        LobbyRoom, RoomAnnouncements, RoomIpv6AssistPool, ServerEvent, ServerHealth, ServerSession,
+        AdminAccountSummary, AdminOverview, EasyTierNodeGroup, LobbyRoom, Role, RoomAnnouncements,
+        RoomIpv6AssistPool, ServerEvent, ServerHealth, ServerSession,
     },
-    state::ServerState,
+    state::{EasyTierGroupInput, EasyTierGroupPatch, ServerState},
 };
 
 /// Build the actual HTTP application, also used by port-based integration tests.
@@ -36,11 +39,45 @@ pub fn router(state: ServerState) -> Router {
                     .to_str()
                     .is_ok_and(|value| additional_origins.iter().any(|allowed| allowed == value))
         }))
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
         .max_age(std::time::Duration::from_secs(600));
     // No cookies or credentialed CORS: clients explicitly provide Bearer tokens.
     Router::new()
+        .route("/", get(admin_ui::index))
+        .route("/admin", get(admin_ui::index))
+        .route("/admin/", get(admin_ui::index))
+        .route("/admin/styles.css", get(admin_ui::styles))
+        .route("/admin/app.js", get(admin_ui::app_js))
+        .route("/api/v1/admin/overview", get(admin_overview))
+        .route(
+            "/api/v1/admin/easytier-groups",
+            get(admin_easytier_groups)
+                .post(admin_create_easytier_group)
+                .put(admin_replace_easytier_groups.layer(DefaultBodyLimit::max(64 * 1024))),
+        )
+        .route(
+            "/api/v1/admin/easytier-groups/reset",
+            post(admin_reset_easytier_groups),
+        )
+        .route(
+            "/api/v1/admin/easytier-groups/{group_id}",
+            patch(admin_patch_easytier_group).delete(admin_delete_easytier_group),
+        )
+        .route(
+            "/api/v1/admin/accounts/{user_id}/role",
+            patch(admin_set_account_role),
+        )
+        .route(
+            "/api/v1/admin/accounts/{user_id}",
+            delete(admin_delete_account),
+        )
         .route("/healthz", get(health))
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/login", post(login))
@@ -407,6 +444,127 @@ async fn invite(
             .invite(auth, &room_id, &payload(json)?.username)
             .await?,
     ))
+}
+
+/// Reject non-owners before parsing JSON, including malformed mutation payloads.
+struct OwnerAuthenticated(Authenticated);
+
+impl FromRequestParts<ServerState> for OwnerAuthenticated {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &ServerState) -> Result<Self, ApiError> {
+        let auth = Authenticated::from_request_parts(parts, state).await?;
+        if auth.account.role != Role::Owner {
+            return Err(ApiError::forbidden(
+                "Only server owners can administer this server.",
+            ));
+        }
+        Ok(Self(auth))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReplaceEasyTierGroupsRequest {
+    Groups(Vec<EasyTierGroupInput>),
+    Wrapped { groups: Vec<EasyTierGroupInput> },
+}
+
+#[derive(Deserialize)]
+struct AccountRoleRequest {
+    role: Role,
+}
+
+async fn admin_overview(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+) -> Result<Json<AdminOverview>, ApiError> {
+    Ok(Json(state.admin_overview(auth).await?))
+}
+
+async fn admin_easytier_groups(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+) -> Result<Json<Vec<EasyTierNodeGroup>>, ApiError> {
+    Ok(Json(state.admin_easytier_groups(auth).await?))
+}
+
+async fn admin_create_easytier_group(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+    json: Result<Json<EasyTierGroupInput>, JsonRejection>,
+) -> Result<(StatusCode, Json<EasyTierNodeGroup>), ApiError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            state
+                .admin_create_easytier_group(auth, payload(json)?)
+                .await?,
+        ),
+    ))
+}
+
+async fn admin_patch_easytier_group(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+    Path(group_id): Path<String>,
+    json: Result<Json<EasyTierGroupPatch>, JsonRejection>,
+) -> Result<Json<EasyTierNodeGroup>, ApiError> {
+    Ok(Json(
+        state
+            .admin_patch_easytier_group(auth, &group_id, payload(json)?)
+            .await?,
+    ))
+}
+
+async fn admin_delete_easytier_group(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+    Path(group_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.admin_delete_easytier_group(auth, &group_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_replace_easytier_groups(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+    json: Result<Json<ReplaceEasyTierGroupsRequest>, JsonRejection>,
+) -> Result<Json<Vec<EasyTierNodeGroup>>, ApiError> {
+    let (ReplaceEasyTierGroupsRequest::Groups(groups)
+    | ReplaceEasyTierGroupsRequest::Wrapped { groups }) = payload(json)?;
+    Ok(Json(
+        state.admin_replace_easytier_groups(auth, groups).await?,
+    ))
+}
+
+async fn admin_reset_easytier_groups(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+) -> Result<Json<Vec<EasyTierNodeGroup>>, ApiError> {
+    Ok(Json(state.admin_reset_easytier_groups(auth).await?))
+}
+
+async fn admin_set_account_role(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+    Path(user_id): Path<String>,
+    json: Result<Json<AccountRoleRequest>, JsonRejection>,
+) -> Result<Json<AdminAccountSummary>, ApiError> {
+    Ok(Json(
+        state
+            .admin_set_account_role(auth, &user_id, payload(json)?.role)
+            .await?,
+    ))
+}
+
+async fn admin_delete_account(
+    State(state): State<ServerState>,
+    OwnerAuthenticated(auth): OwnerAuthenticated,
+    Path(user_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.admin_delete_account(auth, &user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn health(State(state): State<ServerState>) -> Json<ServerHealth> {

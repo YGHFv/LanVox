@@ -1,6 +1,7 @@
 //! Self-hosted account, persistent-room, and networking-assistance control plane.
 //! Optional bounded UDP media forwarding is separate from HTTP authentication.
 
+mod admin_ui;
 pub mod api;
 mod auth;
 mod error;

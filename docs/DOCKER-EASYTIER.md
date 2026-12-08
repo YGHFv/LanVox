@@ -77,7 +77,14 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.easytier.ym
 
 `relay.example.net` 是需替换的文档域名。不要给远端客户端发布 `lanvox-easytier:11010` 容器名、`127.0.0.1`、`0.0.0.0` 或 `[::]`。服务器配置只把 URI 写进**之后创建**的 EasyTier 房票；已存在票据不会自动回填。对离线房间，可在创建房间时显式填该 bootstrap URI；创建者和加入者都必须使用包含此引导入口的同一房票。单独启动 sidecar 不会让旧票据自动发现它。
 
-默认 HTTP 配置只广告一个 EasyTier relay URI。TCP 作为默认配置方便 UDP 受限网络接入；UDP 可作为另一个显式 bootstrap，例如 `udp://relay.example.net:11010`，但 UI/服务端当前不因此自动生成两个入口。需要两者时，在客户端创建房票时显式填入两项。不要把容器本机 RPC 成功解释为这两条路径均可达。
+HTTP 控制面支持多组 EasyTier 引导节点，Web Admin Dashboard 位于 `http://localhost:19443/admin`（自定义端口或域名时相应调整）。首个注册账户是服务器 Owner；仅 Owner 可以管理节点组、查看管理概览及修改账户角色。请在受信网络完成首次注册，并通过 HTTPS 反向代理公开管理界面。
+
+- `LANVOX_ASSIST_EASYTIER_RELAY` 保留原有单节点配置；`LANVOX_ASSIST_EASYTIER_RELAYS` 接受逗号、分号或换行分隔的多个公开 URI。未在其他种子组中出现的 URL 合并到默认节点组。
+- `LANVOX_EASYTIER_NODE_GROUPS` 接受 JSON 数组（字段 `name`、`region`、`description`、`role`、`enabled`、`priority`、`nodes`）或紧凑写法，例如 `主节点|华东|both=tcp://relay.example.net:11010,udp://relay.example.net:11010;备用|欧洲|relay=quic://backup.example.net:11010`。紧凑写法的优先级从 10 开始每组加 10；JSON 未指定时为 100，数值越小越优先。
+- 允许 `tcp`、`udp`、`wg`、`quic`、`ws`、`wss`，必须显式提供 1～65535 端口；IPv6 地址用方括号。拒绝凭据、查询、片段及非空路径。每组 1～64 个 URL，最多 64 组；`role` 是 `mesh`、`relay` 或 `both` 的管理标签，不会启动服务或改变 sidecar 转发策略。
+- 管理界面修改以原子方式持久化到 `state.json`，重启后优先使用持久化自定义组；自定义为空也不会重新启用环境种子。“重置”清除自定义状态并恢复当前环境种子。禁用的组不参与引导，其他组按优先级、名称、ID 排序并去重；会话最多发布 24 个活动节点，新 EasyTier 房票最多写入前 16 个。既有房票不改写，Docker/Tailscale 的票据行为不变。
+
+TCP 方便 UDP 受限网络接入；要同时发布 TCP/UDP，请在节点组中显式配置两项。不要把容器本机 RPC 成功或管理概览中的节点数量解释为这些路径实际可达。
 
 ## 端口、IPv6 与健康检查
 

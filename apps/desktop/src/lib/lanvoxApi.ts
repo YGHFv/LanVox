@@ -100,6 +100,20 @@ export interface RemotePeerVideoStats {
   decoder_backend: string;
 }
 
+export type EasyTierNodeRole = "mesh" | "relay" | "both";
+
+export interface EasyTierNodeGroup {
+  id: string;
+  name: string;
+  region: string;
+  description: string;
+  role: EasyTierNodeRole;
+  enabled: boolean;
+  priority: number;
+  nodes: string[];
+  updatedAt: number;
+}
+
 export interface DockerServerSession {
   token?: string;
   tokenType?: string;
@@ -107,6 +121,8 @@ export interface DockerServerSession {
   serverUrl: string;
   account: DockerAccount;
   assistEasyTierRelay: string;
+  assistEasyTierNodes?: string[];
+  easyTierNodeGroups?: EasyTierNodeGroup[];
   assistTailscaleControlUrl: string;
   sfuEndpoint: string;
   relayV2Endpoint?: string;
@@ -714,6 +730,7 @@ async function dockerFetch<T>(
 function buildSimulatedDockerSession(cleanUrl: string, username: string, mode: "login" | "register"): DockerServerSession {
   const host = extractServerHost(cleanUrl);
   const assistEasyTierRelay = `tcp://${host}:11010`;
+  const assistEasyTierNodes = [`tcp://${host}:11010`, `udp://${host}:11010`];
   const assistTailscaleControlUrl = /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`;
   const sfuEndpoint = `${host}:5000`;
   const now = Date.now();
@@ -727,6 +744,20 @@ function buildSimulatedDockerSession(cleanUrl: string, username: string, mode: "
       loggedInAt: now,
     },
     assistEasyTierRelay,
+    assistEasyTierNodes,
+    easyTierNodeGroups: [
+      {
+        id: "demo-primary",
+        name: "默认演示节点组",
+        region: "Demo",
+        description: "本地演示模式自动生成的双栈 EasyTier 引导节点",
+        role: "both",
+        enabled: true,
+        priority: 10,
+        nodes: assistEasyTierNodes,
+        updatedAt: now,
+      },
+    ],
     assistTailscaleControlUrl,
     sfuEndpoint,
     lobbyRooms: [
@@ -831,11 +862,12 @@ export const lanvoxApi = {
     }
   },
 
-  async fetchDockerMe(serverUrl: string, token: string): Promise<DockerServerSession> {
+  async fetchDockerMe(serverUrl: string, token: string, signal?: AbortSignal): Promise<DockerServerSession> {
     const cleanUrl = normalizeServerBaseUrl(serverUrl);
     const session = await dockerFetch<DockerServerSession>(cleanUrl, "/api/v1/auth/me", {
       method: "GET",
       token,
+      signal,
       timeoutMs: 4500,
     });
     return {

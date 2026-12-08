@@ -3,6 +3,7 @@
 # integrated authenticated LVSF v2 UDP relay. This image does not run EasyTier overlay
 # nodes or the legacy v1 SFU; those are separate services when explicitly needed.
 # Put TLS at a reverse proxy; disable proxy buffering for /api/v1/events (SSE).
+# Web Admin Dashboard: http://localhost:19443/admin (sign in as a server owner).
 services:
   lanvox-node:
     image: lanvox-server:local
@@ -23,6 +24,11 @@ services:
       # Headscale, or the legacy v1 media forwarder inside this image. Docker rooms
       # use the separate authenticated v2 listener in docker-compose.relay.yml.
       LANVOX_ASSIST_EASYTIER_RELAY: "${LANVOX_ASSIST_EASYTIER_RELAY:-}"
+      # Additional public URLs separated by commas, semicolons or newlines.
+      LANVOX_ASSIST_EASYTIER_RELAYS: "${LANVOX_ASSIST_EASYTIER_RELAYS:-}"
+      # JSON array or Name|Region|Role=url1,url2;Name2=url3. Empty means no seed groups.
+      # Admin changes persist in state.json; reset restores these environment seeds.
+      LANVOX_EASYTIER_NODE_GROUPS: "${LANVOX_EASYTIER_NODE_GROUPS:-}"
       LANVOX_ASSIST_TAILSCALE_CONTROL_URL: "${LANVOX_ASSIST_TAILSCALE_CONTROL_URL:-}"
       LANVOX_SFU_ENDPOINT: "${LANVOX_SFU_ENDPOINT:-}"
       LANVOX_ENABLE_EASYTIER_RELAY: "${LANVOX_ENABLE_EASYTIER_RELAY:-true}"
