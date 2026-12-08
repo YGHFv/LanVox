@@ -423,7 +423,7 @@ Stage18 清理脚本新增固定 Opus 探针 target 与 Go build cache，核查�
 
 Stage18 已以 `e516817b7e0ceb210ca5cde6702bd61ff742a9ec` 普通推送，远端 main SHA 一致。精确提交 CI run `48148011413` 的 Windows quality checks、Signed Android ARM64 APK and AAB、Docker server smoke test 全部成功，完整结果保存在上述归档的 `ci-final.json`。此前客户端 147 项是本地浏览器门槛，CI 打包成功不扩大为真机运行验收。
 
-## 2026-12-09 阶段 19A：视频采集时间观测（集中验证中）
+## 2026-12-09 阶段 19A：视频采集时间观测（源码及 CI 门槛通过）
 
 新增本机 `CaptureTiming`，随原始 `CaptureSample` 和 stamp 携带 source、acquired、ready 的 QPC 100ns 观测。WGC `SystemRelativeTime` 已为100ns，DXGI `LastPresentTime` 为原始 ticks，按缓存的正 QPC frequency 受检整数换算；GDI 只有 acquired/ready，没有源渲染时间。readback_duration 是取得帧后到 CPU 帧就绪的处理区间，source_age 是原生图像事件到取得图像的年龄，均不是端到端延迟。
 
@@ -433,4 +433,18 @@ pipeline 的 latest_capture_observation 仅返回最后合法取得样本的内�
 
 集中门槛：全 workspace **517 pass/6 ignored**（`stage19-workspace-final.log`），workspace strict Clippy 通过（`stage19-workspace-clippy.log`）；Tauri **75 pass/4 ignored**（`stage19-tauri-final.log`），Tauri all-target strict Clippy 通过（`stage19-tauri-clippy-final.log`）；视频 crate 格式排序修正后定向复测 **118 pass/3 ignored**（`stage19-video-format-recheck.log`）及 strict Clippy 通过（`stage19-video-clippy-recheck.log`）。Tauri Android ARM64 `cargo check --lib --locked` 通过（`stage19-android-rust.log`）。workspace 与 Tauri `cargo fmt --check`、`git diff --check` 通过。全量 workspace 统计已包含视频 crate；定向复测不重复累计。
 
-尚未提交 Stage19A。默认测试只包含合成帧、GDI 自有对象及无设备 QPC 读数，真实 WGC/DXGI 源事件时间关系仍待任务自有窗口/设备专项验证，不能把 API 接线或纯政策测试写成音画同步完成。
+Stage19A 已普通推送 `b6defaf0d639aff262c514fda75a3ea556aed6a7`，远端 main 一致。精确 SHA 的 CI run `48156021910` 中 Windows quality checks（含安装包）、Signed Android ARM64 APK and AAB、Docker server smoke test 全部成功；本地归档 `.packaging/archives/20261209-capture-clock-observations/ci-final.json`。阶段结束清理共享 Cargo target，原生命令报告 15,276 文件、5.5 GiB；磁盘空余实际增加约 5.19 GiB，清理后仓库约 2.01 GiB，源码及证据保留。默认测试只包含合成帧、GDI 自有对象及无设备 QPC 读数，真实 WGC/DXGI 源事件时间关系仍待任务自有窗口/设备专项验证，不能把 API 接线或纯政策测试写成音画同步完成。
+
+## 2026-12-09 阶段 20A：原生音频回调时间观测（本地门槛通过）
+
+每次设备 prepare 创建独立的观测绑定，输入/输出 writer 固定持有该绑定；没有全局“当前 epoch”注册表。设备 stop 在关闭音频和 join 之前永久退役该绑定。未激活 prepare 的事件不累计到 active callbacks/native frames；替换准备失败保留旧设备和旧统计。AudioRuntime getter 仅转发当前 devices，虚拟输入输出与 detach/stop 返回 None。观测不是采集授权，不驱动 PCM、编解码、jitter、播放或媒体时间戳；原 AudioTelemetry/协议/IPC/UI 不增加字段。
+
+每方向预分配 128 条 Copy 事件队列，回调只记录 entry/exit Instant、CPAL 原字段和帧量，单次 try-push；满队列丢观测并饱和计数，不等待 reader、不扩容。非回调 getter 在自身聚合锁内每方向最多取128条；退役在锁前、锁内和返回前检查。计数表示成功观察到的回调和原生完整帧（元素数/声道数），tail samples 单计；不等于编码48k样本、ReleaseBuffer 成功或物理播放。回调工作时间不包含最后 queue push 和 CPAL 后续设备提交。已有 OutputCursor Vec 不在“新增 record 路径不分配”的保证范围内。
+
+工作时间、回调间隔和观测年龄只在 Rust Instant 域计算。WASAPI 跨字段关系标记 WasapiReportedEstimate：input callback-capture，output playback-callback；CPAL 输出字段是 callback+可写frames/rate 的估计，不是首样本 DAC 时间，且未向本层暴露 GetBuffer 时间戳错误标志。Android Oboe callback 为 closure elapsed，capture/playback 为 CLOCK_MONOTONIC，跨字段差恒 None/UnsupportedBackendDomain；其他未审后端同样不开放相减。异常/负值与缺失诚实保留，队列 gap/时间戳倒退中断连续性，不为音频操作返回错误。
+
+源码已冻结并由主控串行完成 audio/core 回归、default/voice/game feature 组合、workspace 与 Tauri 严格 lint/测试及 Android ARM64 兼容检查，实际结果见下方记录。无真实设备 callback 延迟、声学环路或 AV 同步验收结论。
+
+Stage20 当前门槛：Audio `--all-features` 112 pass/3 ignored 与 strict Clippy；workspace 536 pass/6 ignored 与 strict Clippy。兼容回归：legacy Audio 92/3 ignored、Core 115；voice-only Audio 104/3 ignored、Core 118；game-only Audio 100/3 ignored、Core 123，均通过。日志为 `stage20-audio-final.log`、`stage20-audio-clippy-final.log`、`stage20-workspace-final.log`、`stage20-workspace-clippy-final.log` 和 `stage20-{legacy,voice-only,game-only}.log`；各次独立记录，不重复累计。Tauri 75 pass/4 ignored 及 all-target strict Clippy 通过，日志 `stage20-tauri-final.log`、`stage20-tauri-clippy-final.log`；Tauri Android ARM64 library `cargo check --locked` 通过，日志 `stage20-android-rust.log`。两个 Rust 工作区格式、diff 和冻结源码哈希检查均通过。
+
+新增17项 clock 回归及设备/runtime 生命周期覆盖已实际执行，包括成功/满队列/退役后 record 的零新增 alloc/zeroed/realloc/dealloc 计数（含正向 sanity）、锁竞争与 drain 中退役、旧 writer 隔离及准备失败保留非零观测。首次三项失败由 Windows `Instant - 1ns` QPC 舍入导致 fixture 未形成倒序；改为1ms并先断言实际倒序后通过，生产逻辑不变，失败日志 `stage20-audio-first.log` 保留。异常后需要两次有效连续观测重建 continuity；丢观测保留最近有效 Rust entry 年龄，inactive 清除新鲜度。以上软件测试不证明原生设备播放延迟或 AEC。

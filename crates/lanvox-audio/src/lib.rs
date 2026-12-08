@@ -4,6 +4,7 @@
 //! session. Windows process-loopback supplies an independently authorized stereo
 //! track; AEC and native Opus DTX are not implemented.
 
+mod clock;
 pub mod codec;
 pub mod device;
 pub mod dsp;
@@ -27,6 +28,7 @@ pub use game_audio::{
 };
 pub use transmit::{AudioTransmitController, AudioTransmitGate, AudioTransmitStamp};
 
+pub use clock::{AudioCallbackClockSnapshot, AudioClockRelation, AudioDeviceClockSnapshot};
 pub use codec::{
     AudioFrame, CodecKind, EncodedAudioFrame, EncodedAudioVariants, ImaAdpcmCodec, OpusCodec,
     Pcm16Codec, VoiceCodec, MAX_OPUS_PAYLOAD_BYTES,

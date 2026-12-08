@@ -7,11 +7,13 @@ use std::sync::{
     mpsc, Arc,
 };
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use serde::{Deserialize, Serialize};
 
+use crate::clock::{BindingClock, ClockEvent, ClockTimestamp, ClockWriter};
 use crate::{
     AudioChannels, AudioError, AudioFrame, AudioReceiveSource, FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
@@ -363,27 +365,43 @@ fn input_stream<T>(
     config: &cpal::StreamConfig,
     channels: AudioChannels,
     active: Arc<AtomicBool>,
+    mut clock: ClockWriter,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let count = usize::from(config.channels);
+    let channel_count = config.channels;
+    let sample_rate_hz = config.sample_rate.0;
     let mut framer = InputFramer::new(config.sample_rate.0);
     let errors = channels.controls().clone();
     device
         .build_input_stream(
             config,
-            move |data: &[T], _| {
-                if !active.load(Ordering::Acquire) {
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let entered = Instant::now();
+                let callback_active = active.load(Ordering::Acquire);
+                let deafened = channels.controls().is_deafened();
+                if !callback_active {
                     framer.clear();
-                    return;
+                } else {
+                    for frame in data.chunks_exact(count) {
+                        let sample =
+                            frame.iter().map(|&x| f32::from_sample(x)).sum::<f32>() / count as f32;
+                        framer.push(sample, &channels);
+                    }
                 }
-                for frame in data.chunks_exact(count) {
-                    let sample =
-                        frame.iter().map(|&x| f32::from_sample(x)).sum::<f32>() / count as f32;
-                    framer.push(sample, &channels);
-                }
+                clock.record(ClockEvent {
+                    entered,
+                    exited: Instant::now(),
+                    timestamp: ClockTimestamp::Input(info.timestamp()),
+                    sample_count: data.len(),
+                    channels: channel_count,
+                    sample_rate_hz,
+                    active: callback_active,
+                    deafened,
+                });
             },
             move |error| errors.record_device_error(error.to_string()),
             None,
@@ -396,39 +414,53 @@ fn output_stream<T>(
     config: &cpal::StreamConfig,
     channels: AudioChannels,
     active: Arc<AtomicBool>,
+    mut clock: ClockWriter,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
 {
     let count = usize::from(config.channels);
+    let channel_count = config.channels;
+    let sample_rate_hz = config.sample_rate.0;
     let step = f64::from(SAMPLE_RATE_HZ) / f64::from(config.sample_rate.0);
     let mut cursor = OutputCursor::default();
     let errors = channels.controls().clone();
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _| {
-                if !active.load(Ordering::Acquire) {
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let entered = Instant::now();
+                let callback_active = active.load(Ordering::Acquire);
+                let deafened = channels.controls().is_deafened();
+                if !callback_active {
                     cursor.clear();
                     data.fill(T::from_sample(0.0));
-                    return;
-                }
-                if channels.controls().is_deafened() {
+                } else if deafened {
                     while channels.try_playback().is_some() {}
                     cursor = OutputCursor::default();
                     data.fill(T::from_sample(0.0));
-                    return;
-                }
-                for frame in data.chunks_exact_mut(count) {
-                    let value = cursor.next(&channels, step);
-                    if count == 1 {
-                        frame[0] = T::from_sample((value[0] + value[1]) * 0.5);
-                    } else {
-                        frame.fill(T::from_sample(0.0));
-                        frame[0] = T::from_sample(value[0]);
-                        frame[1] = T::from_sample(value[1]);
+                } else {
+                    for frame in data.chunks_exact_mut(count) {
+                        let value = cursor.next(&channels, step);
+                        if count == 1 {
+                            frame[0] = T::from_sample((value[0] + value[1]) * 0.5);
+                        } else {
+                            frame.fill(T::from_sample(0.0));
+                            frame[0] = T::from_sample(value[0]);
+                            frame[1] = T::from_sample(value[1]);
+                        }
                     }
                 }
+                clock.record(ClockEvent {
+                    entered,
+                    exited: Instant::now(),
+                    timestamp: ClockTimestamp::Output(info.timestamp()),
+                    sample_count: data.len(),
+                    channels: channel_count,
+                    sample_rate_hz,
+                    active: callback_active,
+                    deafened,
+                });
             },
             move |error| errors.record_device_error(error.to_string()),
             None,
@@ -442,6 +474,7 @@ fn build_stream(
     channels: AudioChannels,
     input: bool,
     active: Arc<AtomicBool>,
+    clock: ClockWriter,
 ) -> Result<cpal::Stream, AudioError> {
     let format = config.sample_format();
     let config = config.config();
@@ -453,9 +486,9 @@ fn build_stream(
     macro_rules! build {
         ($ty:ty) => {
             if input {
-                input_stream::<$ty>(device, &config, channels, active)
+                input_stream::<$ty>(device, &config, channels, active, clock)
             } else {
-                output_stream::<$ty>(device, &config, channels, active)
+                output_stream::<$ty>(device, &config, channels, active, clock)
             }
         };
     }
@@ -480,6 +513,7 @@ pub struct DeviceAudioStream {
     stop: Option<mpsc::Sender<()>>,
     owner: Option<JoinHandle<()>>,
     active: Arc<AtomicBool>,
+    clock: Arc<BindingClock>,
 }
 
 impl DeviceAudioStream {
@@ -500,6 +534,7 @@ impl DeviceAudioStream {
         selection: AudioDeviceSelection,
     ) -> Result<Self, AudioError> {
         selection.validate()?;
+        let (clock, input_clock, output_clock) = BindingClock::new();
         let active = Arc::new(AtomicBool::new(false));
         let callback_active = active.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -520,9 +555,16 @@ impl DeviceAudioStream {
                         channels.clone(),
                         true,
                         callback_active.clone(),
+                        input_clock,
                     )?;
-                    let playback =
-                        build_stream(&output, output_config, channels, false, callback_active)?;
+                    let playback = build_stream(
+                        &output,
+                        output_config,
+                        channels,
+                        false,
+                        callback_active,
+                        output_clock,
+                    )?;
                     capture.play().map_err(device_error)?;
                     playback.play().map_err(device_error)?;
                     Ok((capture, playback))
@@ -543,12 +585,15 @@ impl DeviceAudioStream {
                 stop: Some(stop),
                 owner: Some(owner),
                 active,
+                clock,
             }),
             Ok(Err(error)) => {
+                clock.retire();
                 let _ = owner.join();
                 Err(error)
             }
             Err(error) => {
+                clock.retire();
                 let _ = owner.join();
                 Err(AudioError::Device(error.to_string()))
             }
@@ -562,14 +607,33 @@ impl DeviceAudioStream {
     #[cfg(test)]
     pub(crate) fn virtual_stream(active: Arc<AtomicBool>) -> Self {
         // Exercises runtime ownership and handoff without opening native devices.
-        Self {
-            stop: None,
-            owner: None,
-            active,
-        }
+        Self::virtual_stream_with_clock(active).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn virtual_stream_with_clock(
+        active: Arc<AtomicBool>,
+    ) -> (Self, ClockWriter, ClockWriter) {
+        let (clock, input, output) = BindingClock::new();
+        (
+            Self {
+                stop: None,
+                owner: None,
+                active,
+                clock,
+            },
+            input,
+            output,
+        )
+    }
+
+    /// Local callback observations only; called outside the data callbacks.
+    pub fn clock_snapshot(&self) -> Option<crate::AudioDeviceClockSnapshot> {
+        self.clock.snapshot()
     }
 
     pub fn stop(&mut self) {
+        self.clock.retire();
         self.active.store(false, Ordering::Release);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -591,6 +655,29 @@ mod tests {
     use super::*;
     use crate::{AudioPipelineConfig, LoopbackAudioHarness};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn virtual_device_clocks_are_fresh_and_retirement_cannot_be_reactivated() {
+        let mut old = DeviceAudioStream::virtual_stream(Arc::new(AtomicBool::new(true)));
+        let next = DeviceAudioStream::virtual_stream(Arc::new(AtomicBool::new(false)));
+        assert!(!Arc::ptr_eq(&old.clock, &next.clock));
+        let pending = next.clock_snapshot().unwrap();
+        assert_eq!(pending.input.observed_callbacks, 0);
+        assert_eq!(pending.output.observed_callbacks, 0);
+        assert_eq!(pending.input.last_callback_work_ns, None);
+        assert_eq!(pending.output.last_callback_interval_ns, None);
+        old.stop();
+        assert!(old.clock_snapshot().is_none());
+        // activate preserves existing audio semantics, but never reopens an old
+        // diagnostic binding or changes the replacement's independent clock.
+        old.activate();
+        assert!(old.clock_snapshot().is_none());
+        assert_eq!(next.clock_snapshot(), Some(pending));
+        next.activate();
+        assert!(next.clock_snapshot().is_some());
+        old.stop();
+        assert!(next.clock_snapshot().is_some());
+    }
 
     #[test]
     fn device_enumeration_is_safe_without_hardware() {

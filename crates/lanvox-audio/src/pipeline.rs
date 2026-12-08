@@ -1213,6 +1213,13 @@ impl AudioRuntime {
         self.active_selection.clone()
     }
 
+    /// Passive observations of the currently owned native device callbacks.
+    /// Virtual I/O and stopped/detached devices have no native observations.
+    /// This snapshot neither authorizes capture nor reports physical playback.
+    pub fn device_clock_snapshot(&self) -> Option<crate::AudioDeviceClockSnapshot> {
+        self.devices.as_ref()?.clock_snapshot()
+    }
+
     /// Switch only native I/O, preserving the worker, clocks, queues, DSP, jitter
     /// buffers and controls. None detaches hardware and leaves virtual I/O usable.
     /// New streams are staged with gated callbacks before the old pair is stopped;
@@ -1760,6 +1767,7 @@ mod tests {
         .unwrap();
         let mut runtime = virtual_runtime(&host);
         let start = Instant::now();
+        assert!(runtime.device_clock_snapshot().is_none());
         host.processor.sequence = u16::MAX;
         host.processor.timestamp = u32::MAX - FRAME_SAMPLES as u32 + 1;
         host.controls.set_peer_volume("remote", 163);
@@ -1832,6 +1840,8 @@ mod tests {
             .unwrap();
         assert!(first_active.load(Ordering::Acquire));
         assert_eq!(runtime.active_device_selection(), Some(first.clone()));
+        let first_clock = runtime.device_clock_snapshot().unwrap();
+        assert_eq!(first_clock.input.observed_callbacks, 0);
         let result = runtime.rebind_devices_with(Some(second.clone()), |_, _| {
             assert!(
                 first_active.load(Ordering::Acquire),
@@ -1841,6 +1851,7 @@ mod tests {
         });
         assert!(matches!(result, Err(AudioError::Device(_))));
         assert!(first_active.load(Ordering::Acquire));
+        assert_eq!(runtime.device_clock_snapshot(), Some(first_clock));
         assert_eq!(runtime.active_device_selection(), Some(first));
         assert!(host
             .controls
@@ -1858,6 +1869,7 @@ mod tests {
             .unwrap();
         assert!(!first_active.load(Ordering::Acquire));
         assert!(second_active.load(Ordering::Acquire));
+        assert!(runtime.device_clock_snapshot().is_some());
         assert_eq!(runtime.active_device_selection(), Some(second));
         // The getter returns an owned snapshot, not a mutable alias.
         runtime.active_device_selection().unwrap().input_device_id = None;
@@ -1871,6 +1883,7 @@ mod tests {
         assert!(!second_active.load(Ordering::Acquire));
         assert_eq!(runtime.active_device_selection(), None);
         assert!(runtime.devices.is_none());
+        assert!(runtime.device_clock_snapshot().is_none());
         assert_eq!(*host.controls.state.read().unwrap(), controls);
         assert!(host.controls.is_muted() && host.controls.is_deafened());
         assert_eq!((host.processor.sequence, host.processor.timestamp), (0, 0));
@@ -2035,6 +2048,10 @@ mod tests {
         assert!(LoopbackAudioHarness::new(config).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "device_clock_runtime_tests.rs"]
+mod device_clock_runtime_tests;
 
 #[cfg(test)]
 #[path = "game_pipeline_tests.rs"]
