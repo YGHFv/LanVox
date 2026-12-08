@@ -92,6 +92,8 @@ struct Shared {
     state: Mutex<State>,
     closed: AtomicBool,
     owner_started: AtomicBool,
+    lifecycle_ready: Arc<AtomicBool>,
+    lifecycle_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(windows)]
     owner_running: AtomicBool,
     #[cfg(windows)]
@@ -99,6 +101,44 @@ struct Shared {
 }
 
 impl Shared {
+    /// This callback must only revoke authority, never grant or restore it.
+    /// Clone before calling so no observer/manager lock crosses the callback.
+    fn invalidate_lifecycle(&self) {
+        let observer = {
+            let observer = self
+                .lifecycle_observer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.lifecycle_ready.store(false, Ordering::Release);
+            observer.clone()
+        };
+        if let Some(observer) = observer {
+            // Window procedures cannot unwind across the Win32 ABI.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer())).is_err() {
+                self.closed.store(true, Ordering::Release);
+                self.engine.close_ptt();
+                self.wake();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn update_lifecycle(&self, available: bool) {
+        if available {
+            // Serialize readiness with invalidation so a stale desktop poll
+            // cannot reopen the gate after shutdown has already revoked it.
+            let _observer = self
+                .lifecycle_observer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.closed.load(Ordering::Acquire) {
+                self.lifecycle_ready.store(true, Ordering::Release);
+            }
+        } else if self.lifecycle_ready.load(Ordering::Acquire) {
+            self.invalidate_lifecycle();
+        }
+    }
+
     fn wake(&self) {
         #[cfg(windows)]
         if let Some(event) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -147,7 +187,8 @@ impl Drop for ConfigurationGuard {
 }
 
 /// One manager per application. Creating it does not allocate a window or
-/// start a worker; only the first explicit global configuration does so.
+/// start a worker; a global configuration or lifecycle observer starts the
+/// same owner. Lifecycle monitoring alone never registers a hotkey.
 pub struct GlobalPttManager {
     shared: Arc<Shared>,
     owner: Mutex<Option<JoinHandle<()>>>,
@@ -180,6 +221,8 @@ impl GlobalPttManager {
                 }),
                 closed: AtomicBool::new(false),
                 owner_started: AtomicBool::new(false),
+                lifecycle_ready: Arc::new(AtomicBool::new(false)),
+                lifecycle_observer: Mutex::new(None),
                 #[cfg(windows)]
                 owner_running: AtomicBool::new(false),
                 #[cfg(windows)]
@@ -188,6 +231,44 @@ impl GlobalPttManager {
             owner: Mutex::new(None),
             joined: tokio::sync::watch::channel(None).0,
         })
+    }
+
+    /// Attach once before enabling game capture. Capture must check the returned
+    /// gate under its reservation lock: Ok means the owner was spawned, while
+    /// true means its HWND/session registration and input desktop are available.
+    /// Capture remains closed on initialization failure, owner exit or shutdown.
+    /// Use a Weak capture-manager reference in the observer to avoid a cycle.
+    pub fn install_lifecycle_observer(
+        &self,
+        observer: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<AtomicBool>, &'static str> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err("shutdown");
+        }
+        {
+            let mut installed = self
+                .shared
+                .lifecycle_observer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if installed.is_some() {
+                return Err("lifecycle_observer_already_installed");
+            }
+            *installed = Some(observer);
+        }
+        #[cfg(windows)]
+        {
+            if let Err(reason) = self.ensure_owner() {
+                self.shared.invalidate_lifecycle();
+                return Err(reason);
+            }
+            Ok(self.shared.lifecycle_ready.clone())
+        }
+        #[cfg(not(windows))]
+        {
+            self.shared.invalidate_lifecycle();
+            Err("platform_unsupported")
+        }
     }
 
     pub async fn configure(&self, config: PttConfig) -> Result<PttStatusDto, String> {
@@ -328,6 +409,7 @@ impl GlobalPttManager {
     pub fn shutdown(&self) {
         self.shared.engine.close_ptt();
         if !self.shared.closed.swap(true, Ordering::AcqRel) {
+            self.shared.invalidate_lifecycle();
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.status.hold = "blocked";
             state.status.registration = "disabled";
@@ -588,9 +670,13 @@ mod native {
                 },
                 _ => return,
             }
+            if self.flags.load(Ordering::Acquire) != 0 {
+                self.shared.invalidate_lifecycle();
+            }
             if self.changes.fetch_add(1, Ordering::AcqRel) == u64::MAX {
                 // A wrapped history must not look like no event happened.
                 self.shared.closed.store(true, Ordering::Release);
+                self.shared.invalidate_lifecycle();
                 self.shared.engine.close_ptt();
             }
         }
@@ -787,6 +873,7 @@ mod native {
     }
     impl Drop for WorkerGuard {
         fn drop(&mut self) {
+            self.shared.invalidate_lifecycle();
             self.release();
             self.shared.owner_running.store(false, Ordering::Release);
             let revision = self
@@ -833,6 +920,11 @@ mod native {
             if shared.closed.load(Ordering::Acquire) {
                 break;
             }
+            // Independent of PTT configuration: even key=None must observe
+            // desktop loss and prevent new process-audio capture reservations.
+            shared.update_lifecycle(
+                resources.events.flags.load(Ordering::Acquire) == 0 && same_desktop(),
+            );
             let pending = shared
                 .state
                 .lock()
@@ -998,6 +1090,7 @@ mod native {
                     }
                     WM_QUIT => {
                         shared.closed.store(true, Ordering::Release);
+                        shared.invalidate_lifecycle();
                         shared.engine.close_ptt();
                     }
                     _ => {}
@@ -1058,6 +1151,38 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn lifecycle_notifications_revoke_without_hotkey_or_native_window() {
+            let manager = GlobalPttManager::new(Arc::new(LanVoxEngine::default()));
+            let revocations = Arc::new(AtomicU64::new(0));
+            let count = revocations.clone();
+            let ready = manager.shared.lifecycle_ready.clone();
+            *manager.shared.lifecycle_observer.lock().unwrap() = Some(Arc::new(move || {
+                assert!(!ready.load(Ordering::Acquire));
+                count.fetch_add(1, Ordering::AcqRel);
+            }));
+            let events = NativeEvents {
+                shared: manager.shared.clone(),
+                flags: AtomicU32::new(0),
+                changes: AtomicU64::new(0),
+            };
+            manager.shared.update_lifecycle(true);
+            events.handle(WM_WTSSESSION_CHANGE, 7); // lock
+            assert!(!manager.shared.lifecycle_ready.load(Ordering::Acquire));
+            assert_eq!(revocations.load(Ordering::Acquire), 1);
+            events.handle(WM_POWERBROADCAST, PBT_APMSUSPEND as usize);
+            events.handle(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize);
+            assert_eq!(events.flags.load(Ordering::Acquire), 1);
+            events.handle(WM_WTSSESSION_CHANGE, 8); // unlock
+            assert_eq!(events.flags.load(Ordering::Acquire), 0);
+            assert!(!manager.shared.lifecycle_ready.load(Ordering::Acquire));
+            assert!(!manager.shared.owner_started.load(Ordering::Acquire));
+            manager.shared.update_lifecycle(true); // independent desktop check
+            manager.shutdown();
+            manager.shared.update_lifecycle(true);
+            assert!(!manager.shared.lifecycle_ready.load(Ordering::Acquire));
+        }
 
         #[tokio::test]
         #[ignore = "requires an interactive Windows desktop; registers synthetic test shortcut only"]
@@ -1301,6 +1426,11 @@ mod tests {
         let engine = Arc::new(LanVoxEngine::default());
         engine.initialize_ptt_closed();
         let manager = GlobalPttManager::new(engine.clone());
+        let revocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = revocations.clone();
+        *manager.shared.lifecycle_observer.lock().unwrap() = Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::AcqRel);
+        }));
         assert!(manager.status().effective_muted);
         let key = ["Ctrl", "Shift", "F8"].join("+");
         let status = manager
@@ -1323,7 +1453,9 @@ mod tests {
             .await
             .is_err());
         assert_eq!(engine.ptt_status().revision, revision);
+        assert_eq!(revocations.load(Ordering::Acquire), 0);
         manager.shutdown();
+        assert_eq!(revocations.load(Ordering::Acquire), 1);
         assert!(engine.ptt_status().effective_muted);
         assert!(manager.join().await);
         assert!(manager.join().await);

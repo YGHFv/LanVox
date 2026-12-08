@@ -5,6 +5,11 @@ $env:CARGO_INCREMENTAL = '0'
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:CARGO_PROFILE_TEST_DEBUG = '0'
 $env:CARGO_TARGET_DIR = Join-Path $validationRepo '.packaging/build-target'
+$validationProtoc = Join-Path $validationRepo '.packaging/tools/protoc-26.0-rc1/bin/protoc.exe'
+if (Test-Path -LiteralPath $validationProtoc -PathType Leaf) {
+    # Compiler tools survive Cargo cache cleanup at phase boundaries.
+    $env:PROTOC = $validationProtoc
+}
 
 function Assert-LanVoxValidationResources {
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {

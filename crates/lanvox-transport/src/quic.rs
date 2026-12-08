@@ -1505,6 +1505,7 @@ mod tests {
             member_state_v2: false,
             opus_voice_v1: false,
             opus_voice_fec_v1: false,
+            game_audio_stereo_v1: false,
         };
         outgoing.send_control(hello.clone()).await.unwrap();
         assert_eq!(incoming.recv_control().await.unwrap(), hello);
@@ -1515,6 +1516,7 @@ mod tests {
             member_state_v2: false,
             opus_voice_v1: false,
             opus_voice_fec_v1: false,
+            game_audio_stereo_v1: false,
         };
         incoming.send_control(reply.clone()).await.unwrap();
         assert_eq!(outgoing.recv_control().await.unwrap(), reply);

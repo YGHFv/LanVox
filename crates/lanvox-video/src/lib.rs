@@ -32,7 +32,7 @@ pub use frame_capture::{
 };
 pub use frame_capture_wgc::{
     prepare_wgc_capture, CapturePolicy, WgcCaptureOptions, WgcCaptureOwner, WgcCaptureProxy,
-    WgcCaptureSlot,
+    WgcCaptureSlot, WindowProcessIdentity,
 };
 #[cfg(windows)]
 pub use native_render::NativeRenderSurface;

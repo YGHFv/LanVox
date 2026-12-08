@@ -12,6 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+lanvox-audio = { path = "../../../crates/lanvox-audio" }
 lanvox-core = { path = "../../../crates/lanvox-core" }
 lanvox-net = { path = "../../../crates/lanvox-net" }
 lanvox-proto = { path = "../../../crates/lanvox-proto" }
@@ -30,6 +31,8 @@ windows = { version = "=0.54.0", features = [
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
     "Win32_System_LibraryLoader",
     "Win32_System_RemoteDesktop",
     "Win32_System_StationsAndDesktops",

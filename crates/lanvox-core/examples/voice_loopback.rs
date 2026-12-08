@@ -255,6 +255,7 @@ async fn main() -> Result<()> {
                 member_state_v2: false,
                 opus_voice_v1: false,
                 opus_voice_fec_v1: false,
+                game_audio_stereo_v1: false,
             })
             .await?;
             tokio::time::timeout(Duration::from_secs(3), async {

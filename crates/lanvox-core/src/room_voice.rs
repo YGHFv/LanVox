@@ -114,6 +114,7 @@ impl LanVoxEngine {
         // authority becomes visible, even when presence starts without media.
         // Call stop directly: the public stop helper would reacquire this lock.
         if let Some(mut voice) = room.voice.take() {
+            self.state.write().unwrap().retire_game_voice();
             room.voice_owner = None;
             if tokio::time::timeout(Duration::from_secs(4), voice.stop())
                 .await
@@ -130,11 +131,13 @@ impl LanVoxEngine {
         let (latest_tx, latest) = tokio::sync::watch::channel(None);
         let (incoming, incoming_rx) = tokio::sync::mpsc::channel(MEMBER_UPDATE_QUEUE_CAPACITY);
         let remote_video = self.state.read().unwrap().remote_video.clone();
+        let remote_game_audio = self.state.read().unwrap().remote_game_audio.clone();
         room.member_bridge = Some(MemberSyncBridge {
             generation,
             latest,
             incoming,
             remote_video,
+            remote_game_audio,
         });
         room.voice_config = Some(sender);
         room.voice_discovery = Some(tokio::spawn(run(
@@ -272,6 +275,15 @@ fn apply_sync_actions(
                         false
                     }
                 };
+                state
+                    .remote_game_audio
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply(
+                        &identity.peer_id,
+                        identity.session_id,
+                        owned.active_stream.as_ref().filter(|_| stream_accepted),
+                    );
                 let Some(member) = state.room_state.members.get_mut(&identity.peer_id) else {
                     continue;
                 };
@@ -303,6 +315,11 @@ fn apply_sync_actions(
                 if state.room_generation != Some(generation) {
                     return;
                 }
+                state
+                    .remote_game_audio
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retire(&peer_id);
                 if let Some(member) = state.room_state.members.get_mut(&peer_id) {
                     member.active_stream = None;
                     state
@@ -316,6 +333,11 @@ fn apply_sync_actions(
                 if state.room_generation != Some(generation) {
                     return;
                 }
+                state
+                    .remote_game_audio
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retire(&peer_id);
                 let _ = state
                     .remote_video
                     .lock()

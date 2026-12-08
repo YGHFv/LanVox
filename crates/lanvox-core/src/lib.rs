@@ -1,3 +1,5 @@
+mod game_audio;
+pub use game_audio::{GameAudioPreparation, GameAudioReceiverStatus, LocalGameAudioLease};
 mod member_bridge;
 mod member_sync;
 mod network_feedback;
@@ -58,6 +60,14 @@ pub struct LocalStreamLease {
     frame_timeline: lanvox_video::FrameTimeline,
     send_fence: Option<lanvox_transport::MediaSendFence>,
     suspended: bool,
+    game_audio: Arc<
+        std::sync::Mutex<
+            Option<(
+                lanvox_audio::GameAudioSourceGate,
+                lanvox_transport::MediaSendFence,
+            )>,
+        >,
+    >,
 }
 
 impl PartialEq for LocalStreamLease {
@@ -70,6 +80,15 @@ impl Eq for LocalStreamLease {}
 
 impl LocalStreamLease {
     fn retire(&self) {
+        let game = self
+            .game_audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((source, fence)) = game {
+            fence.retire();
+            source.close();
+        }
         if let Some(fence) = &self.send_fence {
             fence.retire();
         }
@@ -262,6 +281,10 @@ struct EngineState {
     room_state: RoomState,
     member_sync_status: BTreeMap<String, MemberSyncStatus>,
     room_generation: Option<[u8; 16]>,
+    local_member_session: Option<[u8; 16]>,
+    game_voice: Option<Arc<game_audio::GameVoiceLifetime>>,
+    game_channels: Option<AudioChannels>,
+    remote_game_audio: Arc<std::sync::Mutex<game_audio::RemoteGameAudioPolicies>>,
     voice_authority: voice_lifecycle::VoiceAuthority,
     local_member_tx: Option<tokio::sync::watch::Sender<(lanvox_proto::LocalMemberState, u64)>>,
     local_stream_generation: u64,
@@ -295,6 +318,12 @@ impl EngineState {
             room_state: RoomState::default(),
             member_sync_status: BTreeMap::new(),
             room_generation: None,
+            local_member_session: None,
+            game_voice: None,
+            game_channels: None,
+            remote_game_audio: Arc::new(std::sync::Mutex::new(
+                game_audio::RemoteGameAudioPolicies::default(),
+            )),
             voice_authority: voice_lifecycle::VoiceAuthority::default(),
             local_member_tx: None,
             local_stream_generation: 0,
@@ -473,6 +502,7 @@ impl EngineState {
     }
 
     fn clear_room(&mut self) {
+        self.retire_game_voice();
         self.ptt.clear_voice();
         self.voice_authority.clear();
         self.active_ipv6_helper_count = 0;
@@ -484,6 +514,10 @@ impl EngineState {
         self.room_state = RoomState::default();
         self.member_sync_status.clear();
         self.room_generation = None;
+        self.local_member_session = None;
+        self.remote_game_audio = Arc::new(std::sync::Mutex::new(
+            game_audio::RemoteGameAudioPolicies::default(),
+        ));
         self.local_member_tx = None;
         if let Some(lease) = self.local_stream_lease.take() {
             lease.retire();
@@ -500,6 +534,16 @@ impl EngineState {
         self.room_generation == Some(lease.room_generation)
             && self.local_stream_lease.as_ref() == Some(lease)
             && self.local_member_tx.is_some()
+    }
+
+    fn retire_game_voice(&mut self) {
+        if let Some(channels) = &self.game_channels {
+            channels.controls().select_game_audio_peer(None);
+        }
+        self.game_channels = None;
+        if let Some(voice) = self.game_voice.take() {
+            voice.retire();
+        }
     }
 
     fn stream_lease_is_published(&self, lease: &LocalStreamLease) -> bool {
@@ -616,6 +660,10 @@ impl EngineState {
     }
 
     fn remove_peer(&mut self, peer_id: &str) -> bool {
+        self.remote_game_audio
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retire(peer_id);
         if self.peers.remove(peer_id).is_none() {
             return false;
         }
@@ -990,9 +1038,10 @@ impl LanVoxEngine {
             active_stream: None,
         };
         let (local_member_tx, local_member_rx) = tokio::sync::watch::channel((local_member, 1));
+        let member_session_id = rand::random();
         *session = Some(RoomSession {
             generation,
-            member_session_id: rand::random(),
+            member_session_id,
             presence_identity,
             local_member_rx,
             adapter: Some(adapter.clone()),
@@ -1054,6 +1103,7 @@ impl LanVoxEngine {
             state.ticket_uri = Some(ticket_uri);
             state.endpoint = Some(endpoint.clone());
             state.room_generation = Some(generation);
+            state.local_member_session = Some(member_session_id);
             state.local_member_tx = Some(local_member_tx);
             state
                 .member_sync_status
@@ -1132,6 +1182,7 @@ impl LanVoxEngine {
         // waiting so it cannot commit or process audio while leave is pending.
         {
             let mut state = self.state.write().unwrap();
+            state.retire_game_voice();
             state.ptt.clear_voice();
             state.refresh_ptt_projection(&self.snapshots_tx);
             if let Some(lease) = state.voice_authority.current.clone() {
@@ -1226,6 +1277,7 @@ impl LanVoxEngine {
                 return;
             }
             let incarnation = state.ptt.begin_device_rebind();
+            state.retire_game_voice();
             state.refresh_ptt_projection(&self.snapshots_tx);
             state.audio.input_device_id = input_device_id;
             state.audio.output_device_id = output_device_id;
@@ -1497,6 +1549,7 @@ impl LanVoxEngine {
             frame_timeline: state.local_frame_timeline.clone(),
             send_fence: None,
             suspended: false,
+            game_audio: Arc::new(std::sync::Mutex::new(None)),
         };
         state.local_stream_lease = Some(lease.clone());
         if changed {
@@ -1534,6 +1587,10 @@ impl LanVoxEngine {
             .and_then(|tx| tx.borrow().0.active_stream.clone())
         {
             return active == stream;
+        }
+        // Only the source-ready native transaction may first publish game audio.
+        if stream.metadata.has_game_audio {
+            return false;
         }
         if state.local_stream_last_frame.is_some_and(|floor| {
             first_frame_id == floor || !lanvox_video::frame_at_or_after(first_frame_id, floor)
@@ -1772,6 +1829,7 @@ impl LanVoxEngine {
                 return Err(VoiceSessionError::Stopped.into());
             }
             let attempt = state.ptt.begin_voice_start();
+            state.retire_game_voice();
             state.refresh_ptt_projection(&self.snapshots_tx);
             (attempt, room_generation)
         };
@@ -1895,6 +1953,8 @@ impl LanVoxEngine {
             } else {
                 let installed = state.ptt.install_voice(voice_attempt, voice.controls());
                 if installed {
+                    state.game_voice = Some(voice.game_lifetime.clone());
+                    state.game_channels = Some(voice.channels());
                     if let Some(lease) = lease {
                         state
                             .voice_authority
@@ -1977,6 +2037,7 @@ impl LanVoxEngine {
     pub async fn stop_voice_session(&self) {
         {
             let mut state = self.state.write().unwrap();
+            state.retire_game_voice();
             state.ptt.clear_voice();
             state.refresh_ptt_projection(&self.snapshots_tx);
             if let Some(lease) = state.voice_authority.current.clone() {

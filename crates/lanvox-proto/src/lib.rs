@@ -1,9 +1,15 @@
+pub mod game_audio;
 pub mod media;
 pub mod member_state;
 pub mod relay;
 pub mod signaling;
 pub mod ticket;
 
+pub use game_audio::{
+    GameAudioPacketError, GameAudioPayloadRef, GAME_AUDIO_MAX_BODY_BYTES,
+    GAME_AUDIO_MAX_OPUS_BYTES, GAME_AUDIO_PREFIX_LEN, GAME_AUDIO_PROFILE_VERSION,
+    GAME_AUDIO_STREAM_ID,
+};
 pub use media::{MediaFlags, MediaPacketHeader, MediaPacketType, MEDIA_HEADER_LEN, SAFE_MEDIA_MTU};
 pub use member_state::{
     is_v2_packet, LocalMemberState, MemberChallenge, MemberCodecError, MemberIdentity,

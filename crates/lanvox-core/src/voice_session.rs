@@ -124,6 +124,7 @@ struct PeerConnection {
     finished: Arc<AtomicBool>,
     source: AudioReceiveSource,
     codec: Arc<AtomicU8>,
+    game_audio: Arc<AtomicBool>,
     outbound: bool,
 }
 
@@ -257,6 +258,7 @@ struct PeerMedia {
 }
 
 pub struct VoiceSession {
+    pub(crate) game_lifetime: Arc<crate::game_audio::GameVoiceLifetime>,
     endpoint: Option<Arc<QuicMediaEndpoint>>,
     local_addr: SocketAddr,
     local_peer_id: String,
@@ -417,6 +419,19 @@ impl VoiceSession {
         let local_addr = endpoint.local_addr()?;
         let configured_opus_fec = config.audio.enable_opus_fec;
         let controls = controls.for_voice_instance();
+        let game_lifetime = crate::game_audio::GameVoiceLifetime::new(
+            controls
+                .transmit_lifetime()
+                .ok_or(VoiceSessionError::Stopped)?,
+        );
+        let weak_game_lifetime = Arc::downgrade(&game_lifetime);
+        if !controls.install_voice_retirement_observer(Arc::new(move || {
+            if let Some(lifetime) = weak_game_lifetime.upgrade() {
+                lifetime.retire();
+            }
+        })) {
+            return Err(VoiceSessionError::Stopped);
+        }
         let mut runtime = AudioRuntime::start(&config.audio, controls.clone())?;
         if let Some(selection) = config.devices {
             runtime.rebind_devices(Some(selection))?;
@@ -617,6 +632,7 @@ impl VoiceSession {
             })
         };
         Ok(Self {
+            game_lifetime,
             endpoint: Some(endpoint),
             local_addr,
             local_peer_id,
@@ -662,6 +678,37 @@ impl VoiceSession {
         fence: &lanvox_transport::MediaSendFence,
     ) -> usize {
         self.send_video_packets_inner(packets, Some(fence))
+    }
+
+    pub(crate) fn send_game_audio_fenced(
+        &self,
+        header: MediaPacketHeader,
+        body: Vec<u8>,
+        fence: &lanvox_transport::MediaSendFence,
+    ) -> usize {
+        if self.stopped.load(Ordering::Acquire)
+            || !self.game_lifetime.is_current()
+            || !fence.is_current()
+        {
+            return 0;
+        }
+        let Ok(peers) = self.connections.try_lock() else {
+            return 0;
+        };
+        peers
+            .values()
+            .filter(|peer| {
+                !peer.finished.load(Ordering::Acquire)
+                    && peer.game_audio.load(Ordering::Acquire)
+                    && peer
+                        .transport
+                        .enqueue_media_batch_fenced(
+                            vec![(header, Bytes::copy_from_slice(&body))],
+                            fence.clone(),
+                        )
+                        .is_ok()
+            })
+            .count()
     }
 
     fn send_video_packets_inner(
@@ -746,6 +793,7 @@ impl VoiceSession {
         &self,
         selection: AudioDeviceSelection,
     ) -> Result<(), VoiceSessionError> {
+        self.game_lifetime.retire();
         let mut runtime = self
             .runtime
             .as_ref()
@@ -913,6 +961,7 @@ impl VoiceSession {
     }
 
     fn close(&mut self) {
+        self.game_lifetime.retire();
         self.controls.retire_transmit();
         // An already stopped old object may outlive its replacement, sharing
         // the room registry. Drop must not clear the new object's decoder.
@@ -1004,6 +1053,8 @@ fn register_peer(
     let finished = Arc::new(AtomicBool::new(false));
     let source = AudioReceiveSource::new(finished.clone());
     let codec = Arc::new(AtomicU8::new(VoiceCodecNegotiation::Pending as u8));
+    let game_audio = Arc::new(AtomicBool::new(false));
+    let local_game_audio = media.member_sync.is_some() && media.channels.game_audio_available();
     let local_opus = media.channels.opus_available();
     let local_opus_fec = local_opus && media.opus_fec_enabled;
     let (capability_tx, capability_rx) = watch::channel(false);
@@ -1014,6 +1065,7 @@ fn register_peer(
         capability_rx,
         local_opus,
         local_opus_fec,
+        local_game_audio,
     );
     let sender_abort = member_sender.abort_handle();
     let receiver = {
@@ -1021,6 +1073,7 @@ fn register_peer(
         let finished = finished.clone();
         let source = source.clone();
         let codec = codec.clone();
+        let game_audio = game_audio.clone();
         let remote_opus_fec = Arc::new(AtomicBool::new(false));
         let receiver_opus_fec = remote_opus_fec.clone();
         let media = media.clone();
@@ -1039,6 +1092,19 @@ fn register_peer(
                                         media.channels.push_remote_fec_from(&id, frame, Instant::now(), &source);
                                     } else {
                                         media.channels.push_remote_from(&id, frame, Instant::now(), &source);
+                                    }
+                                }
+                            } else if header.packet_type == MediaPacketType::GameAudio
+                                && game_audio.load(Ordering::Acquire)
+                            {
+                                if let (Some(bridge), Ok(packet)) = (&media.member_sync, lanvox_proto::GameAudioPayloadRef::parse(&header, &payload)) {
+                                    let source = bridge.remote_game_audio.lock().unwrap_or_else(|e| e.into_inner())
+                                        .admit(&id, &packet, &finished);
+                                    if let Some(source) = source {
+                                        media.channels.push_game_remote_from(&id, lanvox_audio::EncodedGameAudioFrame {
+                                            sequence: header.packet_seq, frame_id: header.frame_id,
+                                            timestamp: header.timestamp, payload: packet.opus.to_vec(),
+                                        }, Instant::now(), &source);
                                     }
                                 }
                             } else if header.packet_type == MediaPacketType::Video
@@ -1062,12 +1128,21 @@ fn register_peer(
                     },
                     control = transport.recv_control() => match control {
                         // Pin bindings, not a self-asserted Hello, are identity.
-                        Ok(SignalingMessage::Hello { peer_id, protocol_version, member_state_v2, opus_voice_v1, opus_voice_fec_v1, .. }) => {
+                        Ok(SignalingMessage::Hello { peer_id, protocol_version, member_state_v2, opus_voice_v1, opus_voice_fec_v1, game_audio_stereo_v1, .. }) => {
                             if peer_id != id || protocol_version != 1
                                 || (opus_voice_fec_v1 && !opus_voice_v1)
-                                || advertised_capability.is_some_and(|previous| previous != (member_state_v2, opus_voice_v1, opus_voice_fec_v1))
+                                || (game_audio_stereo_v1 && !member_state_v2)
+                                || advertised_capability.is_some_and(|previous| previous != (member_state_v2, opus_voice_v1, opus_voice_fec_v1, game_audio_stereo_v1))
                             { break; }
-                            advertised_capability = Some((member_state_v2, opus_voice_v1, opus_voice_fec_v1));
+                            advertised_capability = Some((member_state_v2, opus_voice_v1, opus_voice_fec_v1, game_audio_stereo_v1));
+                            if let Some(bridge) = &media.member_sync {
+                                if !game_audio.load(Ordering::Acquire) {
+                                    bridge.remote_game_audio.lock().unwrap_or_else(|e| e.into_inner()).negotiate(
+                                        &id, &finished, local_game_audio && game_audio_stereo_v1,
+                                    );
+                                }
+                            }
+                            game_audio.store(local_game_audio && game_audio_stereo_v1, Ordering::Release);
                             let selected = if local_opus && opus_voice_v1 { VoiceCodecNegotiation::OpusV1 } else { VoiceCodecNegotiation::Legacy };
                             codec.store(selected as u8, Ordering::Release);
                             receiver_opus_fec.store(
@@ -1077,7 +1152,7 @@ fn register_peer(
                             capability_tx.send_replace(member_state_v2);
                         },
                         Ok(SignalingMessage::MemberStateUpdateV2(packet)) => {
-                            if !advertised_capability.is_some_and(|(member, _, _)| member) || packet.len() > MEMBER_PACKET_LIMIT { continue; }
+                            if !advertised_capability.is_some_and(|(member, _, _, _)| member) || packet.len() > MEMBER_PACKET_LIMIT { continue; }
                             if let (Some(bridge), Some(fingerprint)) = (&media.member_sync, transport.peer_fingerprint()) {
                                 if !finished.load(Ordering::Acquire) {
                                     let _ = bridge.incoming.try_send(AuthenticatedMemberUpdate {
@@ -1124,6 +1199,7 @@ fn register_peer(
             finished,
             source,
             codec,
+            game_audio,
             outbound,
         },
     );
@@ -1138,6 +1214,7 @@ fn spawn_member_sender(
     mut capability: watch::Receiver<bool>,
     opus_voice_v1: bool,
     opus_voice_fec_v1: bool,
+    game_audio_stereo_v1: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let hello = SignalingMessage::Hello {
@@ -1147,6 +1224,7 @@ fn spawn_member_sender(
             member_state_v2: bridge.is_some(),
             opus_voice_v1,
             opus_voice_fec_v1: opus_voice_v1 && opus_voice_fec_v1,
+            game_audio_stereo_v1: bridge.is_some() && game_audio_stereo_v1,
         };
         if !matches!(
             tokio::time::timeout(MEMBER_CONTROL_TIMEOUT, transport.send_control(hello)).await,

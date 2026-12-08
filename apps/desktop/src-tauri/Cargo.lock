@@ -3179,6 +3179,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
+ "windows 0.54.0",
 ]
 
 [[package]]
@@ -3208,6 +3209,7 @@ version = "0.1.3"
 dependencies = [
  "async-trait",
  "jpeg-encoder",
+ "lanvox-audio",
  "lanvox-core",
  "lanvox-net",
  "lanvox-proto",

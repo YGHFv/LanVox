@@ -1,15 +1,30 @@
 //! 48 kHz, mono, 20 ms voice engine. Hardware callbacks are isolated from DSP,
 //! codec and network work by bounded queues. Capture AGC and VAD-driven DTX are
 //! runtime-switchable. Opus in-band FEC is available when enabled by the voice
-//! session; AEC, native Opus DTX and process-loopback capture are not implemented.
+//! session. Windows process-loopback supplies an independently authorized stereo
+//! track; AEC and native Opus DTX are not implemented.
 
 pub mod codec;
 pub mod device;
 pub mod dsp;
+pub mod game_audio;
+mod game_jitter;
 pub mod jitter;
+pub mod process_loopback;
+mod render;
+pub use process_loopback::{
+    prepare_process_loopback, process_loopback_cleanup_confirmed, LoopbackCaptureMode,
+    LoopbackError, LoopbackOwner, LoopbackPcmReceiver, LoopbackPhase, LoopbackSelection,
+    LoopbackStatus,
+};
 pub mod mixer;
 pub mod pipeline;
 pub mod transmit;
+pub use game_audio::{
+    AuthorizedGameAudio, EncodedGameAudioFrame, GameAudioOpusCodec, GameAudioPeerStats,
+    GameAudioReceiveController, GameAudioReceiveSource, GameAudioSourceGate, GameAudioSourceStamp,
+    StampedGameAudioFrame, StereoAudioFrame,
+};
 pub use transmit::{AudioTransmitController, AudioTransmitGate, AudioTransmitStamp};
 
 pub use codec::{
@@ -109,7 +124,7 @@ impl Default for AudioPipelineConfig {
             enable_opus_fec: true,
             enable_opus_dtx: true,
             noise_suppression: NoiseSuppressionMode::RnNoise,
-            system_capture: SystemAudioCaptureMode::ExcludeSelfProcessTree,
+            system_capture: SystemAudioCaptureMode::Disabled,
         }
     }
 }

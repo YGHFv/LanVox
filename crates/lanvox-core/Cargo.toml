@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["opus-voice"]
+default = ["opus-voice", "opus-game-audio"]
 opus-voice = ["lanvox-audio/opus-voice"]
+opus-game-audio = ["lanvox-audio/opus-game-audio"]
 
 [dependencies]
 bytes.workspace = true

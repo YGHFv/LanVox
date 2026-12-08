@@ -2,7 +2,11 @@ use super::*;
 
 use crate::voice_auth::{VoicePeerAnnouncement, VOICE_PEER_AUTH_MAX_SKEW_MS};
 use async_trait::async_trait;
-use lanvox_audio::{dsp::rms, AudioFrame, NoiseSuppressionMode, OpusCodec, VoiceCodec};
+#[cfg(feature = "opus-voice")]
+use lanvox_audio::OpusCodec;
+#[cfg(any(feature = "opus-voice", feature = "opus-game-audio"))]
+use lanvox_audio::VoiceCodec;
+use lanvox_audio::{dsp::rms, AudioFrame, NoiseSuppressionMode};
 use lanvox_net::{
     adapters::StdUdpDatagramSocket, LocalEndpoint, NetError, PeerTopologyEvent, TunnelPrivilegeMode,
 };
@@ -695,6 +699,55 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
+    // Producer ticks, QUIC delivery and the two OS audio workers have
+    // independent clocks. Observe three consecutive actual PCM blocks within
+    // the unchanged acoustic tolerance, rather than sampling a fixed batch's
+    // potentially concealed tail after a scheduler delay.
+    async fn pump_until_rms(
+        source: &AudioChannels,
+        sink: &AudioChannels,
+        receiver: &VoiceSession,
+        expected: f32,
+        tolerance: f32,
+    ) -> Vec<f32> {
+        while sink.try_playback().is_some() {}
+        let received_before = receiver
+            .telemetry()
+            .peers
+            .get("alice")
+            .map_or(0, |peer| peer.jitter.received);
+        let mut levels = Vec::new();
+        let progress = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                source.push_capture(voice_waveform(0.2));
+                while let Some(frame) = sink.try_playback() {
+                    levels.push(rms(&frame.samples));
+                }
+                let tail = &levels[levels.len().saturating_sub(3)..];
+                let acoustic = tail.len() == 3
+                    && tail.iter().all(|level| {
+                        if tolerance == 0.0 {
+                            *level == expected
+                        } else {
+                            (*level - expected).abs() < tolerance
+                        }
+                    });
+                if acoustic
+                    && receiver.telemetry().peers.get("alice").is_some_and(|peer| {
+                        peer.jitter.received.saturating_sub(received_before) >= 8
+                    })
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(progress.is_ok(), "actual PCM must reach RMS {expected} within tolerance {tolerance}: levels={levels:?}, receiver={:?}", receiver.telemetry());
+        levels
+    }
     let alice_adapter = UdpAdapter::new("alice");
     let bob_adapter = UdpAdapter::new("bob");
     let alice_id = QuicIdentity::generate().unwrap();
@@ -731,7 +784,7 @@ async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
     assert_eq!(alice_adapter.binds.load(Ordering::Relaxed), 1);
     let a = alice.channels();
     let b = bob.channels();
-    let normal = pump(&a, &b, 18, 0.2).await;
+    let normal = pump_until_rms(&a, &b, &bob, 0.2, 0.035).await;
     assert!((last_mean(&normal) - 0.2).abs() < 0.035, "{normal:?}");
     let expected = if a.opus_available() && b.opus_available() {
         VoiceCodecNegotiation::OpusV1
@@ -744,13 +797,13 @@ async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
     assert_eq!(bob.telemetry().peers["alice"].decode_errors, 0);
 
     bob.controls().set_peer_volume("alice", 0);
-    let zero = pump(&a, &b, 9, 0.2).await;
+    let zero = pump_until_rms(&a, &b, &bob, 0.0, 0.0).await;
     assert_eq!(last_mean(&zero), 0.0);
     bob.controls().set_peer_volume("alice", 200);
-    let doubled = pump(&a, &b, 10, 0.2).await;
+    let doubled = pump_until_rms(&a, &b, &bob, 0.4, 0.04).await;
     assert!((last_mean(&doubled) - 0.4).abs() < 0.04, "{doubled:?}");
     alice.controls().set_input_gain(50);
-    let gained = pump(&a, &b, 12, 0.2).await;
+    let gained = pump_until_rms(&a, &b, &bob, 0.2, 0.04).await;
     assert!((last_mean(&gained) - 0.2).abs() < 0.04, "{gained:?}");
 
     bob.controls()
@@ -1454,6 +1507,9 @@ fn member_bridge(
             latest,
             incoming,
             remote_video: Arc::new(Mutex::new(RemoteVideoRegistry::new())),
+            remote_game_audio: Arc::new(Mutex::new(
+                crate::game_audio::RemoteGameAudioPolicies::default(),
+            )),
         },
         latest_tx,
         receiver,
@@ -1489,6 +1545,7 @@ fn member_hello(id: &str, capable: bool) -> SignalingMessage {
         member_state_v2: capable,
         opus_voice_v1: false,
         opus_voice_fec_v1: false,
+        game_audio_stereo_v1: false,
     }
 }
 
@@ -2095,6 +2152,7 @@ fn codec_hello(id: &str, opus_voice_v1: bool) -> SignalingMessage {
         member_state_v2: false,
         opus_voice_v1,
         opus_voice_fec_v1: false,
+        game_audio_stereo_v1: false,
     }
 }
 
@@ -2106,6 +2164,7 @@ fn codec_hello_fec(id: &str, opus_voice_v1: bool, opus_voice_fec_v1: bool) -> Si
         member_state_v2: false,
         opus_voice_v1,
         opus_voice_fec_v1,
+        game_audio_stereo_v1: false,
     }
 }
 
@@ -2749,3 +2808,5 @@ fn codec_status_serialization_has_only_the_three_valid_choices() {
         assert_eq!(value["negotiation"], expected_negotiation);
     }
 }
+#[path = "game_audio_tests.rs"]
+mod game_audio_tests;

@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { credentialServerUrl, type StoredDockerCredential } from "./credentialCache";
 import { subscribeDockerEventStream, type DockerEventsHandlers } from "./dockerEvents";
 import { closedPttStatus, normalizePttStatus, DEFAULT_PTT_KEY, type PttConfig, type PttStatus } from "./ptt";
+import { emptyGameAudioStatus, normalizeGameAudioStatus, normalizeLoopbackSelections, type GameAudioMode, type GameAudioStatus, type LoopbackSelections } from "./gameAudio";
 export type { DockerEventsHandlers, DockerEventsState } from "./dockerEvents";
 
 export type NetworkMode = "easytier" | "tailscale" | "docker";
@@ -1217,6 +1218,39 @@ export const lanvoxApi = {
   async listCaptureSources(): Promise<CaptureSourceDescriptor[]> {
     if (!isTauri) return [];
     return invoke<CaptureSourceDescriptor[]>("list_capture_sources", {});
+  },
+
+  async listLoopbackSelections(): Promise<LoopbackSelections> {
+    return isTauri ? normalizeLoopbackSelections(await invoke<unknown>("list_loopback_selections", {})) : { share_binding_id: null, selections: [] };
+  },
+
+  async getGameAudioStatus(): Promise<GameAudioStatus> {
+    return isTauri ? normalizeGameAudioStatus(await invoke<unknown>("get_game_audio_status", {})) : emptyGameAudioStatus();
+  },
+
+  async startGameAudio(request: { mode: GameAudioMode; selection_id: string | null; share_binding_id: string }): Promise<GameAudioStatus> {
+    if (!isTauri) throw new Error("game_audio_unavailable");
+    return normalizeGameAudioStatus(await invoke<unknown>("start_game_audio", { request }));
+  },
+
+  async stopGameAudio(operationId: string): Promise<GameAudioStatus> {
+    if (!isTauri) throw new Error("game_audio_unavailable");
+    return normalizeGameAudioStatus(await invoke<unknown>("stop_game_audio", { operationId }));
+  },
+
+  async selectGameAudioPeer(peerId: string | null): Promise<GameAudioStatus> {
+    if (!isTauri) throw new Error("game_audio_unavailable");
+    return normalizeGameAudioStatus(await invoke<unknown>("select_game_audio_peer", { peerId }));
+  },
+
+  async setGameAudioVolume(peerId: string, volumePercent: number): Promise<GameAudioStatus> {
+    if (!isTauri) throw new Error("game_audio_unavailable");
+    return normalizeGameAudioStatus(await invoke<unknown>("set_game_audio_volume", { peerId, volumePercent: Math.max(0, Math.min(200, Math.round(volumePercent))) }));
+  },
+
+  async setGameAudioMuted(peerId: string, muted: boolean): Promise<GameAudioStatus> {
+    if (!isTauri) throw new Error("game_audio_unavailable");
+    return normalizeGameAudioStatus(await invoke<unknown>("set_game_audio_muted", { peerId, muted }));
   },
 
   async probeVideoCapabilities(): Promise<VideoCapabilities> {

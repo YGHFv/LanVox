@@ -20,6 +20,30 @@ pub enum CapturePolicy {
     MonitorCompatible,
     WindowStrict,
 }
+/// Native snapshot of the exact window pin used by this WGC owner. This is
+/// intentionally not serializable or constructible from client-provided IDs.
+/// HWND reuse within the same process/thread is outside this identity boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowProcessIdentity {
+    hwnd: u64,
+    pid: u32,
+    tid: u32,
+    creation_time: u64,
+}
+impl WindowProcessIdentity {
+    pub fn hwnd(&self) -> u64 {
+        self.hwnd
+    }
+    pub fn process_id(&self) -> u32 {
+        self.pid
+    }
+    pub fn thread_id(&self) -> u32 {
+        self.tid
+    }
+    pub fn creation_time(&self) -> u64 {
+        self.creation_time
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct WgcCaptureOptions {
     pub max_output: CaptureSize,
@@ -68,6 +92,7 @@ struct Mailbox {
     signal: Mutex<bool>,
     done: (Mutex<Option<bool>>, Condvar),
     prepared: (Mutex<Option<Result<(), String>>>, Condvar),
+    window_identity: Option<WindowProcessIdentity>,
 }
 impl Mailbox {
     fn wake(&self) {
@@ -259,6 +284,11 @@ pub struct WgcCaptureOwner {
     ticket: Option<OwnerTicket>,
 }
 impl WgcCaptureOwner {
+    /// Comes from the owner's original native pin, never a later HWND lookup.
+    pub fn window_process_identity(&self) -> Option<WindowProcessIdentity> {
+        self.shared.window_identity
+    }
+
     pub fn arm(&self) -> Result<(), VideoError> {
         if !self.shared.gate.has_observer() {
             self.request_stop();
@@ -367,6 +397,7 @@ pub fn prepare_wgc_capture(
         };
         let ticket = production_registry().reserve()?;
         let pin = native::WindowPin::read(*hwnd)?;
+        let window_identity = pin.identity();
         let (control, gate) = CaptureGate::new();
         let shared = Arc::new(Mailbox {
             latest: Mutex::new(None),
@@ -376,6 +407,7 @@ pub fn prepare_wgc_capture(
             signal: Mutex::new(false),
             done: (Mutex::new(None), Condvar::new()),
             prepared: (Mutex::new(None), Condvar::new()),
+            window_identity: Some(window_identity),
         });
         let owner_shared = shared.clone();
         let worker = std::thread::Builder::new()
@@ -428,7 +460,7 @@ mod native {
     };
     use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
     use windows::Graphics::SizeInt32;
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, HMODULE, HWND};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE, HWND};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::{Common::*, IDXGIDevice, DXGI_ERROR_WAS_STILL_DRAWING};
@@ -454,11 +486,21 @@ mod native {
             _ => failed(error),
         }
     }
+    struct ProcessHandle(HANDLE);
+    // Query-only kernel handles may move between threads; this single wrapper
+    // owns final CloseHandle and no COM interface is shared with the consumer.
+    unsafe impl Send for ProcessHandle {}
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
     pub(super) struct WindowPin {
         hwnd: isize,
         pid: u32,
         tid: u32,
         created: u64,
+        _process: ProcessHandle,
     }
     impl WindowPin {
         pub(super) fn read(value: u64) -> Result<Self, VideoError> {
@@ -473,25 +515,41 @@ mod native {
                 if pid == 0 || tid == 0 {
                     return Err(failed("window process unavailable"));
                 }
-                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                    .map_err(native_failure)?;
+                let process = ProcessHandle(
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                        .map_err(native_failure)?,
+                );
                 let (mut created, mut exited, mut kernel, mut user) = (
                     FILETIME::default(),
                     FILETIME::default(),
                     FILETIME::default(),
                     FILETIME::default(),
                 );
-                let times =
-                    GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
-                let _ = CloseHandle(process);
-                times.map_err(native_failure)?;
+                GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user)
+                    .map_err(native_failure)?;
+                // Join the process creation read with the same current window
+                // tuple. Never publish a pin assembled from different HWND owners.
+                let mut checked_pid = 0;
+                let checked_tid = GetWindowThreadProcessId(hwnd, Some(&mut checked_pid));
+                if !IsWindow(hwnd).as_bool() || checked_pid != pid || checked_tid != tid {
+                    return Err(failed("window identity changed during pinning"));
+                }
                 Ok(Self {
                     hwnd: value,
                     pid,
                     tid,
                     created: (u64::from(created.dwHighDateTime) << 32)
                         | u64::from(created.dwLowDateTime),
+                    _process: process,
                 })
+            }
+        }
+        pub(super) fn identity(&self) -> WindowProcessIdentity {
+            WindowProcessIdentity {
+                hwnd: self.hwnd as u64,
+                pid: self.pid,
+                tid: self.tid,
+                creation_time: self.created,
             }
         }
         fn validate(&self) -> bool {
@@ -1138,6 +1196,7 @@ mod policy_tests {
             signal: Mutex::new(false),
             done: (Mutex::new(None), Condvar::new()),
             prepared: (Mutex::new(Some(Ok(()))), Condvar::new()),
+            window_identity: None,
         });
         (control, shared)
     }

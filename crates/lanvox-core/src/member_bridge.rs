@@ -16,6 +16,7 @@ pub(crate) struct MemberSyncBridge {
     pub incoming: mpsc::Sender<AuthenticatedMemberUpdate>,
     /// Presence owns video authorization across media endpoint rebuilds.
     pub remote_video: Arc<Mutex<RemoteVideoRegistry>>,
+    pub remote_game_audio: Arc<Mutex<crate::game_audio::RemoteGameAudioPolicies>>,
 }
 
 /// The peer and fingerprint must come from TLS pin association. The generation

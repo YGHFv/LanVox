@@ -2213,6 +2213,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "windows 0.54.0",
 ]
 
 [[package]]

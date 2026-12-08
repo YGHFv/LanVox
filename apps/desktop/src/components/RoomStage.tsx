@@ -34,6 +34,7 @@ import {
 } from "../lib/lanvoxApi";
 import { useLanVoxStore, usePreference, type Preferences } from "../store/useLanVoxStore";
 import { VideoCanvas } from "./VideoCanvas";
+import { GameAudioPanel } from "./GameAudioPanel";
 import { openViewerWindow } from "../lib/viewerWindow";
 import { useViewerFullscreen } from "../lib/useViewerFullscreen";
 import { measuredRttLabel, recommendationLabel, selectedMediaLabel } from "../lib/mediaPath";
@@ -668,23 +669,10 @@ function ScreenStage() {
             onChange={(codec) => setPreferences({ codec: codec as Preferences["codec"] })}
           />
         </div>
-        <div className="toolbar-field toolbar-grow">
-          <span>进程内录（待接入）</span>
-          <Select
-            compact
-            ariaLabel="进程内录"
-            disabled
-            value={preferences.loopback}
-            options={[
-              { value: "process", label: "仅游戏进程" },
-              { value: "exclude", label: "排除 LanVox 防回声" },
-            ]}
-            onChange={(loopback) => setPreferences({ loopback: loopback as Preferences["loopback"] })}
-          />
-        </div>
       </div>
       {fullscreen && <div className="viewer-hint">双击画面切换全屏 · Esc 退出全屏</div>}
     </section>
+    <GameAudioPanel sharing={sharing} sourceId={selectedSource?.id ?? null} sourceGeneration={videoTelemetry.source_generation} shareBusy={shareBusy} />
     </>
   );
 }

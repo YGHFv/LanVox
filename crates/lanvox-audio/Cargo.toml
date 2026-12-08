@@ -8,6 +8,7 @@ license.workspace = true
 default = []
 # Bundled static libopus; CMake and the platform C/C++ toolchain are required.
 opus-voice = ["dep:opus", "dep:opusic-sys"]
+opus-game-audio = ["dep:opus", "dep:opusic-sys"]
 
 [dependencies]
 # No ASIO SDK or bindgen is required. Opus uses pre-generated native bindings.
@@ -20,6 +21,9 @@ nnnoiseless = { version = "0.5.2", default-features = false }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.54.0", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security", "Win32_System_Com", "Win32_System_Com_Marshal", "Win32_System_Com_StructuredStorage", "Win32_System_Performance", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Oboe's static C++ runtime can leave libc++abi symbols unresolved in the final

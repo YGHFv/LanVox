@@ -253,6 +253,7 @@ impl LanVoxEngine {
             if state.room_generation != Some(expected.0) {
                 return Err(CoreError::NotInRoom);
             }
+            state.retire_game_voice();
             if let Some(old) = state.voice_authority.current.take() {
                 old.gate.revoke();
             }
@@ -295,6 +296,9 @@ impl LanVoxEngine {
             .write()
             .unwrap_or_else(|poison| poison.into_inner());
         let revoked = lease.gate.revoke();
+        if state.voice_authority.matches(lease) {
+            state.retire_game_voice();
+        }
         if state.room_generation == Some(lease.generation.0)
             && state.voice_authority.matches(lease)
             && revoked
@@ -354,6 +358,9 @@ impl LanVoxEngine {
                 .state
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
+            if state.voice_authority.matches(lease) {
+                state.retire_game_voice();
+            }
             let was_revoked = lease.gate.is_revoked();
             lease.gate.revoke();
             if !was_revoked {

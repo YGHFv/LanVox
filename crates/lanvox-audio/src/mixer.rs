@@ -31,6 +31,16 @@ impl AudioMixer {
         &self,
         frames: impl IntoIterator<Item = (&'a str, &'a AudioFrame)>,
     ) -> AudioFrame {
+        let mut output = self.mix_unlimited(frames);
+        for sample in &mut output.samples {
+            *sample = soft_limit(*sample);
+        }
+        output
+    }
+    pub(crate) fn mix_unlimited<'a>(
+        &self,
+        frames: impl IntoIterator<Item = (&'a str, &'a AudioFrame)>,
+    ) -> AudioFrame {
         let mut output = AudioFrame::default();
         if self.deafened {
             return output;
@@ -42,9 +52,6 @@ impl AudioMixer {
                     *out += sample * gain;
                 }
             }
-        }
-        for sample in &mut output.samples {
-            *sample = soft_limit(*sample);
         }
         output
     }

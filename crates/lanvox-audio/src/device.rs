@@ -246,99 +246,114 @@ impl InputFramer {
 }
 
 struct OutputCursor {
-    frame: AudioFrame,
+    frame: crate::StereoAudioFrame,
     sources: Vec<AudioReceiveSource>,
+    game: Option<crate::GameAudioReceiveSource>,
+    revision: Option<u64>,
     cursor: usize,
     phase: f64,
-    a: f32,
-    b: f32,
+    a: [f32; 2],
+    b: [f32; 2],
     primed: bool,
 }
-
 impl Default for OutputCursor {
     fn default() -> Self {
         Self {
-            frame: AudioFrame::default(),
+            frame: crate::StereoAudioFrame::default(),
             sources: Vec::new(),
+            game: None,
+            revision: None,
             cursor: FRAME_SAMPLES,
             phase: 0.0,
-            a: 0.0,
-            b: 0.0,
+            a: [0.0; 2],
+            b: [0.0; 2],
             primed: false,
         }
     }
 }
-
 impl OutputCursor {
-    fn sources_live(&self) -> bool {
-        self.sources.iter().all(|source| !source.is_finished())
+    fn sources_live(&self, channels: &AudioChannels) -> bool {
+        !channels.controls().is_deafened()
+            && self
+                .revision
+                .is_none_or(|r| r == channels.controls().playback_revision())
+            && self.sources.iter().all(|s| !s.is_finished())
+            && self
+                .game
+                .as_ref()
+                .is_none_or(crate::GameAudioReceiveSource::is_current)
     }
-
-    /// Clear both the currently held PCM block and interpolation state. This
-    /// is required when a source retires after a block has left the bounded
-    /// playback queue but before all resampled output samples were consumed.
     fn clear(&mut self) {
-        self.frame = AudioFrame::default();
-        self.sources.clear();
-        self.cursor = FRAME_SAMPLES;
-        self.phase = 0.0;
-        self.a = 0.0;
-        self.b = 0.0;
-        self.primed = false;
+        *self = Self::default();
     }
-
-    fn source(&mut self, channels: &AudioChannels) -> f32 {
-        if !self.sources_live() {
+    fn source(&mut self, channels: &AudioChannels) -> [f32; 2] {
+        if !self.sources_live(channels) {
             self.clear();
-            return 0.0;
+            return [0.0; 2];
         }
         if self.cursor >= FRAME_SAMPLES {
-            let Some(guarded) = channels.try_playback_guarded() else {
-                return 0.0;
+            let Some(block) = channels.try_render_guarded() else {
+                return [0.0; 2];
             };
-            self.frame = guarded.frame;
-            self.sources = guarded.sources;
-            if !self.sources_live() {
-                self.clear();
-                return 0.0;
+            self.frame = block.frame;
+            // Interpolation a can still refer to the preceding block. Preserve
+            // its fences until clear; connection retirement bounds this union.
+            for source in block.sources {
+                if !self.sources.iter().any(|s| s.same(&source)) {
+                    self.sources.push(source);
+                }
             }
+            if let Some(game) = block.game {
+                if self
+                    .game
+                    .as_ref()
+                    .is_some_and(|old| !old.same_source(&game))
+                {
+                    self.clear();
+                    return [0.0; 2];
+                }
+                self.game = Some(game);
+            }
+            self.revision = Some(block.revision);
             self.cursor = 0;
         }
         let value = self.frame.samples[self.cursor];
         self.cursor += 1;
-        if self.sources_live() {
+        if self.sources_live(channels) {
             value
         } else {
             self.clear();
-            0.0
+            [0.0; 2]
         }
     }
-    fn next(&mut self, channels: &AudioChannels, step: f64) -> f32 {
-        if !self.sources_live() {
+    fn next(&mut self, channels: &AudioChannels, step: f64) -> [f32; 2] {
+        if !self.sources_live(channels) {
             self.clear();
-            return 0.0;
+            return [0.0; 2];
         }
         if !self.primed {
             self.a = self.source(channels);
             self.b = self.source(channels);
             self.primed = true;
         }
-        if !self.sources_live() {
+        if !self.sources_live(channels) {
             self.clear();
-            return 0.0;
+            return [0.0; 2];
         }
-        let value = self.a + self.phase as f32 * (self.b - self.a);
+        let value =
+            std::array::from_fn(|c| self.a[c] + self.phase as f32 * (self.b[c] - self.a[c]));
+        let revision = self.revision;
         self.phase += step;
         while self.phase >= 1.0 {
             self.phase -= 1.0;
             self.a = self.b;
             self.b = self.source(channels);
         }
-        if self.sources_live() {
+        if self.revision == revision && self.sources_live(channels) {
             value
         } else {
             self.clear();
-            0.0
+            [0.0; 2]
         }
     }
 }
@@ -406,7 +421,13 @@ where
                 }
                 for frame in data.chunks_exact_mut(count) {
                     let value = cursor.next(&channels, step);
-                    frame.fill(T::from_sample(value));
+                    if count == 1 {
+                        frame[0] = T::from_sample((value[0] + value[1]) * 0.5);
+                    } else {
+                        frame.fill(T::from_sample(0.0));
+                        frame[0] = T::from_sample(value[0]);
+                        frame[1] = T::from_sample(value[1]);
+                    }
                 }
             },
             move |error| errors.record_device_error(error.to_string()),
@@ -656,24 +677,26 @@ mod tests {
         let finished = Arc::new(AtomicBool::new(false));
         let source = AudioReceiveSource::new(finished.clone());
         let mut cursor = OutputCursor {
-            frame: AudioFrame {
-                samples: [0.75; FRAME_SAMPLES],
+            frame: crate::StereoAudioFrame {
+                samples: [[0.75; 2]; FRAME_SAMPLES],
             },
+            game: None,
+            revision: Some(channels.controls().playback_revision()),
             sources: vec![source],
             cursor: 0,
             phase: 0.25,
-            a: 0.75,
-            b: 0.75,
+            a: [0.75; 2],
+            b: [0.75; 2],
             primed: true,
         };
-        assert!(cursor.next(&channels, 1.0).abs() > 0.1);
+        assert!(cursor.next(&channels, 1.0)[0].abs() > 0.1);
         finished.store(true, Ordering::Release);
-        assert_eq!(cursor.next(&channels, 1.0), 0.0);
+        assert_eq!(cursor.next(&channels, 1.0), [0.0; 2]);
         assert!(cursor.sources.is_empty());
         assert_eq!(cursor.cursor, FRAME_SAMPLES);
         assert_eq!(cursor.phase, 0.0);
-        assert_eq!(cursor.a, 0.0);
-        assert_eq!(cursor.b, 0.0);
+        assert_eq!(cursor.a, [0.0; 2]);
+        assert_eq!(cursor.b, [0.0; 2]);
         assert!(!cursor.primed);
     }
 
@@ -682,14 +705,16 @@ mod tests {
         let finished = Arc::new(AtomicBool::new(false));
         let source = AudioReceiveSource::new(finished.clone());
         let mut cursor = OutputCursor {
-            frame: AudioFrame {
-                samples: [0.4; FRAME_SAMPLES],
+            frame: crate::StereoAudioFrame {
+                samples: [[0.4; 2]; FRAME_SAMPLES],
             },
+            game: None,
+            revision: None,
             sources: vec![source],
             cursor: 3,
             phase: 0.5,
-            a: 0.4,
-            b: 0.4,
+            a: [0.4; 2],
+            b: [0.4; 2],
             primed: true,
         };
         finished.store(true, Ordering::Release);
@@ -697,9 +722,45 @@ mod tests {
         // resampler even before a later active callback gets a chance to read.
         cursor.clear();
         assert!(cursor.sources.is_empty());
-        assert_eq!(cursor.frame.samples[0], 0.0);
+        assert_eq!(cursor.frame.samples[0], [0.0; 2]);
         assert_eq!(cursor.cursor, FRAME_SAMPLES);
         assert_eq!(cursor.phase, 0.0);
         assert!(!cursor.primed);
+    }
+    #[test]
+    fn stereo_cursor_retires_game_and_short_deafen_pulse_clears_interpolation() {
+        let host = LoopbackAudioHarness::new(AudioPipelineConfig::default()).unwrap();
+        let (writer, game) = crate::GameAudioReceiveSource::new(Arc::new(AtomicBool::new(false)));
+        let mut cursor = OutputCursor {
+            frame: crate::StereoAudioFrame {
+                samples: [[0.6, -0.2]; FRAME_SAMPLES],
+            },
+            sources: vec![],
+            game: Some(game),
+            revision: Some(host.controls.playback_revision()),
+            cursor: 1,
+            phase: 0.25,
+            a: [0.6, -0.2],
+            b: [0.6, -0.2],
+            primed: true,
+        };
+        assert_eq!(cursor.next(&host.channels, 1.0), [0.6, -0.2]);
+        host.controls
+            .set_audio_state(false, true, crate::NoiseSuppressionMode::Off);
+        host.controls
+            .set_audio_state(false, false, crate::NoiseSuppressionMode::Off);
+        assert_eq!(cursor.next(&host.channels, 1.0), [0.0; 2]);
+        assert!(!cursor.primed);
+        cursor.game = Some(crate::GameAudioReceiveSource::new(Arc::new(AtomicBool::new(false))).1);
+        cursor.revision = Some(host.controls.playback_revision());
+        cursor.frame.samples = [[0.4, 0.1]; FRAME_SAMPLES];
+        cursor.cursor = 0;
+        // An old source revocation cannot close this successor.
+        writer.revoke();
+        assert_eq!(cursor.next(&host.channels, 1.0), [0.4, 0.1]);
+        cursor.game.as_ref().unwrap().retire();
+        assert_eq!(cursor.next(&host.channels, 1.0), [0.0; 2]);
+        assert_eq!(cursor.a, [0.0; 2]);
+        assert_eq!(cursor.b, [0.0; 2]);
     }
 }

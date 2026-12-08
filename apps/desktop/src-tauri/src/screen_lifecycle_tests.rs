@@ -61,6 +61,8 @@ async fn network_mailbox_consumes_once_and_rejects_expired_or_replaced_leases() 
         engine: state.engine.clone(),
         lease: Mutex::new(lease.clone()),
         feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+        game: Mutex::default(),
+        keyframe_requested: Arc::new(AtomicBool::new(false)),
         source_authority: None,
         strict: Mutex::new(None),
     };
@@ -132,6 +134,8 @@ async fn poisoned_feedback_publication_still_revokes_its_stream_on_drop() {
         engine: state.engine.clone(),
         lease: Mutex::new(lease.clone()),
         feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+        game: Mutex::default(),
+        keyframe_requested: Arc::new(AtomicBool::new(false)),
         source_authority: None,
         strict: Mutex::new(None),
     });
@@ -547,6 +551,8 @@ async fn strict_publication_preserves_original_epoch_and_closes_current_exact_le
         engine: state.engine.clone(),
         lease: Mutex::new(state.engine.begin_local_stream().unwrap()),
         feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+        game: Mutex::default(),
+        keyframe_requested: Arc::new(AtomicBool::new(false)),
         source_authority: Some(source.clone()),
         strict: Mutex::new(Some(StrictPublicationState {
             epoch: None,

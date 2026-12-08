@@ -58,6 +58,10 @@ pub enum SignalingMessage {
         /// This capability is valid only when `opus_voice_v1` is also true.
         #[serde(default, skip_serializing_if = "is_false")]
         opus_voice_fec_v1: bool,
+        /// Stereo game audio is independent of microphone codec negotiation.
+        /// It requires authenticated v2 member state on this connection.
+        #[serde(default, skip_serializing_if = "is_false")]
+        game_audio_stereo_v1: bool,
     },
     MemberStateUpdate(PeerMemberState),
     /// Authenticated member-state envelope. Send only after this connection's
@@ -126,6 +130,7 @@ mod tests {
             member_state_v2: true,
             opus_voice_v1: true,
             opus_voice_fec_v1: true,
+            game_audio_stereo_v1: true,
         };
         let decoded: LegacySignalingMessage =
             ciborium::from_reader(encode(&hello).as_slice()).unwrap();
@@ -138,6 +143,7 @@ mod tests {
             member_state_v2: false,
             opus_voice_v1: false,
             opus_voice_fec_v1: false,
+            game_audio_stereo_v1: false,
         };
         let decoded: SignalingMessage = ciborium::from_reader(encode(&legacy).as_slice()).unwrap();
         assert_eq!(decoded, without_capability);
@@ -159,6 +165,7 @@ mod tests {
                 member_state_v2,
                 opus_voice_v1,
                 opus_voice_fec_v1,
+                game_audio_stereo_v1: member_state_v2,
             };
             let decoded: SignalingMessage =
                 ciborium::from_reader(encode(&hello).as_slice()).unwrap();

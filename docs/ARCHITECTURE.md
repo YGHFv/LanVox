@@ -6,6 +6,8 @@
 
 > 阶段 16 已接通 Windows 严格窗口 WGC 的 CPU 读回与软件 OpenH264 路径，显示器保持 DXGI/GDI 兼容路径；原 stamp、源撤权、尺寸换代与发送/重传 fence 的实际边界见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。本地源码门槛已完成，包括 Tauri 集成、两工作区严格 Clippy、前端生产回归与 Android ARM64 Rust check；新提交 CI 及真实窗口、音频设备和手机验收仍待执行。WARP smoke 未调用 StartCapture。下文 GPU 零拷贝、HDR 色调映射、硬编硬解及延迟预算仍为目标，不能由 WGC 接线或合成测试推定已实现。
 
+> 阶段 17 已接入 Windows 进程 loopback 与独立 stereo GameAudio，仍为 WIP。根全量 503 pass/6 ignored（Core 126、Audio 93、Video 104）、根严格 lint、前端 124 项及生产构建、Tauri 常规 75 pass/4 ignored、game-only/voice-only 组合已通过；原生 COM/FTM 与任务自有 include 捕获各 1 项通过。manager 到真实 QUIC peer 本机端到端 1 项通过，含 receiver stereo PCM、合成 160×90 视频解码、exact join 和 peer metadata false；不代表真实 WGC 或物理扬声器验收。Tauri strict、Android 链接、归档和普通源码推送仍待收口。音画共同 clock/统一调度单列后续阶段，当前未实现。完整证据和历史失败解释见 [GAME-AUDIO.md](GAME-AUDIO.md)。
+
 ## 一、 项目定位、核心指标与非目标
 
 ### 1.1 产品定位
@@ -24,7 +26,7 @@ LanVox 是一款面向 PC 游戏玩家的**去中心化 / 混合组网、超低�
 | **画质规格** | 1080p60（默认）/ 1440p60 / 4K60（可选） | 支持 AV1 / HEVC / H.264 硬件加速，支持 HDR→SDR 自动映射 |
 | **资源占用（游戏中）** | CPU < 3%，GPU 额外占用 < 5%，内存 < 150MB | 确保不影响高帧率竞技游戏（CS2/Valorant/Apex 等） |
 | **房间规模支持** | 2~5 人纯 Mesh；6~12 人自动 SuperNode；12~50 人 Docker SFU | 按人数与带宽状态自动切换媒体拓扑 |
-| **平台优先级** | **P0：Windows 10 / Windows 11**<br>P1：macOS (Apple Silicon) / Linux (Wayland/X11) | 能力分别检查：WGC HWND interop 最低 build 18362；规划中的进程 loopback 最低 build 20348，不能用 Windows 10 20H1 资格代替 |
+| **平台优先级** | **P0：Windows 10 / Windows 11**<br>P1：macOS (Apple Silicon) / Linux (Wayland/X11) | 能力分别检查：WGC HWND interop 最低 build 18362；阶段 17 WIP 的进程 loopback 专用 API 文档最低 build 20348，不能用 Windows 10 20H1 资格代替；实际激活与格式成功另行检查 |
 
 ### 1.3 明确的非目标（Non-Goals）
 - 不构建平台级中心化 SaaS 账号体系或强制云端登录（零服务器时完全依靠本地 Ed25519 身份密钥 + 邀请码；需要账户与常驻频道时，由玩家自行部署私有 Docker 容器托管，数据 100% 归玩家所有）。
@@ -188,11 +190,14 @@ Docker 房票必须由配置 v2 的 HTTP 服务先创建并预置。客户端本
 
 ### 5.4 游戏语音与系统进程内录管线（Audio Pipeline）
 1. **低延迟 I/O**：采用 Windows **WASAPI Event-Driven**（`IAudioClient3` 最小缓冲周期 2.67ms ~ 10ms）。
-2. **双模式进程内录（规划，最低 Windows build 20348）**：`ActivateAudioInterfaceAsync` 的进程 loopback 尚未接入，不能用 Windows 10 20H1/build 19041 作为该 API 的最低版本。以下两模式及其音频路由、回声效果均待实现和设备验证：
-   - **游戏进程专属模式（默认）**：`INCLUDE_TARGET_PROCESS_TREE`，仅采集目标游戏进程树音频。
-   - **排除自身进程模式**：`EXCLUDE_TARGET_PROCESS_TREE`，计划排除 LanVox 自身播放；不能据此承诺消除所有物理扬声器/麦克风回声，AEC 仍需独立实现。
+2. **双模式进程内录（阶段 17 WIP）**：已接入 Windows `ActivateAudioInterfaceAsync` 原生 owner、有界 stereo PCM、独立 Opus GameAudio、QUIC 与显式客户端授权代码；根全量和 Tauri 常规测试已有通过证据，完整 manager 闭环及剩余终门槛待收口，不能标记全阶段验收。默认关闭，每次由用户选择范围并开启，不持久化授权：
+   - **指定应用及子进程**：`INCLUDE_TARGET_PROCESS_TREE`，使用 native opaque selection 与固定进程句柄身份；不能以 JavaScript PID 构造许可。严格窗口需与实际 WGC 捕获身份精确绑定。
+   - **排除 LanVox 进程树**：`EXCLUDE_TARGET_PROCESS_TREE`，显式宽域选择，可能包含通知及其他应用；无默认 endpoint 捕获回退，不能承诺消除所有物理回声，AEC 仍需独立实现。
+   - 专用 API 文档最低 Windows build **20348**；通用函数正文另有 20438 表述差异，以实际激活结果作为运行时能力门槛。任务自有 L400/R800 音源的 include 捕获及 exact stop/join 已通过，不代表普通桌面或跨设备端到端已验。详见 [GAME-AUDIO.md](GAME-AUDIO.md)。
 3. **3A + DSP 链路**：48kHz/20ms 采集 → 高通滤波 → 当前配置的降噪 → AGC + 限幅器 → VAD/应用内 PTT → 按认证连接协商的 Opus 或 IMA-ADPCM（Opus 16~96kbps，默认 48kbps）。Opus in-band FEC 需连接双方协商：用已入队的下一包及其真实 LBRR 恢复缺失帧，无冗余时使用 PLC；原生 DTX 和 AEC 仍关闭。
 4. **接收端混音**：每路独立有界 Jitter Buffer → 对应连接的 Opus/IMA-ADPCM 解码与 PLC → 独立音量控制（0%~200%）→ 32-bit 浮点混音 + Soft-Clipper → 输出；连接 source 退休会清除队列和输出游标缓存。
+5. **独立伴音轨**：GameAudio stream 3 固定 stereo 48kHz/20ms，使用与人声独立的协商、包校验、jitter、解码和输出游标；body 26..1024B，25B 身份前缀绑定认证 member session 与精确 share generation，Opus 最多 999B。首有效 PCM 只确认本地采集 live，publication committed 与远端可听分别判断。首实际编码、新视频 IDR 与 `has_game_audio=true` 发布采用精确共享替换事务；停止、换源/resize、实际 voice 重建、离房或目标退出撤旧许可，不迁移授权。PTT/麦克风静音只控制人声，deafen 清全部本地输出但不撤/恢复伴音上行。接收显式选一路，伴音音量 0..200% 与 mute 独立于人声。Android codec 接收适配仍待链接与端到端验证，音画统一调度器尚未实现。
+   提交前取消仅移除匹配 source/fence 的 preparation，保留原 `has_game_audio=false` 视频；已提交后的停止才请求新 IDR 发布 false。取消与过期关闭绑定精确 transition/current lease，检查与关闭在同一 publication 锁事务内完成，不能影响后继共享；`can_retry` 同时要求实际清理/worker 结束、manager 未关闭及当前 publication ready。
 
 ---
 

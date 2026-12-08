@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,14 @@ use crossbeam_queue::ArrayQueue;
 use serde::{Deserialize, Serialize};
 
 use crate::dsp::{CaptureDsp, MicrophoneLevel};
+use crate::game_audio::{
+    EncodedGameAudioFrame, GameAudioOpusCodec, GameAudioReceiveSource, RemoteGameFrame,
+    StereoAudioFrame,
+};
+use crate::game_jitter::GameReceiver;
 use crate::jitter::{JitterBuffer, JitterOutput, JitterStats};
 use crate::mixer::AudioMixer;
+use crate::render::RenderBlock;
 use crate::{
     AudioDeviceSelection, AudioError, AudioFrame, AudioPipelineConfig, AudioTransmitGate,
     AudioTransmitStamp, CodecKind, DeviceAudioStream, EncodedAudioFrame, EncodedAudioVariants,
@@ -66,6 +72,9 @@ struct ControlState {
     agc_enabled: bool,
     dtx_enabled: bool,
     volumes: BTreeMap<String, u16>,
+    game_peer: Option<String>,
+    game_volumes: BTreeMap<String, u16>,
+    game_muted: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,7 +113,9 @@ pub struct AudioControls {
     operation: Option<AudioOperationGate>,
     transmit: Option<AudioTransmitGate>,
     transmit_lifetime: Option<Arc<AtomicBool>>,
+    voice_retirement: Option<crate::GameAudioSourceGate>,
     capture_revision: Arc<AtomicU64>,
+    playback_revision: Arc<AtomicU64>,
 }
 
 impl AudioControls {
@@ -118,6 +129,9 @@ impl AudioControls {
                 agc_enabled: config.agc_enabled,
                 dtx_enabled: config.dtx_enabled,
                 volumes: BTreeMap::new(),
+                game_peer: None,
+                game_volumes: BTreeMap::new(),
+                game_muted: BTreeMap::new(),
             })),
             telemetry: Arc::new(RwLock::new(AudioTelemetry::default())),
             muted: Arc::new(AtomicBool::new(false)),
@@ -125,7 +139,9 @@ impl AudioControls {
             operation: None,
             transmit: None,
             transmit_lifetime: None,
+            voice_retirement: None,
             capture_revision: Arc::new(AtomicU64::new(1)),
+            playback_revision: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -149,6 +165,7 @@ impl AudioControls {
     pub fn for_voice_instance(&self) -> Self {
         Self {
             transmit_lifetime: Some(Arc::new(AtomicBool::new(true))),
+            voice_retirement: Some(crate::GameAudioSourceGate::new()),
             ..self.clone()
         }
     }
@@ -160,6 +177,14 @@ impl AudioControls {
         if let Some(alive) = &self.transmit_lifetime {
             alive.store(false, Ordering::Release);
         }
+        if let Some(retirement) = &self.voice_retirement {
+            retirement.close();
+        }
+    }
+    pub fn install_voice_retirement_observer(&self, observer: Arc<dyn Fn() + Send + Sync>) -> bool {
+        self.voice_retirement
+            .as_ref()
+            .is_some_and(|gate| gate.install_observer(observer).is_ok())
     }
 
     pub(crate) fn capture_stamp(&self) -> Option<CaptureStamp> {
@@ -223,6 +248,9 @@ impl AudioControls {
 
     pub fn set_audio_state(&self, muted: bool, deafened: bool, suppression: NoiseSuppressionMode) {
         let mut state = self.state.write().unwrap();
+        if state.deafened != deafened {
+            self.invalidate_playback();
+        }
         if state.muted != muted || state.deafened != deafened {
             // Saturation permanently closes capture instead of wrapping ABA.
             let _ = self.capture_revision.fetch_update(
@@ -245,6 +273,67 @@ impl AudioControls {
             .volumes
             .insert(peer_id.to_owned(), volume_percent.min(200));
     }
+    pub(crate) fn playback_revision(&self) -> u64 {
+        self.playback_revision.load(Ordering::Acquire)
+    }
+    fn invalidate_playback(&self) {
+        let _ = self
+            .playback_revision
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_add(1))
+            });
+    }
+    pub fn select_game_audio_peer(&self, peer: Option<String>) {
+        let peer = peer.filter(|p| !p.is_empty() && p.len() <= 256);
+        let mut state = self.state.write().unwrap();
+        if state.game_peer != peer {
+            state.game_peer = peer;
+            self.invalidate_playback();
+        }
+    }
+    pub fn set_game_audio_volume(&self, peer: &str, percent: u16) {
+        if peer.is_empty() || peer.len() > 256 {
+            return;
+        }
+        let mut state = self.state.write().unwrap();
+        if state.game_volumes.contains_key(peer) || state.game_volumes.len() < MAX_PEERS {
+            state.game_volumes.insert(peer.to_owned(), percent.min(200));
+            self.invalidate_playback();
+        }
+    }
+    pub fn set_game_audio_muted(&self, peer: &str, muted: bool) {
+        if peer.is_empty() || peer.len() > 256 {
+            return;
+        }
+        let mut state = self.state.write().unwrap();
+        if state.game_muted.contains_key(peer) || state.game_muted.len() < MAX_PEERS {
+            state.game_muted.insert(peer.to_owned(), muted);
+            self.invalidate_playback();
+        }
+    }
+    pub fn game_audio_receiver_preferences(&self) -> (Option<String>, Vec<(String, u16, bool)>) {
+        let state = self.state.read().unwrap();
+        let mut peers: std::collections::BTreeSet<_> = state
+            .game_volumes
+            .keys()
+            .chain(state.game_muted.keys())
+            .cloned()
+            .collect();
+        if let Some(peer) = &state.game_peer {
+            peers.insert(peer.clone());
+        }
+        (
+            state.game_peer.clone(),
+            peers
+                .into_iter()
+                .map(|peer| {
+                    let volume = state.game_volumes.get(&peer).copied().unwrap_or(100);
+                    let muted = state.game_muted.get(&peer).copied().unwrap_or(false);
+                    (peer, volume, muted)
+                })
+                .collect(),
+        )
+    }
 
     pub fn set_input_gain(&self, gain_percent: u16) {
         self.state.write().unwrap().gain_percent = gain_percent.min(200);
@@ -264,6 +353,7 @@ impl AudioControls {
         self.telemetry.read().unwrap().clone()
     }
     pub fn record_device_error(&self, error: String) {
+        self.retire_transmit();
         let mut telemetry = self.telemetry.write().unwrap();
         // A native callback may outlive its stream's owner. Recheck after
         // acquiring the shared telemetry lock so it cannot mark a new operation
@@ -295,7 +385,7 @@ impl AudioReceiveSource {
     pub(crate) fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
-    fn same(&self, other: &Self) -> bool {
+    pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.finished, &other.finished)
     }
 }
@@ -308,18 +398,7 @@ fn same_source(a: &Option<AudioReceiveSource>, b: &Option<AudioReceiveSource>) -
     }
 }
 
-struct PlaybackFrame {
-    frame: AudioFrame,
-    sources: Vec<AudioReceiveSource>,
-}
-
-/// Playback block plus the connection identities that contributed to it.
-/// Device callbacks keep this fence through resampling; the public legacy
-/// `try_playback` intentionally projects only the PCM frame.
-pub(crate) struct GuardedPlayback {
-    pub(crate) frame: AudioFrame,
-    pub(crate) sources: Vec<AudioReceiveSource>,
-}
+type PlaybackFrame = RenderBlock;
 
 #[derive(Clone)]
 struct RemoteFrame {
@@ -378,10 +457,13 @@ pub struct AuthorizedEncodedAudio {
 pub struct AudioChannels {
     capture: Arc<ArrayQueue<CapturedAudio>>,
     playback: Arc<ArrayQueue<PlaybackFrame>>,
+    game_incoming: Arc<ArrayQueue<RemoteGameFrame>>,
     encoded: Arc<ArrayQueue<AuthorizedEncodedAudio>>,
     incoming: Arc<ArrayQueue<Incoming>>,
     controls: AudioControls,
     opus_available: bool,
+    game_available: bool,
+    game_counters: Arc<Mutex<BTreeMap<String, Arc<crate::game_audio::GameCounters>>>>,
 }
 
 impl AudioChannels {
@@ -389,10 +471,13 @@ impl AudioChannels {
         Self {
             capture: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
             playback: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
+            game_incoming: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
             encoded: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
             incoming: Arc::new(ArrayQueue::new(MAX_PEERS * QUEUE_FRAMES)),
             controls,
             opus_available,
+            game_available: GameAudioOpusCodec::new(128).is_ok(),
+            game_counters: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -407,27 +492,96 @@ impl AudioChannels {
         }
     }
     pub fn try_playback(&self) -> Option<AudioFrame> {
-        self.try_playback_guarded().map(|guarded| guarded.frame)
+        self.pop_render_guarded(false).map(|block| block.voice)
     }
-
-    pub(crate) fn try_playback_guarded(&self) -> Option<GuardedPlayback> {
+    /// Single consumer of the same final queue as legacy try_playback.
+    pub fn try_render(&self) -> Option<StereoAudioFrame> {
+        self.try_render_guarded().map(|b| b.frame)
+    }
+    pub(crate) fn try_render_guarded(&self) -> Option<RenderBlock> {
+        self.pop_render_guarded(true)
+    }
+    fn pop_render_guarded(&self, count_render: bool) -> Option<RenderBlock> {
         if self.controls.is_deafened() {
             while self.playback.pop().is_some() {}
             return None;
         }
-        // At most six queued blocks: a retired contribution invalidates its
-        // whole mixed block, rather than playing any old connection's samples.
         for _ in 0..QUEUE_FRAMES {
-            let frame = self.playback.pop()?;
-            if !self.controls.is_deafened() && frame.sources.iter().all(|s| !s.is_finished()) {
-                return Some(GuardedPlayback {
-                    frame: frame.frame,
-                    sources: frame.sources,
-                });
+            let b = self.playback.pop()?;
+            if !self.controls.is_deafened() && b.is_current(self.controls.playback_revision()) {
+                if count_render {
+                    b.record_consumed();
+                }
+                return Some(b);
             }
         }
         None
     }
+    pub fn game_audio_available(&self) -> bool {
+        self.game_available
+    }
+    pub fn game_audio_peer_stats(&self) -> Vec<crate::game_audio::GameAudioPeerStats> {
+        self.game_counters
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(peer, c)| crate::game_audio::GameAudioPeerStats {
+                peer_id: peer.clone(),
+                received_packets: c.received.load(Ordering::Relaxed),
+                decoded_frames: c.decoded.load(Ordering::Relaxed),
+                rendered_frames: c.rendered.load(Ordering::Relaxed),
+            })
+            .collect()
+    }
+    pub fn push_game_remote_from(
+        &self,
+        peer: &str,
+        frame: EncodedGameAudioFrame,
+        arrival: Instant,
+        source: &GameAudioReceiveSource,
+    ) -> bool {
+        if !self.game_available
+            || self.controls.is_deafened()
+            || !self.controls.media_permitted()
+            || !source.is_current()
+            || peer.is_empty()
+            || peer.len() > 256
+            || frame.sequence != frame.frame_id as u16
+            || GameAudioOpusCodec::validate_payload(&frame.payload).is_err()
+        {
+            return false;
+        }
+        let state = self.controls.state.read().unwrap();
+        if state.game_peer.as_deref() != Some(peer) {
+            return false;
+        }
+        let counter = {
+            let mut counters = self.game_counters.lock().unwrap_or_else(|p| p.into_inner());
+            if !counters.contains_key(peer) && counters.len() >= MAX_PEERS {
+                return false;
+            }
+            counters.entry(peer.to_owned()).or_default().clone()
+        };
+        let accepted = self
+            .game_incoming
+            .push(RemoteGameFrame {
+                peer: peer.to_owned(),
+                frame,
+                arrival,
+                source: source.clone(),
+                revision: self.controls.playback_revision(),
+                counters: counter.clone(),
+            })
+            .is_ok();
+        if accepted {
+            counter.received.fetch_add(1, Ordering::Relaxed);
+        }
+        accepted
+    }
+    pub fn remove_game_remote_from(&self, _peer: &str, source: &GameAudioReceiveSource) {
+        source.retire();
+    }
+
     pub fn try_encoded(&self) -> Option<EncodedAudioFrame> {
         self.try_encoded_variants().map(|frame| frame.legacy)
     }
@@ -550,6 +704,8 @@ pub struct AudioProcessor {
     encoder_config: AudioPipelineConfig,
     peers: BTreeMap<String, PeerDecoder>,
     mixer: AudioMixer,
+    game_receiver: Option<GameReceiver>,
+    render_revision: u64,
     sequence: u16,
     timestamp: u32,
     encoded_frames: u64,
@@ -582,6 +738,8 @@ impl AudioProcessor {
             encoder_config: config.clone(),
             peers: BTreeMap::new(),
             mixer: AudioMixer::default(),
+            game_receiver: None,
+            render_revision: 0,
             sequence: 0,
             timestamp: 0,
             encoded_frames: 0,
@@ -602,13 +760,22 @@ impl AudioProcessor {
             while self.channels.encoded.pop().is_some() {}
             while self.channels.incoming.pop().is_some() {}
             self.peers.clear();
+            self.game_receiver = None;
+            while self.channels.game_incoming.pop().is_some() {}
             self.mixer = AudioMixer::default();
             let mut meter = self.controls.telemetry.write().unwrap();
             meter.microphone = MicrophoneLevel::default();
             meter.peers.clear();
             return;
         }
-        let state = self.controls.state.read().unwrap().clone();
+        let (state, render_revision) = {
+            let state = self.controls.state.read().unwrap();
+            (state.clone(), self.controls.playback_revision())
+        };
+        if self.render_revision != render_revision {
+            self.render_revision = render_revision;
+            self.game_receiver = None;
+        }
         let mut microphone = None;
         // Device callbacks/timers can deliver two blocks together. Keep that
         // small burst for the next tick instead of dropping every other block.
@@ -873,15 +1040,102 @@ impl AudioProcessor {
                 },
             );
         }
-        let mixed = self
+        let raw_mixed = self
             .mixer
-            .mix(frames.iter().map(|(id, frame)| (*id, frame)));
+            .mix_unlimited(frames.iter().map(|(id, frame)| (*id, frame)));
+        let mixed = AudioFrame {
+            samples: std::array::from_fn(|n| crate::dsp::soft_limit(raw_mixed.samples[n])),
+        };
         if !self.controls.media_permitted() {
             return;
         }
+        if self
+            .game_receiver
+            .as_ref()
+            .is_some_and(|r| !r.is_current() || state.game_peer.as_deref() != Some(r.peer()))
+        {
+            self.game_receiver = None;
+        }
+        for _ in 0..QUEUE_FRAMES {
+            let Some(remote) = self.channels.game_incoming.pop() else {
+                break;
+            };
+            if remote.revision != render_revision
+                || !remote.source.is_current()
+                || state.deafened
+                || state.game_peer.as_deref() != Some(&remote.peer)
+            {
+                continue;
+            }
+            if self
+                .game_receiver
+                .as_ref()
+                .is_some_and(|r| !r.matches(&remote.peer, &remote.source) && r.is_current())
+            {
+                continue;
+            }
+            if self
+                .game_receiver
+                .as_ref()
+                .is_none_or(|r| !r.matches(&remote.peer, &remote.source))
+            {
+                self.game_receiver = GameReceiver::new(&remote);
+            }
+            if let Some(receiver) = &mut self.game_receiver {
+                receiver.push(remote.frame, remote.arrival);
+            }
+        }
+        let mut stereo = StereoAudioFrame {
+            samples: std::array::from_fn(|n| [raw_mixed.samples[n]; 2]),
+        };
+        let mut game_source = None;
+        let mut game_counter = None;
+        if let Some(receiver) = &mut self.game_receiver {
+            if let Some(game) = receiver.pop(now) {
+                let gain = if state
+                    .game_muted
+                    .get(receiver.peer())
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    0.0
+                } else {
+                    f32::from(
+                        state
+                            .game_volumes
+                            .get(receiver.peer())
+                            .copied()
+                            .unwrap_or(100),
+                    ) / 100.0
+                };
+                for (out, pair) in stereo.samples.iter_mut().zip(game.samples) {
+                    for c in 0..2 {
+                        out[c] += if pair[c].is_finite() {
+                            pair[c] * gain
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                game_source = Some(receiver.source());
+                game_counter = Some(receiver.counters());
+            }
+        }
+        for pair in &mut stereo.samples {
+            for sample in pair {
+                *sample = crate::dsp::soft_limit(*sample);
+            }
+        }
+        if state.deafened {
+            stereo = StereoAudioFrame::default();
+        }
         self.channels.playback.force_push(PlaybackFrame {
-            frame: mixed,
+            frame: stereo,
+            voice: mixed,
             sources,
+            game: game_source,
+            revision: render_revision,
+            counter: game_counter,
         });
         let mut meter = self.controls.telemetry.write().unwrap();
         // No input callback => clear stale speaking/meter state.
@@ -1008,6 +1262,7 @@ impl AudioRuntime {
         // Joining the old owner also waits out callbacks before the new pair can
         // consume the same queues. No overlapping playback/capture consumers.
         drop(self.devices.take());
+        self.channels.controls.invalidate_playback();
         self.channels
             .controls
             .telemetry
@@ -1023,6 +1278,7 @@ impl AudioRuntime {
     }
 
     pub fn stop(&mut self) {
+        self.channels.controls.invalidate_playback();
         drop(self.devices.take());
         self.active_selection = None;
         self.stopped.store(true, Ordering::Release);
@@ -1779,3 +2035,7 @@ mod tests {
         assert!(LoopbackAudioHarness::new(config).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "game_pipeline_tests.rs"]
+mod game_pipeline_tests;

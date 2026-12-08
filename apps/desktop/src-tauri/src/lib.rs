@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
 mod credential_vault;
+mod game_audio_client;
+#[cfg(test)]
+mod game_publication_tests;
 mod global_ptt;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
@@ -362,6 +365,46 @@ struct StreamPublication {
     source_authority: Option<Arc<MediaSendAuthority>>,
     // Always acquire lease before strict state. No authority commit lock is held here.
     strict: Mutex<Option<StrictPublicationState>>,
+    game: Mutex<PublicationGameState>,
+    keyframe_requested: Arc<AtomicBool>,
+}
+
+struct GameActivation {
+    preparation: lanvox_core::GameAudioPreparation,
+    source: lanvox_audio::GameAudioSourceGate,
+    fence: MediaSendFence,
+    first: lanvox_audio::AuthorizedGameAudio,
+    reply: tokio::sync::oneshot::Sender<Result<lanvox_core::LocalGameAudioLease, String>>,
+}
+
+#[derive(Default)]
+struct PublicationGameState {
+    pending: Option<GameActivation>,
+    active: Option<lanvox_core::LocalGameAudioLease>,
+    stopping: bool,
+    deadline: Option<Instant>,
+    monitor_metadata: Option<StreamMetadata>,
+}
+
+impl PublicationGameState {
+    fn discard_retired_pending(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.source.is_current() || !pending.fence.is_current())
+        {
+            if let Some(pending) = self.pending.take() {
+                pending.fence.retire();
+                pending.source.close();
+                let _ = pending
+                    .reply
+                    .send(Err("game audio preparation canceled".into()));
+            }
+            if self.active.is_none() && !self.stopping {
+                self.deadline = None;
+            }
+        }
+    }
 }
 
 struct QueuedVideoFeedback {
@@ -376,12 +419,309 @@ struct NetworkFeedbackMailbox {
 }
 
 impl StreamPublication {
+    fn game_authority(&self) -> Option<MediaSendAuthority> {
+        if let Some(source) = &self.source_authority {
+            source.child().ok()
+        } else {
+            MediaSendAuthority::new().child().ok()
+        }
+    }
+
+    fn game_audio_preparation_ready(&self) -> bool {
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        game.discard_retired_pending();
+        game.pending.is_none() && game.active.is_none() && !game.stopping
+    }
+
+    fn prepare_game_audio(
+        &self,
+        expected: &LocalStreamLease,
+        expected_voice_operation: &str,
+        source: lanvox_audio::GameAudioSourceGate,
+        fence: MediaSendFence,
+    ) -> Option<lanvox_core::GameAudioPreparation> {
+        let lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        if *lease != *expected {
+            return None;
+        }
+        self.engine
+            .prepare_game_audio(&lease, source, fence, expected_voice_operation)
+    }
+
+    fn queue_game_audio_activation(
+        &self,
+        preparation: lanvox_core::GameAudioPreparation,
+        source: lanvox_audio::GameAudioSourceGate,
+        fence: MediaSendFence,
+        first: lanvox_audio::AuthorizedGameAudio,
+    ) -> tokio::sync::oneshot::Receiver<Result<lanvox_core::LocalGameAudioLease, String>> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        game.discard_retired_pending();
+        if game.pending.is_some()
+            || game.active.is_some()
+            || !first.is_current()
+            || !self.engine.game_audio_preparation_is_current(&preparation)
+        {
+            fence.retire();
+            source.close();
+            let _ = reply.send(Err("game audio preparation expired".into()));
+        } else {
+            game.pending = Some(GameActivation {
+                preparation,
+                source,
+                fence,
+                first,
+                reply,
+            });
+            game.deadline = Some(Instant::now() + Duration::from_secs(3));
+            self.keyframe_requested.store(true, Ordering::Release);
+        }
+        receiver
+    }
+
+    fn cancel_game_audio_preparation(
+        &self,
+        source: &lanvox_audio::GameAudioSourceGate,
+        fence: &MediaSendFence,
+    ) {
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        if game.pending.as_ref().is_some_and(|pending| {
+            pending.source.same_source(source) && pending.fence.same_authority(fence)
+        }) {
+            if let Some(pending) = game.pending.take() {
+                pending.fence.retire();
+                pending.source.close();
+                let _ = pending
+                    .reply
+                    .send(Err("game audio preparation canceled".into()));
+            }
+            if game.active.is_none() && !game.stopping {
+                game.deadline = None;
+            }
+        }
+    }
+
+    fn retire_game_audio(&self, lease: &lanvox_core::LocalGameAudioLease) {
+        lease.retire();
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        if game
+            .active
+            .as_ref()
+            .is_some_and(|current| current.share_generation() == lease.share_generation())
+        {
+            game.stopping = true;
+            game.deadline = Some(Instant::now() + Duration::from_secs(3));
+            self.keyframe_requested.store(true, Ordering::Release);
+        }
+    }
+
+    fn expire_game_audio_transition(&self) -> bool {
+        let lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        game.discard_retired_pending();
+        if game
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.is_current())
+            && !game.stopping
+        {
+            game.stopping = true;
+            game.deadline = Some(Instant::now() + Duration::from_secs(3));
+            self.keyframe_requested.store(true, Ordering::Release);
+        }
+        if game
+            .deadline
+            .is_none_or(|deadline| Instant::now() < deadline)
+        {
+            return false;
+        }
+        // Commit expiry against the current exact share while cancellation and
+        // preparation still cannot change the transition we just inspected.
+        self.engine.stop_local_stream_fail_closed(&lease);
+        true
+    }
+
+    fn admit_game_frame(&self, frame: &mut OutboundVideoFrame) -> Option<LocalStreamLease> {
+        let mut lease = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        let mut strict = self.strict.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.engine.is_local_stream_current(&lease) {
+            return None;
+        }
+        game.discard_retired_pending();
+        // Reject retired capture work before it can retire a newer audio source.
+        if let Some(root) = &self.source_authority {
+            if !root.fence().is_current()
+                || !frame
+                    .capture_stamp
+                    .as_ref()
+                    .is_some_and(CaptureStamp::is_current)
+                || strict.as_ref().is_none_or(|state| state.terminal)
+            {
+                return None;
+            }
+        }
+        let previous = strict
+            .as_ref()
+            .and_then(|state| state.metadata.as_ref())
+            .or(game.monitor_metadata.as_ref());
+        let metadata_changed = previous.is_some_and(|previous| {
+            let mut next = frame.metadata.clone();
+            next.has_game_audio = previous.has_game_audio;
+            previous != &next
+        });
+        if metadata_changed && (game.active.is_some() || game.pending.is_some()) {
+            if let Some(pending) = game.pending.take() {
+                pending.fence.retire();
+                pending.source.close();
+                let _ = pending.reply.send(Err("video metadata changed".into()));
+            }
+            if let Some(active) = &game.active {
+                active.retire();
+            }
+            if !game.stopping {
+                game.deadline = Some(Instant::now() + Duration::from_secs(3));
+            }
+            game.stopping = true;
+        }
+        if game
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.is_current())
+        {
+            if !game.stopping {
+                game.deadline = Some(Instant::now() + Duration::from_secs(3));
+            }
+            game.stopping = true;
+        }
+        if game.pending.is_some() || game.stopping {
+            if !frame.keyframe {
+                self.keyframe_requested.store(true, Ordering::Release);
+                return None;
+            }
+            let video = match &self.source_authority {
+                Some(root) => {
+                    if !frame
+                        .capture_stamp
+                        .as_ref()
+                        .is_some_and(CaptureStamp::is_current)
+                        || strict.as_ref().is_none_or(|state| {
+                            state.terminal || state.epoch.as_ref() != frame.capture_stamp.as_ref()
+                        })
+                    {
+                        return None;
+                    }
+                    Some(root.child().ok()?)
+                }
+                None => None,
+            };
+            if let Some(pending) = game.pending.take() {
+                frame.metadata.has_game_audio = true;
+                let result = self.engine.replace_stream_with_game_audio_ready(
+                    &pending.preparation,
+                    video.as_ref().map(MediaSendAuthority::fence),
+                    pending.source.clone(),
+                    pending.fence.clone(),
+                    frame.metadata.clone(),
+                    frame.first_frame_id,
+                    &pending.first,
+                );
+                if let Some((next, active)) = result {
+                    *lease = next;
+                    game.active = Some(active.clone());
+                    game.stopping = false;
+                    if pending.reply.send(Ok(active.clone())).is_err() {
+                        active.retire();
+                        game.stopping = true;
+                    }
+                } else {
+                    pending.source.close();
+                    pending.fence.retire();
+                    let _ = pending
+                        .reply
+                        .send(Err("game audio publication expired".into()));
+                    self.engine.stop_local_stream_fail_closed(&lease);
+                    return None;
+                }
+            } else {
+                frame.metadata.has_game_audio = false;
+                let next = match &video {
+                    Some(video) => self
+                        .engine
+                        .replace_local_stream_guarded(&lease, video.fence()),
+                    None => self.engine.replace_local_stream(&lease),
+                }?;
+                *lease = next;
+                if !self.engine.publish_local_stream(
+                    &lease,
+                    frame.metadata.clone(),
+                    frame.first_frame_id,
+                ) {
+                    self.engine.stop_local_stream_fail_closed(&lease);
+                    return None;
+                }
+                game.active.take();
+                game.stopping = false;
+            }
+            if let Some(state) = strict.as_mut() {
+                state.child = video;
+                state.epoch = frame.capture_stamp.clone();
+                state.metadata = Some(frame.metadata.clone());
+            } else {
+                game.monitor_metadata = Some(frame.metadata.clone());
+            }
+            if !game.stopping {
+                game.deadline = None;
+            }
+            *self.feedback.lock().unwrap_or_else(|e| e.into_inner()) =
+                NetworkFeedbackMailbox::default();
+            return Some(lease.clone());
+        }
+        frame.metadata.has_game_audio = game.active.is_some();
+        if self.source_authority.is_none() {
+            if game.monitor_metadata.as_ref() != Some(&frame.metadata) {
+                if !frame.keyframe {
+                    self.keyframe_requested.store(true, Ordering::Release);
+                    return None;
+                }
+                if game.monitor_metadata.is_some() {
+                    *lease = self.engine.replace_local_stream(&lease)?;
+                }
+                if !self.engine.publish_local_stream(
+                    &lease,
+                    frame.metadata.clone(),
+                    frame.first_frame_id,
+                ) {
+                    self.engine.stop_local_stream_fail_closed(&lease);
+                    return None;
+                }
+                game.monitor_metadata = Some(frame.metadata.clone());
+            }
+            return Some(lease.clone());
+        }
+        drop(game);
+        drop(strict);
+        drop(lease);
+        self.admit_strict_frame(frame)
+    }
+
     fn stop(&self) {
         if let Some(source) = &self.source_authority {
             source.revoke();
         }
         let lease = self.lease.lock().unwrap_or_else(|error| error.into_inner());
         self.engine.stop_local_stream_fail_closed(&lease);
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = game.pending.take() {
+            pending.fence.retire();
+            pending.source.close();
+            let _ = pending.reply.send(Err("share stopped".into()));
+        }
+        if let Some(active) = game.active.take() {
+            active.retire();
+        }
+        drop(game);
         if let Some(strict) = self
             .strict
             .lock()
@@ -408,6 +748,18 @@ impl StreamPublication {
             child.revoke();
         }
         self.engine.suspend_local_stream_for_resize(&lease);
+        let mut game = self.game.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = game.pending.take() {
+            pending.fence.retire();
+            pending.source.close();
+            let _ = pending.reply.send(Err("capture epoch retired".into()));
+        }
+        if let Some(active) = game.active.take() {
+            active.retire();
+        }
+        game.stopping = false;
+        game.deadline = None;
+        drop(game);
         state.metadata = None;
         *self.feedback.lock().unwrap_or_else(|e| e.into_inner()) =
             NetworkFeedbackMailbox::default();
@@ -470,6 +822,7 @@ impl StreamPublication {
             .frame_timeline()
     }
 
+    #[cfg(test)]
     fn publish(&self, metadata: StreamMetadata, first_frame_id: u32, replace: bool) -> bool {
         let mut lease = self.lease.lock().unwrap_or_else(|error| error.into_inner());
         if !self.engine.is_local_stream_current(&lease) {
@@ -487,17 +840,6 @@ impl StreamPublication {
         }
         self.engine
             .publish_local_stream(&lease, metadata, first_frame_id)
-    }
-
-    async fn send(&self, packets: Vec<VideoPacket>) -> usize {
-        let lease = self
-            .lease
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        self.engine
-            .send_video_packets_for_stream(&lease, packets)
-            .await
     }
 
     async fn sample_feedback(&self) {
@@ -587,6 +929,7 @@ impl VideoPacketForwarder {
     ) -> Option<Self> {
         // Synchronous embedders/tests still get local capture without a runtime.
         let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
         let publication = engine.begin_local_stream().map(|lease| {
             Arc::new(StreamPublication {
                 engine: engine.clone(),
@@ -599,16 +942,16 @@ impl VideoPacketForwarder {
                     terminal: false,
                 })),
                 source_authority: source,
+                game: Mutex::default(),
+                keyframe_requested: keyframe_requested.clone(),
             })
         });
         let (sender, mut receiver) =
             tokio::sync::mpsc::channel::<OutboundVideoFrame>(VIDEO_FORWARD_QUEUE_CAPACITY);
-        let keyframe_requested = Arc::new(AtomicBool::new(false));
         let request = Arc::clone(&keyframe_requested);
         let worker_publication = publication.clone();
         let worker = runtime.spawn(async move {
             let _stop = StopStreamOnDrop(worker_publication.clone());
-            let mut published = None::<StreamMetadata>;
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             let mut last_recovery = None::<Instant>;
             let mut last_feedback = None::<Instant>;
@@ -616,29 +959,25 @@ impl VideoPacketForwarder {
                 tokio::select! {
                     _ = tick.tick() => {
                         if worker_publication.as_ref().is_some_and(|publication| !publication.is_current()) { break }
-                        if engine.take_video_keyframe_request().await { request.store(true, Ordering::Relaxed); }
+                        if let Some(publication) = &worker_publication {
+                            if publication.expire_game_audio_transition() { publication.stop(); break; }
+                        }
+                        if tokio::time::timeout(Duration::from_millis(100), engine.take_video_keyframe_request()).await.unwrap_or(false) { request.store(true, Ordering::Relaxed); }
                         if last_feedback.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
-                            if let Some(publication) = &worker_publication { publication.sample_feedback().await; }
+                            if let Some(publication) = &worker_publication {
+                                let _ = tokio::time::timeout(Duration::from_millis(100), publication.sample_feedback()).await;
+                            }
                             last_feedback = Some(Instant::now());
                         }
                     }
                     frame = receiver.recv() => {
-                        let Some(frame) = frame else { break };
+                        let Some(mut frame) = frame else { break };
                         let deliveries = if let Some(publication) = &worker_publication {
                             if !publication.is_current() { break }
-                            if publication.source_authority.is_some() {
-                                let Some(permit) = publication.admit_strict_frame(&frame) else {
+                                let Some(permit) = publication.admit_game_frame(&mut frame) else {
                                     request.store(true, Ordering::Relaxed); continue;
                                 };
-                                publication.engine.send_video_packets_for_stream(&permit, frame.packets).await
-                            } else {
-                              if published.as_ref() != Some(&frame.metadata) {
-                                if !frame.keyframe { request.store(true, Ordering::Relaxed); continue }
-                                if !publication.publish(frame.metadata.clone(), frame.first_frame_id, published.is_some()) { break }
-                                published = Some(frame.metadata);
-                            }
-                            publication.send(frame.packets).await
-                            }
+                                tokio::time::timeout(Duration::from_millis(100), publication.engine.send_video_packets_for_stream(&permit, frame.packets)).await.unwrap_or(0)
                         } else { 0 };
                         if deliveries == 0
                             && last_recovery.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
@@ -952,6 +1291,8 @@ impl Drop for ScreenShareSession {
 
 #[derive(Default)]
 struct ScreenShareManager {
+    descriptor_source: Option<CaptureSourceDescriptor>,
+    descriptor_process: Option<lanvox_audio::LoopbackSelection>,
     session: Option<ScreenShareSession>,
     frame_timeline: FrameTimeline,
     owner: Option<lanvox_video::WgcCaptureOwner>,
@@ -1042,10 +1383,13 @@ impl ScreenShareManager {
         pipeline.start();
         let (session, telemetry) = ScreenShareSession::start(pipeline, forwarder)?;
         self.session = Some(session);
+        self.descriptor_source = Some(descriptor.clone());
         Ok(telemetry)
     }
 
     fn stop(&mut self) -> VideoTelemetry {
+        self.descriptor_source = None;
+        self.descriptor_process = None;
         if let Some(source) = &self.source_authority {
             source.revoke();
         }
@@ -1098,6 +1442,7 @@ impl ScreenShareManager {
 struct AppState {
     engine: Arc<LanVoxEngine>,
     ptt: Arc<global_ptt::GlobalPttManager>,
+    game_audio: Arc<game_audio_client::GameAudioManager>,
     screen_share: Arc<Mutex<ScreenShareManager>>,
     #[cfg(windows)]
     native_viewer: Arc<native_viewer::NativeViewerManager>,
@@ -1109,10 +1454,14 @@ impl Default for AppState {
     fn default() -> Self {
         let engine = Arc::new(LanVoxEngine::default());
         engine.initialize_ptt_closed();
+        let screen_share = Arc::default();
+        let game_audio =
+            game_audio_client::GameAudioManager::new(engine.clone(), Arc::clone(&screen_share));
         Self {
             ptt: global_ptt::GlobalPttManager::new(Arc::clone(&engine)),
+            game_audio,
             engine,
-            screen_share: Arc::default(),
+            screen_share,
             #[cfg(windows)]
             native_viewer: Arc::default(),
             #[cfg(target_os = "android")]
@@ -1211,6 +1560,7 @@ impl AppState {
     ) -> Result<VideoTelemetry, String> {
         // Serialize the whole replacement, including lookup/capturer failures,
         // so concurrent starts cannot leave an older worker running.
+        self.game_audio.revoke();
         let mut manager = self.screen_share.lock().unwrap_or_else(|e| e.into_inner());
         manager.stop();
         if manager.owner.is_some() {
@@ -1235,6 +1585,17 @@ impl AppState {
                 },
             )
             .map_err(|e| e.to_string())?;
+            // Bind audio to the identity retained by this actual WGC owner,
+            // rather than independently resolving a possibly reused HWND.
+            let process_pin = owner.window_process_identity().and_then(|identity| {
+                lanvox_audio::LoopbackSelection::from_window_matching(
+                    identity.hwnd(),
+                    identity.process_id(),
+                    identity.thread_id(),
+                    identity.creation_time(),
+                )
+                .ok()
+            });
             let slot = proxy.slot_handle();
             let source = Arc::new(MediaSendAuthority::new());
             let forwarder = VideoPacketForwarder::start_for_source(
@@ -1275,6 +1636,7 @@ impl AppState {
                 manager.stop();
                 return Err(error.to_string());
             }
+            manager.descriptor_process = process_pin;
             return Ok(manager.telemetry());
         }
         let capturer = WindowsFrameCapturer::new(
@@ -1292,6 +1654,7 @@ impl AppState {
     }
 
     fn stop_screen_share(&self) -> VideoTelemetry {
+        self.game_audio.revoke();
         self.screen_share
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1324,6 +1687,7 @@ impl AppState {
         input_device_id: Option<String>,
         output_device_id: Option<String>,
     ) {
+        self.game_audio.revoke();
         self.engine.select_audio_devices(
             normalize_audio_device_id(input_device_id),
             normalize_audio_device_id(output_device_id),
@@ -1352,6 +1716,7 @@ async fn create_room(
     bootstrap_peers: Vec<String>,
     sfu_addr: Option<String>,
 ) -> Result<RoomSnapshotDto, String> {
+    state.game_audio.revoke();
     #[cfg(target_os = "android")]
     let _transition = state
         .mobile_voice
@@ -1374,6 +1739,7 @@ async fn join_room(
     display_name: String,
     extra_bootstrap_peers: Option<Vec<String>>,
 ) -> Result<RoomSnapshotDto, String> {
+    state.game_audio.revoke();
     #[cfg(target_os = "android")]
     let _transition = state
         .mobile_voice
@@ -1468,6 +1834,7 @@ async fn start_room_voice(
     _app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.game_audio.revoke();
     #[cfg(target_os = "android")]
     {
         let generation = state.engine.room_generation().ok_or("voice_not_in_room")?;
@@ -1798,6 +2165,17 @@ pub fn run() {
     // until the first validated configuration arrives, including during startup.
     engine.initialize_ptt_closed();
     let ptt = global_ptt::GlobalPttManager::new(Arc::clone(&engine));
+    let screen_share = Arc::default();
+    let game_audio =
+        game_audio_client::GameAudioManager::new(engine.clone(), Arc::clone(&screen_share));
+    let weak_game_audio = Arc::downgrade(&game_audio);
+    if let Ok(gate) = ptt.install_lifecycle_observer(Arc::new(move || {
+        if let Some(game_audio) = weak_game_audio.upgrade() {
+            game_audio.revoke();
+        }
+    })) {
+        game_audio.set_lifecycle_gate(gate);
+    }
     #[cfg(windows)]
     let ptt_exit_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
 
@@ -1818,7 +2196,8 @@ pub fn run() {
         .manage(AppState {
             engine: engine.clone(),
             ptt,
-            screen_share: Arc::default(),
+            game_audio,
+            screen_share,
             #[cfg(windows)]
             native_viewer: Arc::default(),
             #[cfg(target_os = "android")]
@@ -1897,9 +2276,12 @@ pub fn run() {
             }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 let manager = Arc::clone(&window.state::<AppState>().ptt);
+                let game_audio = Arc::clone(&window.state::<AppState>().game_audio);
                 manager.shutdown();
+                game_audio.shutdown();
                 tauri::async_runtime::spawn(async move {
                     let _ = manager.join().await;
+                    game_audio.shutdown_io().await;
                 });
             }
             if window.label() == "main"
@@ -1914,6 +2296,13 @@ pub fn run() {
             credential_vault::load_docker_credential,
             credential_vault::save_docker_credential,
             credential_vault::delete_docker_credential,
+            game_audio_client::list_loopback_selections,
+            game_audio_client::start_game_audio,
+            game_audio_client::stop_game_audio,
+            game_audio_client::get_game_audio_status,
+            game_audio_client::select_game_audio_peer,
+            game_audio_client::set_game_audio_volume,
+            game_audio_client::set_game_audio_muted,
             #[cfg(windows)]
             native_viewer_start,
             #[cfg(windows)]
@@ -1971,7 +2360,9 @@ pub fn run() {
                     .is_ok()
                 {
                     let manager = Arc::clone(&app.state::<AppState>().ptt);
+                    let game_audio = Arc::clone(&app.state::<AppState>().game_audio);
                     manager.shutdown();
+                    game_audio.shutdown();
                     let handle = app.clone();
                     let exit_code = code.unwrap_or(0);
                     let exit_state = Arc::clone(&ptt_exit_state);
@@ -1979,6 +2370,7 @@ pub fn run() {
                         if !manager.join().await {
                             eprintln!("PTT owner exit not confirmed within cleanup deadline");
                         }
+                        game_audio.shutdown_io().await;
                         exit_state.store(2, Ordering::Release);
                         handle.exit(exit_code);
                     });
@@ -1987,6 +2379,7 @@ pub fn run() {
             // Tauri exits the process directly, bypassing managed-state Drop.
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<AppState>().ptt.shutdown();
+                app.state::<AppState>().game_audio.shutdown();
                 #[cfg(target_os = "android")]
                 if let Some(voice) = app
                     .state::<AppState>()

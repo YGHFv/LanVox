@@ -28,7 +28,7 @@
 `ARCHITECTURE.md` 第十章是多周产品路线图，不是已实现功能清单。当前有 EasyTier 用户态组网、QUIC、软件 H.264 屏幕采集、音频、Docker/tsnet 适配和 Windows/Android 工程；下列目标仍需独立实现或实测：
 
 - Phase 1：跨运营商秒连与小于 80ms 双端语音尚需真实设备证据。
-- Phase 2：阶段 16 已接通 Windows 严格窗口 WGC CPU 读回与软件 OpenH264，本地源码门槛已完成，新提交 CI 与真实窗口、设备验收仍待执行；显示器保留 DXGI/GDI。HDR 色调映射、NVENC/AMF/QSV、GPU 硬解尚未实现。Windows 独立观看增加 GDI CPU 子窗口，主窗口/Android 仍为 JPEG IPC/Canvas；所有路径均不可宣称零拷贝。进程内录、端到端小于 50ms、游戏掉帧指标需分别实现/测量。
+- Phase 2：阶段 16 已接通 Windows 严格窗口 WGC CPU 读回与软件 OpenH264，本地源码门槛已完成，真实窗口、设备验收仍待执行；显示器保留 DXGI/GDI。HDR 色调映射、NVENC/AMF/QSV、GPU 硬解尚未实现。Windows 独立观看增加 GDI CPU 子窗口，主窗口/Android 仍为 JPEG IPC/Canvas；所有路径均不可宣称零拷贝。阶段 17 已接入进程 loopback/独立伴音代码但仍 WIP，根全量、Tauri 常规测试和严格 lint、兼容 feature、Android ARM64 Rust check 以及 manager 本机端到端已有通过证据；Android codec 链接、外部设备与音画统一调度器仍未完成，小于 50ms、游戏掉帧指标仍需测量。
 - Phase 3：拓扑当前只给推荐，媒体仍 Mesh；阶段 5 已实现 Docker LVSF v2 认证 packet relay，复用客户端间 QUIC，IPv4/IPv6 本机双 engine 音视频门槛已通过，生产适配器入口已开放。v2 不终止 TLS，明确拒绝非空 `sfu_cert_sha256`；codec SFU、自动切流与 simulcast 仍未接通。tsnet 控制与二进制 UDP bridge 已实现，需显式启动授权；Android helper 未集成，Tailnet/DERP/ACL 待验收。TUN+WFP 尚不支持。1 推 6 看与部署时限需要环境测试。
 - Phase 4：Windows 全局 PTT 已完成阶段 15 源码和自动门槛，真实输入验收仍待执行；透明悬浮、DeepFilterNet3 真实后端和 macOS/Linux 完整客户端尚需逐项实施，不得把枚举或接口当成功能完成。
 - `DESKTOP-EXPERIENCE.md`：窗口/缓存/观看模式已有实现；配置管理本阶段补齐。多屏热拔插/DPI、硬件媒体管线及双真机列入专门门槛。
@@ -370,6 +370,36 @@ Stage15 的 Windows CI 曾因 fixed-tick 播放断言 fixture 失败；本阶段
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。
-4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器。阶段 15 已实现 Windows 全局 PTT，浏览器/Android 保留窗口内输入；AEC、真实 DeepFilterNet3、进程 loopback 继续分段实施，未实现开关保持待接入。进程 loopback API 最低 Windows build 20348，旧 20H1 资格不能替代。
+4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器。阶段 15 已实现 Windows 全局 PTT，浏览器/Android 保留窗口内输入。阶段 17 进程 loopback、独立 stereo GameAudio、显式客户端授权正在集成，完成项与缺口见下节及 [GAME-AUDIO.md](GAME-AUDIO.md)；AEC、真实 DeepFilterNet3 尚未实现。进程 loopback 专用 API 文档最低 Windows build 20348，旧 20H1 资格不能替代，运行时仍检查实际激活结果。
 5. **硬件媒体和平台客户端**：WGC CPU 源码接线后的真实窗口与清理设备验收、HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
 6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移，阶段 10 已移除 SSE URL token；继续完善原生网络凭据所有权及 HTTP 资源边界，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。
+
+## 2026-12-09 阶段 17：进程 loopback 与独立共享伴音（WIP）
+
+本阶段处于实施与集中验证中，**未验收完成、未作为通过门槛的完整阶段交付**。Stage16 历史记录保留；其后源码已以 `cac5da7` 普通推送，本地归档为 `.packaging/archives/20261209-strict-window-capture/`，不代表真实窗口/设备已验收，也不推定该 SHA 的 CI 结果。
+
+已接入 Windows 单 owner `ActivateAudioInterfaceAsync`、真实 FTM completion handler、固定进程身份与有界 PCM，独立 stereo 48kHz/20ms Opus GameAudio 协商/认证/QUIC/接收输出代码，以及七个 IPC 和客户端显式授权界面。启用默认关闭，无缓存授权或自动重启；首 PCM 的 capture live 与 publication committed 分离。首实际编码、新视频 IDR、精确共享替换与 game lease 安装为原生事务，停止/离房/实际 voice 重建/换源/resize 撤旧授权。PTT、麦克风静音不控制伴音，deafen 关闭本地输出但不撤上行；接收显式选一路、独立 0..200% 音量与 mute。
+
+提交前取消只移除匹配 source/fence 的 pending preparation，保留原 `has_game_audio=false` 视频；已提交伴音停止才进入新 IDR 发布 false 的转换。过期检查与关闭当前精确共享在 publication 锁内原子完成，旧取消或旧 deadline 不得关闭后继转换。`can_retry` 除实际清理/worker 结束外，还要求 manager 未关闭且当前 publication ready；清理完成不等于视频共享可接受新授权。
+
+| 分项 | 当前集中验证事实 | 证据与限制 |
+| --- | --- | --- |
+| 根工作区全量 | **503 项通过、6 项忽略** | `stage17-workspace-final.log`；Audio 93/3 ignored、Core 126、Net 66、Proto 14、Server 23、HTTP 47、Transport 30、Video 104/3 ignored；不与早期定向结果重复累计 |
+| 根严格 lint | **最终通过** | `stage17-workspace-clippy-final.log`；两处新增测试 lint 已修正后重验 |
+| 无默认 feature | **Audio 73/3 ignored、Core 115 通过** | `stage17-no-features.log`；两项旧测试 unused import 已按 cfg 修正，兼容组合门槛另列 |
+| Native COM/FTM | **1 项通过** | `stage17-native-ftm.log`；不能替代真实捕获 |
+| 任务自有 include 捕获 | **1 项通过**，L400/R800 stereo 实际采集及 exact stop/join | `stage17-native-owned-tone.log`；仅任务自有音源，未采普通桌面，不代表 exclude 或双设备已验 |
+| Core 伴音及语音回归 | 已包含于 **126 项全量通过** | 新增真实 QUIC 协商、换代、PTT/mute/deafen、拥塞取消及策略容量回归；旧 tone RMS 改用实际播放进展并保留原声学阈值，不等于原生设备闭环 |
+| Frontend | 生产构建及全量 **124 项通过** | `stage17-frontend-build-final.log`、`stage17-frontend-final.log`；IPC mock 不代替实机 |
+| Tauri 常规测试 | **75 项通过、4 项忽略** | `stage17-tauri-final-retry.log`；严格 lint 见 `stage17-tauri-clippy-final-retry.log`，忽略项未自动计通过 |
+| 原生 manager 完整端到端 | **1 项通过** | `.packaging/validation/manager-e53e4f6b11194411814d14fe86b8453f/manager.log`；manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；保留原四帧声学门槛，四组 L400/L800/R400/R800 判定通过，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。此前立即查询 peer 视频得到 `None` 是 fixture 未等待实际解码进展；旧失败日志保留。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。 |
+| 兼容 feature | **game-only / voice-only 均通过** | game-only Audio **81 pass/3 ignored**、Core **123 pass**，见 `stage17-game-only-final.log`；voice-only Audio **85 pass/3 ignored**、Core **118 pass**，见 `stage17-voice-only.log`。 |
+| Android / 外部端到端 | **待链接与验收** | Android codec 接收适配不等于已构建安装或 Windows→Android 实际输出通过 |
+
+剩余终门槛：Android codec 链接；最终源码冻结后按改动影响重验，不把既有通过记录扩大到后续修改。Windows→Windows/Android 实际设备、exclude 普通环境范围、真实 WGC 伴音身份绑定、系统事件、资源/驱动、弱网、多端播放和长期漂移仍待外部验收。manager E2E 是任务自有音源、真实 QUIC receiver PCM、合成 160×90 视频解码与精确停止的本机证据，不证明真实 WGC 或物理扬声器输出。音画共同 clock 与统一调度器单列后续阶段，当前时间戳及双轨输出不构成同步证明。Stage17 仍待 Android codec、源码归档和普通源码推送后收口。
+
+### 2026-12-09 Stage17 结束点清理记录
+
+- 清理前复查发现仓库体积约 79 GiB，其中根目录 `target/` 为 66.20 GiB，`.packaging/build-target/` 为 6.18 GiB；二者都是可再生成的 Rust 编译输出，曾跨阶段保留。
+- 确认无 `cargo`/`rustc` 活动进程后，通过仓库原生 `scripts/clean-build-cache.ps1` 与 `cargo clean` 清理以上两个仓库内 target。首次运行因当前进程 PATH 未含 Cargo 而安全中止，未删除内容；临时补入 `C:\Users\YGHF\.cargo\bin` 后成功。共报告删除 15,344 个文件、6.2 GiB；根 target 同时被清除。磁盘可用从约 128.4 GiB 增至约 134.0 GiB，源码、`.packaging` 日志/归档和其他项目未动。
+- 清理后重新测量工作区约 2.8 GiB，`.packaging` 约 1.99 GiB，`apps`（含 node_modules）约 0.45 GiB，`dist` 约 0.32 GiB。Stage17 ignored evidence 保留；仅 Cargo target 属于该脚本范围。下载目录含安装包/签名证书文件，参考目录含固定参考 checkout，工具目录含验证工具，本轮均未按临时缓存误删。今后每阶段验证收尾调用该脚本，避免 target 累积。
