@@ -140,3 +140,105 @@ pub async fn set_mobile_theme<R: Runtime>(
     }
     Ok(())
 }
+
+#[cfg(target_os = "android")]
+fn vault_error(error: tauri::plugin::mobile::PluginInvokeError) -> String {
+    use tauri::plugin::mobile::PluginInvokeError;
+    match error {
+        PluginInvokeError::InvokeRejected(response) => match response.code.as_deref() {
+            Some(
+                code @ ("vault_invalid_record"
+                | "vault_corrupt"
+                | "vault_key_unavailable"
+                | "vault_io"
+                | "vault_unavailable"),
+            ) => code.into(),
+            _ => "vault_unavailable".into(),
+        },
+        PluginInvokeError::CannotDeserializeResponse(_) => "vault_corrupt".into(),
+        PluginInvokeError::CannotSerializePayload(_) => "vault_invalid_record".into(),
+        _ => "vault_unavailable".into(),
+    }
+}
+
+// Desktop platforms have their own backend. Keep a deterministic unsupported
+// result here for callers without an Android bridge.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub async fn read_docker_credential<R: Runtime>(
+    _app: &tauri::AppHandle<R>,
+) -> Result<Option<crate::credential_vault::StoredDockerCredential>, String> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct NativeCredential {
+            // Value makes this field required; a missing Option field would
+            // otherwise silently deserialize a malformed response as empty.
+            credential: serde_json::Value,
+        }
+        let bridge = _app
+            .try_state::<NativeBridge<R>>()
+            .ok_or("vault_unavailable")?;
+        let response: NativeCredential = bridge
+            .0
+            .run_mobile_plugin_async("readDockerCredential", serde_json::json!({}))
+            .await
+            .map_err(vault_error)?;
+        if response.credential.is_null() {
+            return Ok(None);
+        }
+        let record: crate::credential_vault::StoredDockerCredential =
+            serde_json::from_value(response.credential).map_err(|_| "vault_corrupt")?;
+        record.validate().map_err(|_| "vault_corrupt")?;
+        Ok(Some(record))
+    }
+    #[cfg(not(target_os = "android"))]
+    Err("vault_unavailable".into())
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub async fn write_docker_credential<R: Runtime>(
+    _app: &tauri::AppHandle<R>,
+    _record: &crate::credential_vault::StoredDockerCredential,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        _record.validate_for_write()?;
+        let bridge = _app
+            .try_state::<NativeBridge<R>>()
+            .ok_or("vault_unavailable")?;
+        // No timeout: the owning actor must wait for Kotlin completion before
+        // processing the next write/delete, even if the IPC caller goes away.
+        let _: serde_json::Value = bridge
+            .0
+            .run_mobile_plugin_async(
+                "writeDockerCredential",
+                serde_json::json!({"credential": _record}),
+            )
+            .await
+            .map_err(vault_error)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    Err("vault_unavailable".into())
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub async fn delete_docker_credential<R: Runtime>(
+    _app: &tauri::AppHandle<R>,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = _app
+            .try_state::<NativeBridge<R>>()
+            .ok_or("vault_unavailable")?;
+        let _: serde_json::Value = bridge
+            .0
+            .run_mobile_plugin_async("deleteDockerCredential", serde_json::json!({}))
+            .await
+            .map_err(vault_error)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    Err("vault_unavailable".into())
+}

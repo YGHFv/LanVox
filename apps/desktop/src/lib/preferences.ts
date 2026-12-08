@@ -72,6 +72,18 @@ export interface PreferencesProfile {
   preferences: Preferences;
 }
 
+/** The editable draft may include a reverse-proxy path in memory. Persist only
+ * its HTTP origin, excluding credentials and potentially secret path segments. */
+export function persistentPreferencesProfile(profile: PreferencesProfile): PreferencesProfile {
+  let serverUrlDraft = "";
+  try {
+    const raw = profile.preferences.serverUrlDraft.trim();
+    const url = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`);
+    if (["http:", "https:"].includes(url.protocol) && url.hostname) serverUrlDraft = url.origin;
+  } catch { /* Incomplete drafts remain available only in the current form. */ }
+  return { displayName: profile.displayName, preferences: { ...profile.preferences, serverUrlDraft } };
+}
+
 export const MAX_PREFERENCES_FILE_BYTES = 64 * 1024;
 export const PREFERENCES_SCHEMA = "lanvox.preferences";
 
@@ -190,8 +202,7 @@ export function preferenceCacheSummary(): PreferenceCacheSummary[] {
   return [
     ["昵称与偏好", "lanvox:preferences:v1"],
     ["独立观看偏好", "lanvox:viewer:v1"],
-    ["服务器会话（不导出）", "lanvox:docker:v1"],
-    ["常驻房列表（不导出）", "lanvox:docker-rooms:v1"],
+    ["服务器公开设置（不含凭据）", "lanvox:docker:v1"],
   ].map(([label, key]) => {
     try { return { label, bytes: new Blob([localStorage.getItem(key) ?? ""]).size }; }
     catch { return { label, bytes: 0 }; }

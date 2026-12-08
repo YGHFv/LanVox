@@ -18,6 +18,7 @@ use lanvox_video::{
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
+mod credential_vault;
 #[cfg(test)]
 mod screen_lifecycle_tests;
 
@@ -1328,6 +1329,7 @@ pub fn run() {
             voice_monitor: Mutex::default(),
         })
         .setup(move |app| {
+            credential_vault::init(app.handle());
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(window) = app.get_webview_window("main") {
                 // First launch fills the current display's work area. Afterwards the
@@ -1401,6 +1403,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            credential_vault::load_docker_credential,
+            credential_vault::save_docker_credential,
+            credential_vault::delete_docker_credential,
             #[cfg(windows)]
             native_viewer_start,
             #[cfg(windows)]

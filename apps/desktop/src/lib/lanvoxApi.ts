@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { credentialServerUrl, type StoredDockerCredential } from "./credentialCache";
 
 export type NetworkMode = "easytier" | "tailscale" | "docker";
 export type NoiseSuppressionMode = "Off" | "RnNoise" | "DeepFilterNet3";
@@ -689,8 +690,19 @@ function buildSimulatedDockerSession(cleanUrl: string, username: string, mode: "
 }
 
 export const lanvoxApi = {
+  async loadDockerCredential(): Promise<{ supported: boolean; credential: StoredDockerCredential | null }> {
+    return isTauri ? invoke<{ supported: boolean; credential: StoredDockerCredential | null }>("load_docker_credential") : { supported: false, credential: null };
+  },
+  async saveDockerCredential(credential: StoredDockerCredential): Promise<void> {
+    if (!isTauri) throw new Error("vault_unavailable");
+    await invoke("save_docker_credential", { credential });
+  },
+  async deleteDockerCredential(): Promise<void> {
+    if (!isTauri) throw new Error("vault_unavailable");
+    await invoke("delete_docker_credential");
+  },
   async connectDockerServer(options: DockerServerConnectOptions): Promise<DockerServerSession> {
-    const cleanUrl = normalizeServerBaseUrl(options.serverUrl);
+    const cleanUrl = credentialServerUrl(normalizeServerBaseUrl(options.serverUrl));
     const username = options.username.trim();
     if (!cleanUrl) throw new Error("请填写自建 Docker 服务器地址。");
     if (!username) throw new Error("请填写账号用户名。");

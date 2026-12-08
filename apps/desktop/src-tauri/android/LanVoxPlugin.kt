@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -28,6 +29,7 @@ import app.tauri.plugin.JSObject
 import app.tauri.PermissionState
 import app.tauri.plugin.Plugin
 import java.net.Inet6Address
+import org.json.JSONObject
 
 @InvokeArg
 class ThemeArgs { var dark: Boolean = true }
@@ -38,6 +40,46 @@ class LanVoxPlugin(private val host: Activity) : Plugin(host) {
     private var focus: AudioFocusRequest? = null
     private val legacyFocus = AudioManager.OnAudioFocusChangeListener { }
     private val audio get() = host.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val dockerVault by lazy { DockerSessionVault(host.applicationContext) }
+
+    // Errors deliberately carry only a fixed category. Passing an exception to
+    // Invoke.reject would log it; credentials must never enter plugin logs.
+    private fun vaultCommand(invoke: Invoke, operation: () -> Unit) {
+        try {
+            // Legacy addJavascriptInterface IPC cannot authenticate the sending
+            // frame's origin. Never expose the native credential slot there.
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                throw VaultFailure("vault_unavailable")
+            }
+            operation()
+        }
+        catch (failure: VaultFailure) { invoke.reject(failure.category, failure.category) }
+        catch (_: Exception) { invoke.reject("vault_unavailable", "vault_unavailable") }
+    }
+
+    @Command
+    fun readDockerCredential(invoke: Invoke) = vaultCommand(invoke) {
+        if (invoke.getArgs().length() != 0) throw VaultFailure("vault_invalid_record")
+        val record = dockerVault.read()
+        invoke.resolve(JSObject().put("credential", record ?: JSONObject.NULL))
+    }
+
+    @Command
+    fun writeDockerCredential(invoke: Invoke) = vaultCommand(invoke) {
+        val args = invoke.getArgs()
+        if (args.length() != 1 || args.opt("credential") !is JSONObject) {
+            throw VaultFailure("vault_invalid_record")
+        }
+        dockerVault.write(args.getJSONObject("credential"))
+        invoke.resolve()
+    }
+
+    @Command
+    fun deleteDockerCredential(invoke: Invoke) = vaultCommand(invoke) {
+        if (invoke.getArgs().length() != 0) throw VaultFailure("vault_invalid_record")
+        dockerVault.delete()
+        invoke.resolve()
+    }
 
     override fun load(webView: WebView) {
         this.webView = webView

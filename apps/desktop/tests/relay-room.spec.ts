@@ -27,10 +27,6 @@ async function relayFixture(page: Page, failCreation = false) {
   });
   await page.addInitScript((fixture) => {
     localStorage.setItem("lanvox:preferences:v1", JSON.stringify({ displayName: "Alice", preferences: { networkMode: "docker", roomName: "中继房间" } }));
-    localStorage.setItem("lanvox:docker:v1", JSON.stringify({
-      connected: true, serverUrl: "https://relay.example", token: "test-session", account: fixture.account,
-      simulated: false, relayV2Endpoint: "relay.example:5001", sfuEndpoint: "legacy.example:5000", lobbyRooms: [],
-    }));
     const calls: { command: string; args: Record<string, unknown> }[] = [];
     let snapshot = fixture.snapshot;
     let callbackId = 1;
@@ -42,6 +38,9 @@ async function relayFixture(page: Page, failCreation = false) {
         transformCallback: () => callbackId++, unregisterCallback: () => {},
         invoke: async (command: string, args: Record<string, unknown> = {}) => {
           calls.push({ command, args });
+          if (command === "load_docker_credential") return { supported: true, credential: {
+            schema: 1, serverUrl: "https://relay.example", token: "test-session", expiresAt: Date.now() + 3_600_000,
+          } };
           if (command === "join_room") snapshot = { ...snapshot, connected: true, mode: "docker", room_name: "中继房间", ticket_uri: args.ticketUri as string, local_peer_id: "relay-local" };
           if (["get_room_snapshot", "join_room", "update_audio_state"].includes(command)) return snapshot;
           if (command === "plugin:event|listen") return callbackId++;

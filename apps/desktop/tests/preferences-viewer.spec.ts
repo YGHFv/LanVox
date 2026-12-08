@@ -238,7 +238,7 @@ test("configuration exports only preferences and removes credentials from addres
   expect(exported.profile.preferences.bootstrap).toBe("tcp://[2001:db8::1]:11010");
   expect(exported.profile.preferences.serverUrlDraft).toBe("https://voice.example.com");
   expect(exported.profile.preferences.sfuAddr).toBe("");
-  await expect(dialog.getByText("服务器会话（不导出）", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("服务器公开设置（不含凭据）", { exact: true })).toBeVisible();
 });
 
 test("configuration import validates atomically, persists and can be undone", async ({ page }) => {

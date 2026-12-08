@@ -175,6 +175,24 @@ codec SFU、simulcast、自动回落、多人大带宽与外网真机矩阵仍�
 
 本阶段支持 Confirm 前的有限候选回退，不能保证所有 DNS 候选均被尝试，也不支持 Confirm／ACK／快照阶段跨地址迁移。取消后的可能服务端占位依赖剩余 Cookie 有效期加 15 秒空闲及调度回收。真实容器、跨运营商双设备与手机生命周期仍待环境验收。
 
+## 阶段 8：登录凭据系统缓存与迁移
+
+Windows 已接入当前用户的 Credential Manager，Android 已接入 Keystore AES-GCM 与固定应用文件；浏览器和不支持可靠消息来源检查的旧 Android WebView 使用内存会话。普通偏好继续记忆，公开缓存仅保存安全 origin、辅助设置和允许恢复标记，真实 token／房票不再落入 WebView 缓存。旧缓存先清理，已有原生记录优先；迁移或恢复经过 `/me` 才激活账户。精确契约与限制见 [SECURE-CACHE.md](SECURE-CACHE.md)。
+
+前后端分别串行处理 vault 操作；已接受的原生写入完整执行后才删除。退出或切服先清内存并禁止自动恢复，迟到的 load／save／账户／房间／昵称回调不能恢复旧授权。系统删除失败及浏览器清理失败均单独提示，提供清除重试。服务器地址表单和合法反代路径保留在内存及凭据槽，普通偏好磁盘只写 origin。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 桌面原生 | Tauri 44 项通过，含真实 Windows 随机隔离凭据目标的读取／保存／替换／删除、记录及来源限制、调用方取消写入后排队删除；`vault-desktop.log`。测试不读取或覆盖应用实际槽 |
+| 前端 | 生产 TypeScript／Vite 构建与 Playwright 40 项通过，2 workers；保留既有 23 项并新增 17 项生产 UI 回归，覆盖旧缓存迁移、损坏／过期、重启恢复、延迟 load／save／me、退出／切服、房间及昵称迟到、双存储失败、草稿与导入导出脱敏、反代路径；`vault-frontend.log` |
+| Android | ARM64 Rust check 和 `:app:compileArm64DebugKotlin` 通过；`vault-android-rust.log`、`vault-android-kotlin.log`。只编译，未安装 APK 或操作手机，尚未实测 Keystore |
+| 静态与复用证据 | 独立 Tauri 工作区严格 all-targets Clippy、两个 Rust 工作区 fmt 和 diff-check 通过；`vault-desktop-clippy.log`。根 Rust 网络／核心及 Go 未修改，沿用阶段 7 及既有证据 |
+| 归档 | `.packaging/archives/20261208-secure-cache/` 保存源码、补丁、SHA256、成功与失败日志及普通推送核对记录；仅提交源码／测试／锁文件／文档 |
+
+交叉审查发现地址草稿仍会经普通 profile 明文写入，现统一净化启动清理、普通保存和配置替换的磁盘表示；另补齐删除失败后登录也失败的残留提示，以及迟到刷新错误的会话门禁。原生首次构建的类型推断与测试闭包问题已修复；Kotlin 启动参数与 SDK 环境错误日志均保留。Tauri 请求来源限制依赖锁定运行时的真实来源检查，窗口 URL 只是附加约束；旧 WebView 缺少该能力时拒绝 vault，未通过局部 AppManifest 改变全部应用命令权限。
+
+本阶段不移除 JS 内存 bearer，现有 SSE query token 仍需后续网络代理改造；不声称可防同系统用户恶意代码，也不把 Android 编译当作实机加密与恢复验收。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
@@ -182,4 +200,4 @@ codec SFU、simulcast、自动回落、多人大带宽与外网真机矩阵仍�
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，继续实施 SuperNode/SFU 发送转发、断线回退、GCC 反馈入编码/采集；当前安全码率 setter 及跳帧回归不等于 GCC 闭环。
 4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。
 5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
-6. **凭据与环境验收**：系统凭据库迁移；双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。
+6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移；继续移除 SSE query token，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。

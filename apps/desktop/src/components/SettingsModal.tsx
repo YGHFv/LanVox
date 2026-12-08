@@ -444,6 +444,8 @@ function DockerTab() {
   const {
     dockerServer,
     dockerBusy,
+    dockerStorageStatus,
+    dockerCacheWarning,
     connectDockerServer,
     disconnectDockerServer,
     refreshDockerRooms,
@@ -478,6 +480,11 @@ function DockerTab() {
         <p className="muted-sm">
           可与 EasyTier 配合管理常驻房间、成员和私有引导节点；SFU 媒体接入与自动切流仍待完成。
         </p>
+        <p className="muted-sm" role="status" aria-label="凭据存储状态">{dockerStorageStatus}</p>
+        {dockerCacheWarning && <p className="field-error" role="alert">旧缓存清理失败，敏感数据可能仍在本机存储；请检查存储权限。</p>}
+        <button type="button" className="btn btn-subtle btn-sm" onClick={() => void disconnectDockerServer()}>
+          清除保存凭据
+        </button>
 
         {dockerServer.connected && dockerServer.account ? (
           <div className="connected-box">
@@ -501,7 +508,7 @@ function DockerTab() {
                   {dockerBusy ? <Spinner /> : <RefreshCw size={12} />} 刷新
                 </button>
               )}
-              <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => disconnectDockerServer()}>
+              <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => void disconnectDockerServer()}>
                 <LogOut size={12} /> 断开账户
               </button>
             </div>

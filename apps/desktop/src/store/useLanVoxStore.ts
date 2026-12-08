@@ -28,12 +28,17 @@ import {
   normalizePeerMemberState,
 } from "../lib/lanvoxApi";
 import { selectedMediaPath } from "../lib/mediaPath";
+import {
+  captureDockerCache, publicDockerCache, serializeCredentialOperation,
+  validDockerCredential, vaultErrorMessage,
+} from "../lib/credentialCache";
 
 import {
   defaultPreferences,
   createPreferencesExport,
   parsePreferencesImport,
   readCachedProfile,
+  persistentPreferencesProfile,
   type Preferences,
   type PreferencesProfile,
   type ThemePreset,
@@ -118,56 +123,11 @@ function normalizeLobbyRoom(raw: Partial<DockerLobbyRoom>): DockerLobbyRoom {
   };
 }
 
-function loadSavedServerRooms(serverUrl: string): DockerLobbyRoom[] | null {
-  try {
-    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:docker-rooms:v1") ?? "null");
-    if (typeof raw !== "object" || raw === null) return null;
-    const map = raw as Record<string, Partial<DockerLobbyRoom>[]>;
-    const list = map[serverUrl];
-    if (!Array.isArray(list) || list.length === 0) return null;
-    return list.map((item) => normalizeLobbyRoom(item));
-  } catch {
-    return null;
-  }
-}
-
-function saveServerRooms(serverUrl: string, rooms: DockerLobbyRoom[]) {
-  if (!serverUrl) return;
-  try {
-    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:docker-rooms:v1") ?? "{}");
-    const map = typeof raw === "object" && raw !== null ? (raw as Record<string, DockerLobbyRoom[]>) : {};
-    map[serverUrl] = rooms;
-    localStorage.setItem("lanvox:docker-rooms:v1", JSON.stringify(map));
-  } catch {
-    /* ignore storage restrictions */
-  }
-}
-
 function savedProfile(): PreferencesProfile {
   try {
     return readCachedProfile(localStorage.getItem("lanvox:preferences:v1"));
   } catch {
     return { displayName: "Player One", preferences: { ...defaultPreferences } };
-  }
-}
-
-function savedDockerAssist(): DockerAssistState {
-  try {
-    const raw: unknown = JSON.parse(localStorage.getItem("lanvox:docker:v1") ?? "null");
-    if (typeof raw !== "object" || raw === null) return defaultDockerAssist;
-    const data = raw as Partial<DockerAssistState>;
-    return {
-      ...defaultDockerAssist,
-      ...data,
-      token: typeof data.token === "string" ? data.token : null,
-      tokenExpiresAt: typeof data.tokenExpiresAt === "number" ? data.tokenExpiresAt : null,
-      lobbyRooms: Array.isArray(data.lobbyRooms)
-        ? data.lobbyRooms.map((item) => normalizeLobbyRoom(item))
-        : [],
-      activeRoomId: typeof data.activeRoomId === "string" ? data.activeRoomId : null,
-    };
-  } catch {
-    return defaultDockerAssist;
   }
 }
 
@@ -184,6 +144,8 @@ interface LanVoxStore {
   preferences: Preferences;
   dockerServer: DockerAssistState;
   dockerBusy: boolean;
+  dockerStorageStatus: string;
+  dockerCacheWarning: boolean;
   initialized: boolean;
   busy: "create" | "join" | "leave" | null;
   audioPending: number;
@@ -212,7 +174,7 @@ interface LanVoxStore {
   connect: () => () => void;
   refresh: () => Promise<void>;
   connectDockerServer: (options: DockerServerConnectOptions) => Promise<boolean>;
-  disconnectDockerServer: () => void;
+  disconnectDockerServer: () => Promise<void>;
   refreshDockerRooms: () => Promise<void>;
   updateDockerAssistConfig: (
     patch: Partial<Pick<DockerAssistState, "serverUrl" | "autoInjectRelay" | "sfuFallbackEnabled">>,
@@ -240,7 +202,16 @@ interface LanVoxStore {
 }
 
 const profile = savedProfile();
-const initialDocker = savedDockerAssist();
+let profileCleanupFailed = false;
+if (typeof location === "undefined" || !new URLSearchParams(location.search).has("viewer")) {
+  try { localStorage.setItem("lanvox:preferences:v1", JSON.stringify(persistentPreferencesProfile(profile))); }
+  catch { profileCleanupFailed = true; }
+}
+const capturedDocker = typeof location !== "undefined" && new URLSearchParams(location.search).has("viewer")
+  ? { publicCache: publicDockerCache({}), legacy: null, cleanupFailed: false }
+  : captureDockerCache();
+const initialDocker: DockerAssistState = { ...defaultDockerAssist, ...capturedDocker.publicCache,
+  serverUrl: capturedDocker.publicCache.serverUrl || defaultDockerAssist.serverUrl };
 if (!profile.preferences.serverUrlDraft) profile.preferences.serverUrlDraft = initialDocker.serverUrl;
 applyTheme(profile.preferences.theme);
 
@@ -268,7 +239,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       throw new Error("请先退出房间并等待当前操作完成，再导入或重置配置。");
     }
     // Persist first: quota/privacy-mode errors must not leave a half-applied profile.
-    try { localStorage.setItem("lanvox:preferences:v1", JSON.stringify(next)); }
+    try { localStorage.setItem("lanvox:preferences:v1", JSON.stringify(persistentPreferencesProfile(next))); }
     catch { throw new Error("无法保存配置，请检查存储空间或浏览器存储权限；原配置未改变。"); }
     if (allowUndo) {
       previousProfile = { displayName: current.displayName, preferences: { ...current.preferences } };
@@ -293,20 +264,110 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   const persistProfile = () => {
     try {
       const { displayName, preferences } = get();
-      localStorage.setItem("lanvox:preferences:v1", JSON.stringify({ displayName, preferences }));
+      localStorage.setItem("lanvox:preferences:v1", JSON.stringify(persistentPreferencesProfile({ displayName, preferences })));
     } catch {
-      /* ignore storage restrictions */
+      set({ dockerCacheWarning: true });
     }
   };
   const persistDocker = () => {
     try {
-      const current = get().dockerServer;
-      localStorage.setItem("lanvox:docker:v1", JSON.stringify(current));
-      if (current.connected && current.serverUrl && current.simulated) {
-        saveServerRooms(current.serverUrl, current.lobbyRooms);
-      }
+      localStorage.setItem("lanvox:docker:v1", JSON.stringify(publicDockerCache({ ...get().dockerServer, restoreAllowed })));
     } catch {
-      /* ignore storage restrictions */
+      set({ dockerCacheWarning: true });
+    }
+  };
+  let dockerGeneration = 0;
+  let restoreAllowed = capturedDocker.publicCache.restoreAllowed;
+  let restoreStarted = false;
+  let vaultSupported: boolean | null = null;
+  const stamp = () => ({ generation: dockerGeneration, token: get().dockerServer.token, serverUrl: get().dockerServer.serverUrl });
+  type Stamp = ReturnType<typeof stamp>;
+  const isDockerCurrent = (expected: Stamp) => expected.generation === dockerGeneration
+    && expected.token === get().dockerServer.token && expected.serverUrl === get().dockerServer.serverUrl;
+  const staleResult = { ok: false, message: "账户会话已改变，请重试。" };
+  const clearAuthorization = () => {
+    ++dockerGeneration;
+    restoreAllowed = false;
+    closeDockerEvents();
+    if (profileSyncTimer) clearTimeout(profileSyncTimer);
+    const previous = get().dockerServer;
+    set({ dockerServer: { ...defaultDockerAssist, ...publicDockerCache(previous), serverUrl: previous.serverUrl },
+      dockerBusy: false, roomIpv6Helpers: [] });
+    persistDocker();
+    return previous;
+  };
+  const deleteCredential = () => serializeCredentialOperation(async () => {
+    if (isTauri && vaultSupported !== false) await lanvoxApi.deleteDockerCredential();
+  });
+  const activate = (session: Awaited<ReturnType<typeof lanvoxApi.fetchDockerMe>>, token: string | null, expiresAt: number | null) => {
+    set({ dockerServer: {
+      ...get().dockerServer, connected: true, serverUrl: session.serverUrl,
+      token, tokenExpiresAt: expiresAt, account: session.account,
+      assistEasyTierRelay: session.assistEasyTierRelay, assistTailscaleControlUrl: session.assistTailscaleControlUrl,
+      sfuEndpoint: session.sfuEndpoint, relayV2Endpoint: session.relayV2Endpoint || null,
+      lobbyRooms: session.lobbyRooms.map(normalizeLobbyRoom), activeRoomId: null, simulated: session.simulated,
+    } });
+    persistDocker();
+    if (!session.simulated && token) openDockerEvents();
+  };
+  const restoreCredential = async () => {
+    if (restoreStarted) return;
+    restoreStarted = true;
+    const expected = stamp();
+    let legacy = capturedDocker.legacy;
+    capturedDocker.legacy = null;
+    let verifying = false;
+    try {
+      const loaded = await serializeCredentialOperation(() => lanvoxApi.loadDockerCredential());
+      if (!isDockerCurrent(expected)) return;
+      vaultSupported = loaded?.supported === true;
+      if (!vaultSupported) {
+        set({ dockerStorageStatus: "当前平台不支持安全存储，登录仅本次会话有效。" });
+        return;
+      }
+      if (!restoreAllowed) {
+        set({ dockerStorageStatus: "账户已断开；不会自动恢复旧系统凭据，可重新登录或清除保存凭据。" });
+        return;
+      }
+      let credential = validDockerCredential(loaded.credential);
+      if (loaded.credential && !credential) throw new Error("vault_corrupt");
+      if (!credential && legacy && legacy.expiresAt > Date.now()) {
+        const migrating = legacy;
+        await serializeCredentialOperation(() => lanvoxApi.saveDockerCredential(migrating));
+        if (!isDockerCurrent(expected)) return;
+        credential = migrating;
+      }
+      legacy = null;
+      if (!credential) { set({ dockerStorageStatus: "系统安全存储已就绪；尚无已保存会话。" }); return; }
+      if (credential.expiresAt <= Date.now()) {
+        await deleteCredential();
+        if (isDockerCurrent(expected)) set({ dockerStorageStatus: "已清理过期凭据，请重新登录。" });
+        return;
+      }
+      verifying = true;
+      const verified = await lanvoxApi.fetchDockerMe(credential.serverUrl, credential.token);
+      if (!isDockerCurrent(expected)) {
+        void lanvoxApi.logoutDockerServer(credential.serverUrl, credential.token).catch(() => {});
+        return;
+      }
+      if (credential.expiresAt <= Date.now()) {
+        restoreAllowed = false;
+        persistDocker();
+        await deleteCredential();
+        if (isDockerCurrent(expected)) set({ dockerStorageStatus: "校验期间凭据已过期，请重新登录。" });
+        return;
+      }
+      activate(verified, credential.token, credential.expiresAt);
+      set({ dockerStorageStatus: "登录凭据保存在系统安全存储中。" });
+    } catch (error) {
+      if (!isDockerCurrent(expected)) return;
+      set({ dockerStorageStatus: verifying ? "保存凭据未能通过服务器校验，账户尚未连接，请重新登录。" : vaultErrorMessage(error) });
+      if (error instanceof DockerApiError && error.status === 401) {
+        restoreAllowed = false;
+        persistDocker();
+        try { await deleteCredential(); }
+        catch { if (isDockerCurrent(expected)) set({ dockerStorageStatus: "已撤销本次授权，但无法删除系统凭据，请重试断开账户。" }); }
+      }
     }
   };
   const isLiveDocker = (ds: DockerAssistState): ds is DockerAssistState & { token: string } =>
@@ -318,6 +379,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   };
 
   const syncRoomIpv6Assist = async (roomId: string | null, publishLocal: boolean) => {
+    const expected = stamp();
     const { dockerServer, snapshot, preferences } = get();
     if (!roomId || !isLiveDocker(dockerServer)) {
       if (!roomId) set({ roomIpv6Helpers: [] });
@@ -325,6 +387,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     }
     try {
       const status = await lanvoxApi.getIpv6AssistStatus().catch(() => get().ipv6AssistStatus);
+      if (!isDockerCurrent(expected)) return;
       set({ ipv6AssistStatus: status });
       if (
         publishLocal &&
@@ -342,25 +405,30 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           status.local_assist_urls.slice(0, 4),
           true,
         );
+        if (!isDockerCurrent(expected)) return;
         set({ roomIpv6Helpers: pool.helpers });
         return;
       }
       if (!publishLocal) {
         await lanvoxApi.withdrawDockerRoomIpv6Helper(dockerServer.serverUrl, dockerServer.token, roomId).catch(() => {});
       }
+      if (!isDockerCurrent(expected)) return;
       const pool = await lanvoxApi.fetchDockerRoomIpv6Helpers(dockerServer.serverUrl, dockerServer.token, roomId);
+      if (!isDockerCurrent(expected)) return;
       set({ roomIpv6Helpers: pool.helpers });
     } catch (error) {
-      handleDockerAuthFailure(error);
+      handleDockerAuthFailure(error, expected);
     }
   };
 
   const syncRoomVoiceAnnouncements = async (roomId: string | null, publishLocal: boolean) => {
+    const expected = stamp();
     const { dockerServer, snapshot } = get();
     if (!isTauri || !roomId || !snapshot.connected || !isLiveDocker(dockerServer)) return;
     try {
       if (publishLocal && snapshot.local_peer_id) {
         const localAnn = await lanvoxApi.getLocalVoiceAnnouncement().catch(() => null);
+        if (!isDockerCurrent(expected)) return;
         if (localAnn) {
           await lanvoxApi.publishDockerRoomAnnouncement(
             dockerServer.serverUrl,
@@ -371,7 +439,9 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           );
         }
       }
+      if (!isDockerCurrent(expected)) return;
       const list = await lanvoxApi.fetchDockerRoomAnnouncements(dockerServer.serverUrl, dockerServer.token, roomId);
+      if (!isDockerCurrent(expected)) return;
       const localPeerId = snapshot.local_peer_id;
       const remotePayloads = list.announcements
         .filter((item) => item.peerId !== localPeerId && item.payload !== null && item.payload !== undefined)
@@ -380,11 +450,12 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         await lanvoxApi.registerRemoteVoiceAnnouncements(remotePayloads).catch(() => 0);
       }
     } catch (error) {
-      handleDockerAuthFailure(error);
+      handleDockerAuthFailure(error, expected);
     }
   };
 
   const openDockerEvents = () => {
+    const expected = stamp();
     closeDockerEvents();
     const ds = get().dockerServer;
     if (!isLiveDocker(ds)) return;
@@ -392,35 +463,31 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       ds.serverUrl,
       ds.token,
       () => {
+        if (!isDockerCurrent(expected)) return;
         void get().refreshDockerRooms();
       },
       (roomId) => {
-        if (get().dockerServer.activeRoomId === roomId) {
+        if (isDockerCurrent(expected) && get().dockerServer.activeRoomId === roomId) {
           void syncRoomVoiceAnnouncements(roomId, false);
         }
       },
       (roomId) => {
-        if (get().dockerServer.activeRoomId === roomId) {
+        if (isDockerCurrent(expected) && get().dockerServer.activeRoomId === roomId) {
           void syncRoomIpv6Assist(roomId, false);
         }
       },
     );
   };
 
-  const handleDockerAuthFailure = (error: unknown): boolean => {
+  const handleDockerAuthFailure = (error: unknown, expected: Stamp): boolean => {
+    if (!isDockerCurrent(expected)) return true;
     if (error instanceof DockerApiError && error.status === 401) {
-      closeDockerEvents();
-      const current = get().dockerServer;
-      set({
-        dockerServer: {
-          ...defaultDockerAssist,
-          serverUrl: current.serverUrl,
-          autoInjectRelay: current.autoInjectRelay,
-          sfuFallbackEnabled: current.sfuFallbackEnabled,
-        },
-        error: "自建服务器登录凭证已过期，请重新登录。",
+      clearAuthorization();
+      const revoked = stamp();
+      set({ error: "自建服务器登录凭证已过期，请重新登录。" });
+      void deleteCredential().catch(() => {
+        if (isDockerCurrent(revoked)) set({ dockerStorageStatus: "本次授权已失效，但系统凭据删除失败；请重试清除保存凭据。" });
       });
-      persistDocker();
       return true;
     }
     return false;
@@ -444,6 +511,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   };
 
   const markMemberPresence = async (roomId: string | null, online: boolean) => {
+    const expected = stamp();
     const { dockerServer, displayName } = get();
     if (!dockerServer.connected || !dockerServer.account || !roomId) return;
 
@@ -455,9 +523,10 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           roomId,
           online,
         );
+        if (!isDockerCurrent(expected)) return;
         upsertRoomInState(updated, online ? roomId : null);
       } catch (error) {
-        if (!handleDockerAuthFailure(error)) {
+        if (!handleDockerAuthFailure(error, expected)) {
           set({
             dockerServer: { ...get().dockerServer, activeRoomId: online ? roomId : null },
           });
@@ -500,18 +569,21 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     persistDocker();
   };
 
-  const roomAction = async (busy: "create" | "join" | "leave", action: () => Promise<RoomSnapshot>) => {
+  const roomAction = async (busy: "create" | "join" | "leave", action: () => Promise<RoomSnapshot>, expected?: Stamp) => {
     if (get().busy) return;
     set({ busy, error: null });
     try {
       get().pressPtt(false);
       await audioQueue;
+      if (expected && !isDockerCurrent(expected)) return;
       const snapshot = await action();
+      if (expected && !isDockerCurrent(expected)) return;
       accept(snapshot);
       if (snapshot.connected && get().pttEnabled) await get().setAudio({ muted: true });
+      if (expected && !isDockerCurrent(expected)) return;
       if (snapshot.connected && busy !== "leave") await lanvoxApi.startRoomVoice();
     } catch (error) {
-      set({ error: describeError(error) });
+      if (!expected || isDockerCurrent(expected)) set({ error: describeError(error) });
     } finally {
       set({ busy: null });
     }
@@ -530,6 +602,10 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     preferences: profile.preferences,
     dockerServer: initialDocker,
     dockerBusy: false,
+    dockerCacheWarning: capturedDocker.cleanupFailed || profileCleanupFailed,
+    dockerStorageStatus: capturedDocker.cleanupFailed
+      ? "旧缓存清理失败，敏感数据可能仍在本机存储；请检查存储权限。"
+      : "正在检查系统安全凭据；恢复完成前不会连接账户。",
     initialized: false,
     busy: null,
     audioPending: 0,
@@ -560,12 +636,15 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       if (profileSyncTimer) clearTimeout(profileSyncTimer);
       const trimmed = displayName.trim();
       if (!trimmed) return;
+      const expected = stamp();
       profileSyncTimer = setTimeout(() => {
+        if (!isDockerCurrent(expected)) return;
         const ds = get().dockerServer;
         if (!isLiveDocker(ds)) return;
         void lanvoxApi
           .updateDockerProfile(ds.serverUrl, ds.token, trimmed)
           .then((session) => {
+            if (!isDockerCurrent(expected)) return;
             set({
               dockerServer: {
                 ...get().dockerServer,
@@ -576,7 +655,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             persistDocker();
           })
           .catch((error) => {
-            handleDockerAuthFailure(error);
+            handleDockerAuthFailure(error, expected);
           });
       }, 650);
     },
@@ -600,9 +679,11 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           .catch(() => {});
       }
       if (typeof patch.ipv6AssistEnabled === "boolean") {
+        const expected = stamp();
         void lanvoxApi
           .setIpv6AssistEnabled(patch.ipv6AssistEnabled)
           .then((status) => {
+            if (!isDockerCurrent(expected)) return;
             set({ ipv6AssistStatus: status });
             const activeRoomId = get().dockerServer.activeRoomId;
             if (activeRoomId) {
@@ -637,78 +718,75 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     notify: (notice) => set({ notice }),
 
     connectDockerServer: async (options) => {
-      if (get().dockerBusy) return false;
+      const previous = clearAuthorization();
+      const expected = stamp();
+      // Queue deletion before login can save, including an older in-flight save.
+      const clearing = deleteCredential();
       set({ dockerBusy: true, error: null });
+      if (isLiveDocker(previous)) void lanvoxApi.logoutDockerServer(previous.serverUrl, previous.token).catch(() => {});
+      let deletionFailed = false;
+      try { await clearing; } catch {
+        deletionFailed = true;
+        if (isDockerCurrent(expected)) set({ dockerStorageStatus: "旧系统凭据删除失败；已阻止自动恢复，请重试清除保存凭据。" });
+      }
+      if (!isDockerCurrent(expected)) return false;
       try {
-        const session = await lanvoxApi.connectDockerServer({
-          ...options,
-          displayName: get().displayName.trim() || options.username,
-        });
-        get().setPreferences({ serverUsername: session.account.username, serverUrlDraft: session.serverUrl });
-        const current = get().dockerServer;
-        const initialRooms = session.simulated
-          ? (loadSavedServerRooms(session.serverUrl) ?? session.lobbyRooms.map((item) => normalizeLobbyRoom(item)))
-          : session.lobbyRooms.map((item) => normalizeLobbyRoom(item));
-        const nextDocker: DockerAssistState = {
-          ...current,
-          connected: true,
-          serverUrl: session.serverUrl,
-          token: session.token ?? null,
-          tokenExpiresAt: session.expiresAt ?? null,
-          account: session.account,
-          assistEasyTierRelay: session.assistEasyTierRelay,
-          assistTailscaleControlUrl: session.assistTailscaleControlUrl,
-          sfuEndpoint: session.sfuEndpoint,
-          relayV2Endpoint: session.relayV2Endpoint || null,
-          lobbyRooms: initialRooms,
-          activeRoomId: null,
-          simulated: session.simulated,
-        };
-        set({ dockerServer: nextDocker });
-        if (get().displayName.trim() === "" || get().displayName === "Player One") {
-          set({ displayName: session.account.displayName });
-          persistProfile();
+        const session = await lanvoxApi.connectDockerServer({ ...options, displayName: get().displayName.trim() || options.username });
+        if (!isDockerCurrent(expected)) {
+          if (session.token && !session.simulated) void lanvoxApi.logoutDockerServer(session.serverUrl, session.token).catch(() => {});
+          return false;
         }
-        persistDocker();
-        if (!session.simulated && session.token) openDockerEvents();
-        set({
-          notice: session.simulated
-            ? `已挂载演示服务器（@${session.account.username} · 本地模拟），保留 ${initialRooms.length} 个常驻房间`
-            : `已连接真实自建服务器（@${session.account.username} · SSE 实时同步），同步 ${initialRooms.length} 个常驻房间`,
-        });
+        const credential = validDockerCredential({ schema: 1, serverUrl: session.serverUrl, token: session.token, expiresAt: session.expiresAt });
+        let storageStatus = session.simulated ? "演示会话仅保留在内存中。" : "登录仅本次会话有效。";
+        if (!session.simulated && isTauri && credential && credential.expiresAt > Date.now()) {
+          try {
+            await serializeCredentialOperation(() => lanvoxApi.saveDockerCredential(credential));
+            storageStatus = "登录凭据保存在系统安全存储中。";
+            vaultSupported = true;
+            if (isDockerCurrent(expected)) restoreAllowed = true;
+          } catch (error) { storageStatus = vaultErrorMessage(error); }
+          if (!isDockerCurrent(expected)) {
+            if (session.token) void lanvoxApi.logoutDockerServer(session.serverUrl, session.token).catch(() => {});
+            return false;
+          }
+        }
+        if (deletionFailed && !storageStatus.startsWith("登录凭据保存在")) storageStatus += " 旧系统凭据删除失败，请重试断开账户。";
+        activate(session, session.token ?? null, session.expiresAt ?? null);
+        get().setPreferences({ serverUsername: session.account.username, serverUrlDraft: session.serverUrl });
+        set({ dockerStorageStatus: storageStatus, notice: session.simulated
+          ? `已挂载演示服务器（@${session.account.username} · 本地模拟）`
+          : `已连接真实自建服务器（@${session.account.username}），同步 ${session.lobbyRooms.length} 个常驻房间` });
         return true;
       } catch (error) {
-        set({ error: `连接自建服务器失败：${describeError(error)}` });
+        if (isDockerCurrent(expected)) set({ error: `连接自建服务器失败：${describeError(error)}` });
         return false;
       } finally {
-        set({ dockerBusy: false });
+        if (dockerGeneration === expected.generation) set({ dockerBusy: false });
       }
     },
 
-    disconnectDockerServer: () => {
-      const current = get().dockerServer;
-      closeDockerEvents();
-      if (isLiveDocker(current)) {
-        void lanvoxApi.logoutDockerServer(current.serverUrl, current.token).catch(() => {});
+    disconnectDockerServer: async () => {
+      const previous = clearAuthorization();
+      const expected = stamp();
+      set({ dockerStorageStatus: "已断开本次账户授权，正在删除系统凭据。", notice: "已断开账户。" });
+      const deleting = deleteCredential();
+      if (isLiveDocker(previous)) void lanvoxApi.logoutDockerServer(previous.serverUrl, previous.token).catch(() => {});
+      try {
+        await deleting;
+        if (dockerGeneration === expected.generation) set({ dockerStorageStatus: "本次授权已清除；系统保存凭据已删除或当前平台不支持保存。" });
+      } catch {
+        if (dockerGeneration === expected.generation) set({ dockerStorageStatus: "已断开本次授权，但系统凭据删除失败；请重试清除保存凭据。" });
       }
-      set({
-        dockerServer: {
-          ...defaultDockerAssist,
-          serverUrl: current.serverUrl,
-          autoInjectRelay: current.autoInjectRelay,
-          sfuFallbackEnabled: current.sfuFallbackEnabled,
-        },
-        notice: "已安全登出并断开自建 Docker 服务器，切回零服务器直连模式。",
-      });
-      persistDocker();
     },
 
     refreshDockerRooms: async () => {
+      const expected = stamp();
       const ds = get().dockerServer;
       if (!isLiveDocker(ds)) return;
       set({ dockerBusy: true });
       try {
         const rooms = await lanvoxApi.listDockerRooms(ds.serverUrl, ds.token);
+        if (!isDockerCurrent(expected)) return;
         set({
           dockerServer: {
             ...get().dockerServer,
@@ -717,20 +795,25 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         });
         persistDocker();
       } catch (error) {
-        if (!handleDockerAuthFailure(error)) {
+        if (!isDockerCurrent(expected)) return;
+        if (!handleDockerAuthFailure(error, expected)) {
           set({ error: `刷新常驻房间失败：${describeError(error)}` });
         }
       } finally {
-        set({ dockerBusy: false });
+        if (isDockerCurrent(expected)) set({ dockerBusy: false });
       }
     },
 
     updateDockerAssistConfig: (patch) => {
+      if (patch.serverUrl !== undefined && patch.serverUrl !== get().dockerServer.serverUrl) {
+        void get().disconnectDockerServer();
+      }
       set({ dockerServer: { ...get().dockerServer, ...patch } });
       persistDocker();
     },
 
     joinDockerRoom: async (roomId) => {
+      const expected = stamp();
       const { dockerServer, displayName, snapshot } = get();
       const room = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
       if (!room) return;
@@ -745,31 +828,39 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             dockerServer.token,
             roomId,
           );
+          if (!isDockerCurrent(expected)) return;
           set({ roomIpv6Helpers: pool.helpers });
           extraBootstrapPeers = pool.helpers.flatMap((h) => h.ipv6Urls).slice(0, 8);
         } catch {
           /* proceed with base ticket bootstrap peers */
         }
       }
+      if (!isDockerCurrent(expected)) return;
       await roomAction("join", () =>
         lanvoxApi.joinRoom({
           ticketUri: room.ticketUri,
           displayName: nickname,
           extraBootstrapPeers: extraBootstrapPeers.length > 0 ? extraBootstrapPeers : undefined,
         }),
+        expected,
       );
+      if (!isDockerCurrent(expected)) return;
       if (get().snapshot.connected && get().snapshot.ticket_uri === room.ticketUri) {
         if (prevRoomId && prevRoomId !== roomId) {
           await syncRoomIpv6Assist(prevRoomId, false);
+          if (!isDockerCurrent(expected)) return;
           await markMemberPresence(prevRoomId, false);
+          if (!isDockerCurrent(expected)) return;
         }
         await markMemberPresence(roomId, true);
+        if (!isDockerCurrent(expected)) return;
         void syncRoomIpv6Assist(roomId, get().preferences.ipv6AssistEnabled);
         void syncRoomVoiceAnnouncements(roomId, true);
       }
     },
 
     createPersistentDockerRoom: async (roomName, mode) => {
+      const expected = stamp();
       const cleanName = roomName.trim();
       if (!cleanName) return { ok: false, message: "请输入常驻房间名称" };
       const { dockerServer, displayName } = get();
@@ -785,14 +876,15 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             mode,
             maxMembers: mode === "docker" ? 24 : 12,
           });
+          if (!isDockerCurrent(expected)) return staleResult;
           upsertRoomInState(created);
           set({ notice: `已在自建服务器创建常驻房间「${created.roomName}」` });
           return { ok: true, message: "常驻房间已创建", roomId: created.roomId };
         } catch (error) {
-          handleDockerAuthFailure(error);
-          return { ok: false, message: describeError(error) };
+          handleDockerAuthFailure(error, expected);
+          return isDockerCurrent(expected) ? { ok: false, message: describeError(error) } : staleResult;
         } finally {
-          set({ dockerBusy: false });
+          if (isDockerCurrent(expected)) set({ dockerBusy: false });
         }
       }
 
@@ -833,6 +925,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     inviteMemberToDockerRoom: async (roomId, targetUsername) => {
+      const expected = stamp();
       const clean = targetUsername.trim().replace(/^@+/, "");
       if (!clean) return { ok: false, message: "请输入要邀请的用户名" };
       const { dockerServer } = get();
@@ -850,14 +943,15 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             roomId,
             clean,
           );
+          if (!isDockerCurrent(expected)) return staleResult;
           upsertRoomInState(updated);
           set({
             notice: `已由 @${dockerServer.account.username} 邀请 @${clean} 加入「${updated.roomName}」（服务器已持久化）`,
           });
           return { ok: true, message: "邀请已发送" };
         } catch (error) {
-          handleDockerAuthFailure(error);
-          return { ok: false, message: describeError(error) };
+          handleDockerAuthFailure(error, expected);
+          return isDockerCurrent(expected) ? { ok: false, message: describeError(error) } : staleResult;
         }
       }
 
@@ -884,6 +978,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     removeMemberFromDockerRoom: async (roomId, targetUsername) => {
+      const expected = stamp();
       const clean = targetUsername.trim().replace(/^@+/, "");
       const { dockerServer } = get();
       if (!dockerServer.connected || !dockerServer.account) {
@@ -900,12 +995,13 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
             roomId,
             clean,
           );
+          if (!isDockerCurrent(expected)) return staleResult;
           upsertRoomInState(updated);
           set({ notice: `已将 @${clean} 移出「${updated.roomName}」成员列表` });
           return { ok: true, message: "已移除成员" };
         } catch (error) {
-          handleDockerAuthFailure(error);
-          return { ok: false, message: describeError(error) };
+          handleDockerAuthFailure(error, expected);
+          return isDockerCurrent(expected) ? { ok: false, message: describeError(error) } : staleResult;
         }
       }
 
@@ -932,6 +1028,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     removeDockerRoom: async (roomId) => {
+      const expected = stamp();
       const { dockerServer } = get();
       const target = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
       if (!target) return;
@@ -940,13 +1037,14 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         set({ dockerBusy: true });
         try {
           await lanvoxApi.deleteDockerRoom(dockerServer.serverUrl, dockerServer.token, roomId);
+          if (!isDockerCurrent(expected)) return;
         } catch (error) {
-          if (!handleDockerAuthFailure(error)) {
+          if (!handleDockerAuthFailure(error, expected)) {
             set({ error: `移除常驻房间失败：${describeError(error)}` });
           }
           return;
         } finally {
-          set({ dockerBusy: false });
+          if (isDockerCurrent(expected)) set({ dockerBusy: false });
         }
       }
 
@@ -962,6 +1060,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     connect: () => {
+      if (isLiveDocker(get().dockerServer)) openDockerEvents();
+      else void restoreCredential();
       let disposed = false;
       let unlisten: (() => void) | undefined;
       let telemetryTimer: ReturnType<typeof setInterval> | undefined;
@@ -1011,33 +1111,6 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           await fetchSnapshot();
           if (!disposed) await get().setAudio({ noiseSuppression: prefs.noiseSuppression });
 
-          // Revalidate saved live Docker server session if present
-          const saved = get().dockerServer;
-          if (!disposed && isLiveDocker(saved)) {
-            try {
-              const verified = await lanvoxApi.fetchDockerMe(saved.serverUrl, saved.token);
-              if (!disposed) {
-                set({
-                  dockerServer: {
-                    ...get().dockerServer,
-                    connected: true,
-                    account: verified.account,
-                    assistEasyTierRelay: verified.assistEasyTierRelay,
-                    assistTailscaleControlUrl: verified.assistTailscaleControlUrl,
-                    sfuEndpoint: verified.sfuEndpoint,
-                    relayV2Endpoint: verified.relayV2Endpoint || null,
-                    lobbyRooms: verified.lobbyRooms.map((item) => normalizeLobbyRoom(item)),
-                    simulated: false,
-                  },
-                });
-                persistDocker();
-                openDockerEvents();
-              }
-            } catch (error) {
-              if (!disposed) handleDockerAuthFailure(error);
-            }
-          }
-
           if (isTauri && !disposed) {
             telemetryTimer = setInterval(() => {
               if (disposed) return;
@@ -1079,6 +1152,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     createRoom: async (options) => {
+      const expected = stamp();
       const hosted = get().dockerServer;
       if (options.mode === "docker") {
         if (!isLiveDocker(hosted) || !hosted.relayV2Endpoint) {
@@ -1092,30 +1166,37 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           const room = await lanvoxApi.createDockerRoom(hosted.serverUrl, hosted.token, {
             roomName: options.roomName, mode: "docker", maxMembers: 24,
           });
+          if (!isDockerCurrent(expected)) throw new Error("账户会话已改变，请重试。");
           created = room;
           upsertRoomInState(room);
           return lanvoxApi.joinRoom({ ticketUri: room.ticketUri, displayName: options.displayName });
-        });
+        }, expected);
+        if (!isDockerCurrent(expected)) return;
         const joined = created as DockerLobbyRoom | null;
         if (joined && get().snapshot.connected && get().snapshot.ticket_uri === joined.ticketUri) {
           if (hosted.activeRoomId && hosted.activeRoomId !== joined.roomId) {
             await markMemberPresence(hosted.activeRoomId, false);
+            if (!isDockerCurrent(expected)) return;
           }
           await markMemberPresence(joined.roomId, true);
+          if (!isDockerCurrent(expected)) return;
           void syncRoomVoiceAnnouncements(joined.roomId, true);
         }
         return;
       }
       const prevRoomId = get().dockerServer.activeRoomId;
       await roomAction("create", () => lanvoxApi.createRoom(options));
+      if (!isDockerCurrent(expected)) return;
       const { snapshot, dockerServer, displayName } = get();
       if (snapshot.connected && snapshot.ticket_uri && dockerServer.connected && dockerServer.account) {
         if (prevRoomId) await markMemberPresence(prevRoomId, false);
+        if (!isDockerCurrent(expected)) return;
         const existing = dockerServer.lobbyRooms.find((r) => r.roomName === options.roomName);
 
         if (isLiveDocker(dockerServer)) {
           if (existing) {
             await markMemberPresence(existing.roomId, true);
+            if (!isDockerCurrent(expected)) return;
             void syncRoomIpv6Assist(existing.roomId, get().preferences.ipv6AssistEnabled);
             void syncRoomVoiceAnnouncements(existing.roomId, true);
           } else {
@@ -1125,12 +1206,14 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
                 mode: options.mode,
                 maxMembers: 12,
               });
+              if (!isDockerCurrent(expected)) return;
               upsertRoomInState(created, created.roomId);
               await markMemberPresence(created.roomId, true);
+              if (!isDockerCurrent(expected)) return;
               void syncRoomIpv6Assist(created.roomId, get().preferences.ipv6AssistEnabled);
               void syncRoomVoiceAnnouncements(created.roomId, true);
             } catch (error) {
-              handleDockerAuthFailure(error);
+              handleDockerAuthFailure(error, expected);
             }
           }
           return;
@@ -1150,6 +1233,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           );
           set({ dockerServer: { ...dockerServer, lobbyRooms: updated } });
           await markMemberPresence(existing.roomId, true);
+          if (!isDockerCurrent(expected)) return;
         } else {
           const newId = `room-${Date.now()}`;
           const createdRoom: DockerLobbyRoom = {
@@ -1185,8 +1269,10 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     joinRoom: async (options) => {
+      const expected = stamp();
       const prevRoomId = get().dockerServer.activeRoomId;
       await roomAction("join", () => lanvoxApi.joinRoom(options));
+      if (!isDockerCurrent(expected)) return;
       const { snapshot, dockerServer } = get();
       if (snapshot.connected && dockerServer.connected && dockerServer.account) {
         const matched = dockerServer.lobbyRooms.find(
@@ -1194,10 +1280,13 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         );
         if (prevRoomId && prevRoomId !== matched?.roomId) {
           await syncRoomIpv6Assist(prevRoomId, false);
+          if (!isDockerCurrent(expected)) return;
           await markMemberPresence(prevRoomId, false);
+          if (!isDockerCurrent(expected)) return;
         }
         if (matched) {
           await markMemberPresence(matched.roomId, true);
+          if (!isDockerCurrent(expected)) return;
           void syncRoomIpv6Assist(matched.roomId, get().preferences.ipv6AssistEnabled);
           void syncRoomVoiceAnnouncements(matched.roomId, true);
         } else if (!isLiveDocker(dockerServer) && snapshot.room_name && snapshot.ticket_uri) {
@@ -1235,11 +1324,14 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     },
 
     leaveRoom: async () => {
+      const expected = stamp();
       const activeId = get().dockerServer.activeRoomId;
       if (activeId) await syncRoomIpv6Assist(activeId, false);
       await roomAction("leave", () => lanvoxApi.leaveRoom());
+      if (!isDockerCurrent(expected)) return;
       if (!get().snapshot.connected) {
         if (activeId) await markMemberPresence(activeId, false);
+        if (!isDockerCurrent(expected)) return;
         set({ volumes: {}, roomIpv6Helpers: [], remoteVideoPeers: [] });
       }
     },
