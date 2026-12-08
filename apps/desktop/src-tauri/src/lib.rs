@@ -1244,6 +1244,13 @@ fn get_audio_telemetry(state: State<'_, AppState>) -> AudioTelemetry {
 }
 
 #[tauri::command]
+async fn get_voice_codec_status(
+    state: State<'_, AppState>,
+) -> Result<Vec<lanvox_core::VoiceCodecStatus>, String> {
+    Ok(state.engine.voice_codec_status().await)
+}
+
+#[tauri::command]
 async fn start_screen_share(
     state: State<'_, AppState>,
     source_id: String,
@@ -1555,6 +1562,7 @@ pub fn run() {
             set_input_gain,
             set_peer_volume,
             get_audio_telemetry,
+            get_voice_codec_status,
             start_screen_share,
             stop_screen_share,
             get_video_telemetry,
@@ -1595,6 +1603,49 @@ mod tests {
     use super::*;
     use lanvox_video::{CaptureSource, CaptureSourceKind, SyntheticCapturer, VideoError};
     use std::sync::mpsc;
+
+    #[tokio::test]
+    async fn voice_codec_projection_uses_exact_wire_names_and_no_disconnected_defaults() {
+        use lanvox_core::{VoiceCodecKind, VoiceCodecNegotiation, VoiceCodecStatus};
+
+        assert!(LanVoxEngine::default()
+            .voice_codec_status()
+            .await
+            .is_empty());
+        for (codec, negotiation, expected_codec, expected_negotiation) in [
+            (
+                VoiceCodecKind::ImaAdpcm,
+                VoiceCodecNegotiation::Pending,
+                "ima_adpcm",
+                "pending",
+            ),
+            (
+                VoiceCodecKind::ImaAdpcm,
+                VoiceCodecNegotiation::Legacy,
+                "ima_adpcm",
+                "legacy",
+            ),
+            (
+                VoiceCodecKind::Opus,
+                VoiceCodecNegotiation::OpusV1,
+                "opus",
+                "opus_v1",
+            ),
+        ] {
+            let status = VoiceCodecStatus {
+                peer_id: "authenticated-peer".into(),
+                codec,
+                negotiation,
+            };
+            assert_eq!(
+                serde_json::to_value(status).unwrap(),
+                serde_json::json!({
+                    "peer_id": "authenticated-peer", "codec": expected_codec,
+                    "negotiation": expected_negotiation,
+                })
+            );
+        }
+    }
 
     fn decode_test_base64(encoded: &str) -> Vec<u8> {
         fn digit(byte: u8) -> u8 {

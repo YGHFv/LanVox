@@ -103,7 +103,10 @@ jobs:
           key: windows-release-h264-asm
       - run: pnpm --dir apps/desktop install --frozen-lockfile
       - name: Fetch locked Rust dependencies and bundled Windows runtime DLL
-        run: cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: |
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Build installers and SHA-256 checksums
         run: ./scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4

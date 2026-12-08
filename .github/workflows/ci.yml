@@ -63,6 +63,8 @@ jobs:
       - run: pnpm --dir apps/desktop install --frozen-lockfile
       - name: Check release versions and packaging contracts
         run: |
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/check-release.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test scripts/prepare-android.test.mjs
@@ -73,6 +75,11 @@ jobs:
           cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
       - name: Test workspace
         run: cargo test --workspace --locked -- --test-threads=1
+      - name: Test legacy voice without native Opus
+        run: |
+          cargo test -p lanvox-audio --no-default-features --locked -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p lanvox-core --no-default-features --locked -- --test-threads=1
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test Tauri application

@@ -2,7 +2,7 @@ use super::*;
 
 use crate::voice_auth::{VoicePeerAnnouncement, VOICE_PEER_AUTH_MAX_SKEW_MS};
 use async_trait::async_trait;
-use lanvox_audio::{dsp::rms, AudioFrame, NoiseSuppressionMode, FRAME_SAMPLES};
+use lanvox_audio::{dsp::rms, AudioFrame, NoiseSuppressionMode};
 use lanvox_net::{
     adapters::StdUdpDatagramSocket, LocalEndpoint, NetError, PeerTopologyEvent, TunnelPrivilegeMode,
 };
@@ -471,14 +471,24 @@ async fn pump(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     for _ in 0..frames {
         tick.tick().await;
-        source.push_capture(AudioFrame {
-            samples: [amplitude; FRAME_SAMPLES],
-        });
+        source.push_capture(voice_waveform(amplitude));
         while let Some(frame) = sink.try_playback() {
             levels.push(rms(&frame.samples));
         }
     }
     levels
+}
+
+fn voice_waveform(rms_amplitude: f32) -> AudioFrame {
+    // Eight complete 400 Hz cycles per 20 ms block. Unlike DC this exercises
+    // speech codecs' high-pass filters without changing the gain/RMS contract.
+    AudioFrame {
+        samples: std::array::from_fn(|i| {
+            (i as f32 * 400.0 * std::f32::consts::TAU / 48_000.0).sin()
+                * rms_amplitude
+                * std::f32::consts::SQRT_2
+        }),
+    }
 }
 
 fn last_mean(levels: &[f32]) -> f32 {
@@ -723,6 +733,13 @@ async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
     let b = bob.channels();
     let normal = pump(&a, &b, 18, 0.2).await;
     assert!((last_mean(&normal) - 0.2).abs() < 0.035, "{normal:?}");
+    let expected = if a.opus_available() && b.opus_available() {
+        VoiceCodecNegotiation::OpusV1
+    } else {
+        VoiceCodecNegotiation::Legacy
+    };
+    assert_eq!(alice.voice_codec_status()[0].negotiation, expected);
+    assert_eq!(bob.voice_codec_status()[0].negotiation, expected);
     assert!(bob.telemetry().peers["alice"].jitter.received >= 8);
     assert_eq!(bob.telemetry().peers["alice"].decode_errors, 0);
 
@@ -819,6 +836,7 @@ async fn engine_extension_syncs_existing_audio_api_and_leaves_cleanly() {
     let bob_adapter = UdpAdapter::new("bob");
     let alice = crate::LanVoxEngine::new(alice_adapter.clone(), crate::EngineConfig::default());
     let bob = crate::LanVoxEngine::new(bob_adapter.clone(), crate::EngineConfig::default());
+    assert!(alice.voice_codec_status().await.is_empty());
     let aid = QuicIdentity::generate().unwrap();
     let bid = QuicIdentity::generate().unwrap();
     assert!(matches!(
@@ -847,6 +865,17 @@ async fn engine_extension_syncs_existing_audio_api_and_leaves_cleanly() {
     let a = alice.voice_audio_channels().await.unwrap();
     let b = bob.voice_audio_channels().await.unwrap();
     assert!((last_mean(&pump(&a, &b, 18, 0.2).await) - 0.2).abs() < 0.04);
+    let status = alice.voice_codec_status().await;
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].peer_id, "bob");
+    assert_eq!(
+        status[0].codec,
+        if a.opus_available() {
+            VoiceCodecKind::Opus
+        } else {
+            VoiceCodecKind::ImaAdpcm
+        }
+    );
     alice.update_audio_state(true, false, NoiseSuppressionMode::DeepFilterNet3);
     pump(&a, &b, 5, 0.2).await;
     let count = alice.audio_telemetry().encoded_frames;
@@ -860,6 +889,7 @@ async fn engine_extension_syncs_existing_audio_api_and_leaves_cleanly() {
     bob.leave_room().await.unwrap();
     assert!(!alice.audio_telemetry().running && !bob.audio_telemetry().running);
     assert!(alice.voice_audio_channels().await.is_none());
+    assert!(alice.voice_codec_status().await.is_empty());
     assert_eq!(alice_adapter.disconnects.load(Ordering::Relaxed), 1);
     assert_eq!(bob_adapter.disconnects.load(Ordering::Relaxed), 1);
 }
@@ -1296,6 +1326,7 @@ fn member_hello(id: &str, capable: bool) -> SignalingMessage {
         display_name: "not an authenticated identity".into(),
         protocol_version: 1,
         member_state_v2: capable,
+        opus_voice_v1: false,
     }
 }
 
@@ -1892,4 +1923,482 @@ async fn member_bridge_checks_capability_size_identity_and_invalidates_queued_ev
     assert!(rx.try_recv().is_err());
     a.stop().await;
     endpoint.close();
+}
+
+fn codec_hello(id: &str, opus_voice_v1: bool) -> SignalingMessage {
+    SignalingMessage::Hello {
+        peer_id: id.into(),
+        display_name: String::new(),
+        protocol_version: 1,
+        member_state_v2: false,
+        opus_voice_v1,
+    }
+}
+
+async fn raw_voice_peer(
+    voice: &VoiceSession,
+    local: &QuicIdentity,
+    remote: &QuicIdentity,
+) -> (QuicMediaEndpoint, QuicPeerSession) {
+    let endpoint = QuicMediaEndpoint::bind_udp(
+        "127.0.0.1:0".parse().unwrap(),
+        remote,
+        vec![local.fingerprint()],
+    )
+    .await
+    .unwrap();
+    let peer = endpoint.connect(voice.local_addr().unwrap()).await.unwrap();
+    let hello = tokio::time::timeout(Duration::from_secs(3), peer.recv_control())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(hello, SignalingMessage::Hello { protocol_version: 1, opus_voice_v1, .. }
+        if opus_voice_v1 == voice.channels().opus_available())
+    );
+    (endpoint, peer)
+}
+
+async fn wait_codec(voice: &VoiceSession, id: &str, expected: VoiceCodecNegotiation) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if voice
+                .voice_codec_status()
+                .iter()
+                .any(|status| status.peer_id == id && status.negotiation == expected)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("expected per-connection codec negotiation");
+}
+
+async fn capture_voice_ticks(channels: &AudioChannels, count: usize) {
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    for _ in 0..count {
+        tick.tick().await;
+        channels.push_capture(voice_waveform(0.2));
+    }
+}
+
+async fn next_voice_codec(peer: &QuicPeerSession, expected: CodecKind) -> EncodedAudioFrame {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (header, payload) = peer.recv_media().await.unwrap();
+            if let Some(frame) = parse_voice_packet(&header, &payload) {
+                if frame.codec == expected {
+                    break frame;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected actual codec marker and validated payload on QUIC")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_pending_and_legacy_are_connection_scoped_and_conflicting_hello_closes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let mut voice = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("b", &bid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        let (endpoint, raw) = raw_voice_peer(&voice, &aid, &bid).await;
+        wait_codec(&voice, "b", VoiceCodecNegotiation::Pending).await;
+        capture_voice_ticks(&voice.channels(), 4).await;
+        let frame = next_voice_codec(&raw, CodecKind::ImaAdpcm).await;
+        assert_eq!(frame.codec, CodecKind::ImaAdpcm);
+        raw.send_control(codec_hello("b", false)).await.unwrap();
+        wait_codec(&voice, "b", VoiceCodecNegotiation::Legacy).await;
+        raw.send_control(codec_hello("b", false)).await.unwrap(); // identical duplicate
+                                                                  // Reliable stream ordering makes this conflicting Hello follow the duplicate.
+        raw.send_control(codec_hello("b", true)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !voice.voice_codec_status().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("changing only Opus capability closes the authenticated connection");
+        voice.disconnect_peer("b");
+        let replacement = endpoint.connect(voice.local_addr().unwrap()).await.unwrap();
+        replacement.recv_control().await.unwrap();
+        wait_codec(&voice, "b", VoiceCodecNegotiation::Pending).await;
+        assert_eq!(
+            voice.voice_codec_status()[0].codec,
+            VoiceCodecKind::ImaAdpcm
+        );
+        // A forged Hello must not install another peer's codec choice.
+        replacement
+            .send_control(codec_hello("someone-else", true))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !voice.voice_codec_status().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        voice.stop().await;
+        endpoint.close();
+    })
+    .await
+    .expect("bounded real QUIC legacy/contradiction/reconnect negotiation");
+}
+
+#[cfg(feature = "opus-voice")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_three_real_quic_peers_select_legacy_opus_and_late_hello_independently() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let identities: Vec<_> = (0..3).map(|_| QuicIdentity::generate().unwrap()).collect();
+        let ids = ["legacy", "modern", "late"];
+        let mut voice = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            ids.iter()
+                .zip(&identities)
+                .map(|(id, identity)| trusted(id, identity))
+                .collect(),
+            config(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            voice.channels().opus_available(),
+            "test requires actual native Opus init"
+        );
+        let (legacy_endpoint, legacy) = raw_voice_peer(&voice, &aid, &identities[0]).await;
+        let (modern_endpoint, modern) = raw_voice_peer(&voice, &aid, &identities[1]).await;
+        let (late_endpoint, late) = raw_voice_peer(&voice, &aid, &identities[2]).await;
+        legacy
+            .send_control(codec_hello("legacy", false))
+            .await
+            .unwrap();
+        modern
+            .send_control(codec_hello("modern", true))
+            .await
+            .unwrap();
+        wait_codec(&voice, "legacy", VoiceCodecNegotiation::Legacy).await;
+        wait_codec(&voice, "modern", VoiceCodecNegotiation::OpusV1).await;
+        wait_codec(&voice, "late", VoiceCodecNegotiation::Pending).await;
+        capture_voice_ticks(&voice.channels(), 8).await;
+        let legacy_frame = next_voice_codec(&legacy, CodecKind::ImaAdpcm).await;
+        let modern_frame = next_voice_codec(&modern, CodecKind::Opus).await;
+        let late_frame = next_voice_codec(&late, CodecKind::ImaAdpcm).await;
+        assert_eq!(
+            (legacy_frame.sequence, legacy_frame.timestamp),
+            (modern_frame.sequence, modern_frame.timestamp)
+        );
+        assert_eq!(
+            (late_frame.sequence, late_frame.timestamp),
+            (modern_frame.sequence, modern_frame.timestamp)
+        );
+        let mut decoder = CodecKind::Opus.create().unwrap();
+        let decoded = decoder.decode(&modern_frame.payload).unwrap();
+        assert!(decoded.samples.iter().all(|sample| sample.is_finite()));
+        assert!(
+            rms(&decoded.samples) > 0.07,
+            "actual native decoded waveform, not a relabeled legacy body"
+        );
+        late.send_control(codec_hello("late", true)).await.unwrap();
+        wait_codec(&voice, "late", VoiceCodecNegotiation::OpusV1).await;
+        capture_voice_ticks(&voice.channels(), 6).await;
+        next_voice_codec(&late, CodecKind::Opus).await;
+        assert_eq!(
+            voice
+                .voice_codec_status()
+                .iter()
+                .find(|s| s.peer_id == "legacy")
+                .unwrap()
+                .codec,
+            VoiceCodecKind::ImaAdpcm
+        );
+        voice.stop().await;
+        for endpoint in [legacy_endpoint, modern_endpoint, late_endpoint] {
+            endpoint.close();
+        }
+    })
+    .await
+    .expect("bounded mixed three-peer QUIC variant fanout and late upgrade");
+}
+
+#[cfg(feature = "opus-voice")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_early_opus_is_dropped_and_reconnect_retires_old_audio_source() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let mut voice = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("b", &bid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        let (endpoint, raw) = raw_voice_peer(&voice, &aid, &bid).await;
+        let mut encoder = CodecKind::Opus.create().unwrap();
+        let frame = EncodedAudioFrame {
+            sequence: 0,
+            timestamp: 0,
+            codec: CodecKind::Opus,
+            payload: encoder.encode(&voice_waveform(0.2)).unwrap(),
+        };
+        let (header, payload) = voice_wire_frame(&frame);
+        raw.enqueue_media(header, payload).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !voice.telemetry().peers.contains_key("b"),
+            "pre-Hello Opus never reaches audio jitter"
+        );
+        raw.send_control(codec_hello("b", true)).await.unwrap();
+        wait_codec(&voice, "b", VoiceCodecNegotiation::OpusV1).await;
+        let old_source = voice.connections.lock().unwrap()["b"].source.clone();
+        for sequence in 1..=5 {
+            let frame = EncodedAudioFrame {
+                sequence,
+                timestamp: u32::from(sequence) * 960,
+                codec: CodecKind::Opus,
+                payload: encoder.encode(&voice_waveform(0.2)).unwrap(),
+            };
+            let (header, payload) = voice_wire_frame(&frame);
+            raw.enqueue_media(header, payload).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while voice
+                .telemetry()
+                .peers
+                .get("b")
+                .is_none_or(|p| p.jitter.received < 3)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("post-Hello native Opus admitted");
+        voice.disconnect_peer("b");
+        let replacement = endpoint.connect(voice.local_addr().unwrap()).await.unwrap();
+        replacement.recv_control().await.unwrap();
+        wait_codec(&voice, "b", VoiceCodecNegotiation::Pending).await;
+        let mut legacy_encoder = CodecKind::ImaAdpcm.create().unwrap();
+        let new_frame = EncodedAudioFrame {
+            sequence: 1,
+            timestamp: 960,
+            codec: CodecKind::ImaAdpcm,
+            payload: legacy_encoder.encode(&voice_waveform(0.2)).unwrap(),
+        };
+        assert!(!voice.channels().push_remote_from(
+            "b",
+            new_frame.clone(),
+            Instant::now(),
+            &old_source
+        ));
+        let (header, payload) = voice_wire_frame(&new_frame);
+        replacement.enqueue_media(header, payload).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while voice
+                .telemetry()
+                .peers
+                .get("b")
+                .is_none_or(|p| p.jitter.received != 1)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement gets its own audio sequence and decoder state");
+        // A delayed old cleanup cannot retire the replacement's decoder.
+        voice.channels().remove_peer_from("b", &old_source);
+        let new_frame = EncodedAudioFrame {
+            sequence: 2,
+            timestamp: 1920,
+            ..new_frame
+        };
+        let (header, payload) = voice_wire_frame(&new_frame);
+        replacement.enqueue_media(header, payload).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while voice
+                .telemetry()
+                .peers
+                .get("b")
+                .is_none_or(|p| p.jitter.received < 2)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("old source cleanup does not remove replacement audio");
+        voice.stop().await;
+        endpoint.close();
+    })
+    .await
+    .expect("bounded real QUIC early datagram and source-instance isolation");
+}
+
+#[cfg(not(feature = "opus-voice"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_feature_disabled_does_not_negotiate_remote_opus() {
+    let aid = QuicIdentity::generate().unwrap();
+    let bid = QuicIdentity::generate().unwrap();
+    let mut voice = VoiceSession::start(
+        UdpAdapter::new("a"),
+        "a".into(),
+        &aid,
+        vec![trusted("b", &bid)],
+        config(),
+    )
+    .await
+    .unwrap();
+    assert!(!voice.channels().opus_available());
+    let (endpoint, raw) = raw_voice_peer(&voice, &aid, &bid).await;
+    raw.send_control(codec_hello("b", true)).await.unwrap();
+    wait_codec(&voice, "b", VoiceCodecNegotiation::Legacy).await;
+    capture_voice_ticks(&voice.channels(), 4).await;
+    next_voice_codec(&raw, CodecKind::ImaAdpcm).await;
+    voice.stop().await;
+    endpoint.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_operation_revocation_blocks_both_variants_without_closing_presence_bridge() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let cid = QuicIdentity::generate().unwrap();
+        let cfg = config();
+        let desired = AudioControls::new(&cfg.audio);
+        let gate = lanvox_audio::AudioOperationGate::new();
+        assert!(gate.enable());
+        let (bridge, latest, _incoming) = member_bridge([61; 16], None);
+        let mut voice = VoiceSession::start_with_controls_and_member_sync(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("legacy", &bid), trusted("modern", &cid)],
+            cfg,
+            desired.for_operation(gate.clone()),
+            Some(bridge),
+        )
+        .await
+        .unwrap();
+        let (legacy_endpoint, legacy) = raw_voice_peer(&voice, &aid, &bid).await;
+        let (modern_endpoint, modern) = raw_voice_peer(&voice, &aid, &cid).await;
+        legacy
+            .send_control(codec_hello("legacy", false))
+            .await
+            .unwrap();
+        let mut hello = codec_hello("modern", true);
+        if let SignalingMessage::Hello {
+            member_state_v2, ..
+        } = &mut hello
+        {
+            *member_state_v2 = true;
+        }
+        modern.send_control(hello).await.unwrap();
+        let modern_codec = if voice.channels().opus_available() {
+            CodecKind::Opus
+        } else {
+            CodecKind::ImaAdpcm
+        };
+        wait_codec(
+            &voice,
+            "modern",
+            if modern_codec == CodecKind::Opus {
+                VoiceCodecNegotiation::OpusV1
+            } else {
+                VoiceCodecNegotiation::Legacy
+            },
+        )
+        .await;
+        capture_voice_ticks(&voice.channels(), 6).await;
+        next_voice_codec(&legacy, CodecKind::ImaAdpcm).await;
+        next_voice_codec(&modern, modern_codec).await;
+        assert!(gate.revoke());
+        desired.set_audio_state(false, false, NoiseSuppressionMode::Off);
+        // Datagrams already admitted before revoke may still arrive. Drain
+        // until quiet, then test fresh captures against both sending choices.
+        for peer in [&legacy, &modern] {
+            while matches!(
+                tokio::time::timeout(Duration::from_millis(80), peer.recv_media()).await,
+                Ok(Ok(_))
+            ) {}
+        }
+        let encoded = voice.telemetry().encoded_frames;
+        capture_voice_ticks(&voice.channels(), 8).await;
+        assert_eq!(voice.telemetry().encoded_frames, encoded);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), legacy.recv_media())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), modern.recv_media())
+                .await
+                .is_err()
+        );
+        // Signed member-state remains separate from media permission.
+        latest.send_replace(Some(vec![7, 8, 9]));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), modern.recv_control())
+                .await
+                .unwrap()
+                .unwrap(),
+            SignalingMessage::MemberStateUpdateV2(vec![7, 8, 9])
+        );
+        assert_eq!(voice.voice_codec_status().len(), 2);
+        voice.stop().await;
+        legacy_endpoint.close();
+        modern_endpoint.close();
+    })
+    .await
+    .expect("bounded operation gate applies to both codecs and preserves signed control");
+}
+
+#[test]
+fn codec_status_serialization_has_only_the_three_valid_choices() {
+    for (negotiation, codec, expected_negotiation, expected_codec) in [
+        (
+            VoiceCodecNegotiation::Pending,
+            VoiceCodecKind::ImaAdpcm,
+            "pending",
+            "ima_adpcm",
+        ),
+        (
+            VoiceCodecNegotiation::Legacy,
+            VoiceCodecKind::ImaAdpcm,
+            "legacy",
+            "ima_adpcm",
+        ),
+        (
+            VoiceCodecNegotiation::OpusV1,
+            VoiceCodecKind::Opus,
+            "opus_v1",
+            "opus",
+        ),
+    ] {
+        assert_eq!(negotiation.codec(), codec);
+        let value = serde_json::to_value(VoiceCodecStatus {
+            peer_id: "peer".into(),
+            codec,
+            negotiation,
+        })
+        .unwrap();
+        assert_eq!(value["codec"], expected_codec);
+        assert_eq!(value["negotiation"], expected_negotiation);
+    }
 }

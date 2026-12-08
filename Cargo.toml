@@ -37,6 +37,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 lanvox-proto = { path = "crates/lanvox-proto" }
 lanvox-net = { path = "crates/lanvox-net" }
 lanvox-transport = { path = "crates/lanvox-transport" }
-lanvox-audio = { path = "crates/lanvox-audio" }
+lanvox-audio = { path = "crates/lanvox-audio", default-features = false }
 lanvox-video = { path = "crates/lanvox-video" }
 lanvox-core = { path = "crates/lanvox-core" }

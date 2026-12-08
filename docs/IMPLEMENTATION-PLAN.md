@@ -252,6 +252,24 @@ main 推送和 main 上手动运行新增 Windows NSIS/MSI、Android ARM64 APK/A
 
 本阶段不承诺无缝 Activity 重建：旧系统权限回调未返回时拒绝新准备。Exit 同步关 gate 并派发精确 stop，不阻塞 Android 主线程等 JNI 回执；已进入设备/transport/Quinn/OS 的在途内容不可追回。构造屏障和 fake native 不等于真实 CPAL、权限、来电、锁屏、通知、蓝牙及后台验收，跨运营商双设备也未验收。后续 Opus、FEC、全局 PTT、硬件和平台任务保持未完成。
 
+## 阶段 12：按认证连接协商的 Opus 语音
+
+本阶段已完成真实 libopus 1.6.1（`opus` 0.4.0 / `opusic-sys` 0.7.9）接入。Hello 增加可选 `opus_voice_v1` 能力位，旧客户端仍选择 IMA-ADPCM；每条已认证 QUIC 连接独立处于 pending、legacy 或 OpusV1，支持晚到 Hello、冲突能力关闭、连接替换和同房间混合版本。采集时只处理一次 DSP 与时钟，同时生成有界的 ADPCM/Opus 两个变体；接收端按连接维护独立解码器和 PLC 状态。
+
+音频包在进入解码器前统一校验 marker、长度、单声道、48 kHz、20 ms（960 样本）和最大 512 字节。队列、jitter、混音帧、CPAL 输出游标都携带连接 source token；连接退休会清除已取出的插值缓存，旧 source 的迟到包不能污染替代连接。Tauri 只读导出每个已认证连接的实际发送编码，前端以 pending/兼容/Opus 逐成员显示，旧后端或异常 DTO 显示未知。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 音频与协议 | Opus feature-on audio 38 项、feature-off audio 38 项、core feature-on 97 项、core feature-off 96 项全部通过；包含真实 Opus 编解码/PLC、三成员混合 QUIC、late Hello、早到 Opus 丢弃、冲突能力、重连 source 隔离和永久 operation gate；日志 `stage12-audio-opus.log`、`stage12-audio-legacy.log`、`stage12-core-opus.log`、`stage12-core-legacy.log` |
+| 桌面与前端 | Tauri 测试 56 项、根工作区严格 all-targets Clippy、Tauri 严格 Clippy、生产构建及 Playwright 66 项（2 workers）通过；日志 `stage12-tauri-test.log`、`stage12-clippy-workspace.log`、`stage12-clippy-tauri.log`、`stage12-frontend-build.log`、`stage12-frontend-playwright.log` |
+| Android 与原生库 | Android ARM64 Tauri Rust check、`:app:compileArm64DebugKotlin`、CMake 实际 ARM64 Opus `.so` 链接通过；探针 ELF 为 AArch64，LOAD 段 16 KB 对齐，依赖 API 24 公共库；日志 `stage12-android-rust.log`、`stage12-android-kotlin.log`、`opus-probe-android-cdylib.log`、`opus-probe-android-elf.log` |
+| 工具链与发布 | `check-release.mjs`、Android 准备脚本 4 项测试、两工作区 fmt/diff-check 通过。CI run [47984943367](https://github.com/YGHFv/LanVox/actions/runs/47984943367) 的 Windows 安装包、签名 Android APK/AAB 和 Docker 镜像均成功；Windows 包已下载到 `.packaging/downloads/ci-stage12-windows/` |
+| 限制 | 本阶段关闭 Opus in-band FEC、原生 DTX、AEC、游戏音频和硬件编码；Opus 原生库探针与编译不等于真实手机播放、后台生命周期、跨运营商 IPv6、弱网、CPU/电池或听感验收。未安装 APK、未操作手机。 |
+
+集中验证先修复 close 路径在稳定 Rust 上不可用的 `BTreeMap::drain`，改为 `mem::take` 后逐连接退休；relay 音频 fixture 改用 400 Hz 正弦波，避免 Opus high-pass 消除直流输入，保留两端真实非静音断言。设备输出游标增加 source 退休门禁，清除 PCM、插值和 resampler 状态。失败日志均保留在 `.packaging/validation/`。
+
+后续仍需单独实施接收端 Opus FEC、Windows 全局 PTT、AEC/真实 DeepFilterNet3、硬件媒体、SuperNode/SFU、Android 屏幕共享/helper 及真实双设备和跨运营商验收；不能把本阶段编译或回环测试写成这些能力已完成。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。

@@ -4,8 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Bundled static libopus; CMake and the platform C/C++ toolchain are required.
+opus-voice = ["dep:opus", "dep:opusic-sys"]
+
 [dependencies]
-# No ASIO SDK, libopus, CMake, or bindgen/clang is required on Windows.
+# No ASIO SDK or bindgen is required. Opus uses pre-generated native bindings.
+opus = { version = "=0.4.0", optional = true }
+# Pin the reviewed bundled libopus 1.6.1 source independently of the wrapper's range.
+opusic-sys = { version = "=0.7.9", optional = true }
 cpal = { version = "0.15.3", default-features = false }
 crossbeam-queue = "0.3"
 nnnoiseless = { version = "0.5.2", default-features = false }

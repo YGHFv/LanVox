@@ -25,6 +25,7 @@ import {
   type RemotePeerVideoStats,
   type RoomSnapshot,
   type RoomVoiceStatus,
+  type VoiceCodecStatus,
   type VideoCapabilities,
   normalizePeerMemberState,
 } from "../lib/lanvoxApi";
@@ -142,6 +143,7 @@ interface LanVoxStore {
   roomIpv6Helpers: DockerIpv6AssistHelper[];
   remoteVideoPeers: RemotePeerVideoStats[];
   audioTelemetry: AudioTelemetry;
+  voiceCodecs: VoiceCodecStatus[];
   voiceLifecycle: RoomVoiceStatus | null;
   voicePending: boolean;
   voiceError: string | null;
@@ -245,12 +247,31 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   let voiceQuerySerial = 0;
   let voiceFence: RoomVoiceStatus | null = null;
   let voicePoll: { epoch: number; promise: Promise<void> } | null = null;
+  let codecPoll: { epoch: number; promise: Promise<void> } | null = null;
   const invalidateVoice = () => {
     ++voiceEpoch;
     ++voiceQuerySerial;
     voiceFence = null;
     voicePoll = null;
-    set({ voiceLifecycle: null, voicePending: false, voiceError: null });
+    codecPoll = null;
+    set({ voiceLifecycle: null, voicePending: false, voiceError: null, voiceCodecs: [] });
+  };
+  const refreshVoiceCodecs = (): Promise<void> => {
+    if (!get().snapshot.connected || get().busy) return Promise.resolve();
+    if (codecPoll?.epoch === voiceEpoch) return codecPoll.promise;
+    const epoch = voiceEpoch;
+    const promise: Promise<void> = lanvoxApi.getVoiceCodecStatus().then((voiceCodecs) => {
+      if (epoch !== voiceEpoch || !get().snapshot.connected || get().busy) return;
+      const peers = new Set(get().snapshot.peers.map((peer) => peer.peer_id));
+      set({ voiceCodecs: voiceCodecs.filter((codec) => peers.has(codec.peer_id)) });
+    }).catch(() => {
+      // Old backends do not expose this read-only command. Never invent a codec.
+      if (epoch === voiceEpoch) set({ voiceCodecs: [] });
+    }).finally(() => {
+      if (codecPoll?.promise === promise) codecPoll = null;
+    });
+    codecPoll = { epoch, promise };
+    return promise;
   };
   const refreshVoiceLifecycle = (): Promise<void> => {
     if (!get().snapshot.connected || get().platformInfo?.os !== "android") return Promise.resolve();
@@ -306,7 +327,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     set({ snapshot: {
       ...snapshot, selected_media_path: selectedMediaPath(snapshot),
       peers: snapshot.peers.map(normalizePeerMemberState), logs: snapshot.logs.slice(-300),
-    }, initialized: true });
+    }, voiceCodecs: get().voiceCodecs.filter((codec) => snapshot.connected && snapshot.peers.some((peer) => peer.peer_id === codec.peer_id)), initialized: true });
   };
   const persistProfile = () => {
     try {
@@ -728,6 +749,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     roomIpv6Helpers: [],
     remoteVideoPeers: [],
     audioTelemetry: emptyAudioTelemetry(),
+    voiceCodecs: [],
     voiceLifecycle: null,
     voicePending: false,
     voiceError: null,
@@ -1247,10 +1269,12 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
           if (isTauri && !disposed) {
             void refreshVoiceLifecycle();
+            void refreshVoiceCodecs();
             let audioInFlight = false;
             telemetryTimer = setInterval(() => {
               if (disposed) return;
               void refreshVoiceLifecycle();
+              void refreshVoiceCodecs();
               if (!audioInFlight) {
                 audioInFlight = true;
                 const epoch = voiceEpoch;

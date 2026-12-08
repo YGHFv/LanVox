@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use lanvox_audio::{
     AudioChannels, AudioControls, AudioDeviceSelection, AudioError, AudioPipelineConfig,
-    AudioRuntime, AudioTelemetry, CodecKind, EncodedAudioFrame,
+    AudioReceiveSource, AudioRuntime, AudioTelemetry, CodecKind, EncodedAudioFrame,
 };
 use lanvox_net::{AsyncDatagramSocket, NetworkAdapter};
 use lanvox_proto::{
@@ -36,6 +36,47 @@ pub const VIDEO_MEDIA_STREAM_ID: u16 = 2;
 const VIDEO_RECEIVE_QUEUE_CAPACITY: usize = 256;
 const MEMBER_PACKET_LIMIT: usize = 1200;
 const MEMBER_CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCodecKind {
+    ImaAdpcm,
+    Opus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum VoiceCodecNegotiation {
+    Pending = 0,
+    Legacy = 1,
+    OpusV1 = 2,
+}
+
+impl VoiceCodecNegotiation {
+    fn load(selection: &AtomicU8) -> Self {
+        match selection.load(Ordering::Acquire) {
+            2 => Self::OpusV1,
+            1 => Self::Legacy,
+            _ => Self::Pending,
+        }
+    }
+    fn codec(self) -> VoiceCodecKind {
+        if self == Self::OpusV1 {
+            VoiceCodecKind::Opus
+        } else {
+            VoiceCodecKind::ImaAdpcm
+        }
+    }
+}
+
+/// The actual local sending choice for one current authenticated connection.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VoiceCodecStatus {
+    pub peer_id: String,
+    pub codec: VoiceCodecKind,
+    pub negotiation: VoiceCodecNegotiation,
+}
 
 #[derive(Debug, Clone)]
 pub struct TrustedVoicePeer {
@@ -81,6 +122,8 @@ struct PeerConnection {
     receiver: JoinHandle<()>,
     member_sender: JoinHandle<()>,
     finished: Arc<AtomicBool>,
+    source: AudioReceiveSource,
+    codec: Arc<AtomicU8>,
     outbound: bool,
 }
 
@@ -479,34 +522,44 @@ impl VoiceSession {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
-                    while let Some(frame) = channels.try_encoded() {
-                        let mut payload = Vec::with_capacity(frame.payload.len() + 1);
-                        payload.push(frame.codec as u8);
-                        payload.extend_from_slice(&frame.payload);
-                        let payload = Bytes::from(payload);
-                        let header = MediaPacketHeader {
-                            version: MEDIA_PROTO_VERSION,
-                            packet_type: MediaPacketType::Voice,
-                            flags: MediaFlags::new(MediaFlags::END_OF_FRAME),
-                            stream_id: VOICE_STREAM_ID,
-                            packet_seq: frame.sequence,
-                            frame_id: frame.timestamp / 960,
-                            timestamp: frame.timestamp,
-                            frag_index: 0,
-                            frag_count: 1,
-                            payload_len: payload.len() as u16,
-                        };
-                        for peer in connections.lock().unwrap().values() {
-                            if peer.finished.load(Ordering::Acquire)
+                    while let Some(frame) = channels.try_encoded_variants() {
+                        let peers: Vec<_> = connections
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .map(|peer| {
+                                (
+                                    peer.transport.clone(),
+                                    peer.finished.clone(),
+                                    VoiceCodecNegotiation::load(&peer.codec),
+                                )
+                            })
+                            .collect();
+                        // One DSP tick, at most two immutable wire payloads; no
+                        // encoding, allocation or transport admission under the map lock.
+                        let legacy = voice_wire_frame(&frame.legacy);
+                        let opus = frame.opus.as_ref().map(voice_wire_frame);
+                        for (transport, finished, selection) in peers {
+                            let selected = if selection == VoiceCodecNegotiation::OpusV1 {
+                                opus.as_ref()
+                            } else {
+                                Some(&legacy)
+                            };
+                            let Some((header, payload)) = selected else {
+                                continue;
+                            };
+                            // An absent Opus frame is loss, never a per-frame
+                            // codec fallback. Permanent operation revocation is
+                            // checked immediately before each queue admission.
+                            if finished.load(Ordering::Acquire)
+                                || !channels.controls().media_permitted()
                                 || channels.controls().is_muted()
                             {
                                 continue;
                             }
                             // Voice packet type enters the transport's existing
                             // QosPriority::Voice strict-priority queue, never a stream.
-                            if let Err(error) =
-                                peer.transport.enqueue_media(header, payload.clone())
-                            {
+                            if let Err(error) = transport.enqueue_media(*header, payload.clone()) {
                                 tracing::debug!(%error, "voice packet dropped at transport boundary");
                             }
                         }
@@ -642,6 +695,11 @@ impl VoiceSession {
     }
     pub fn channels(&self) -> AudioChannels {
         self.channels.clone()
+    }
+
+    /// Whether this runtime initialized the optional native Opus encoder and decoder.
+    pub fn opus_available(&self) -> bool {
+        self.channels.opus_available()
     }
     pub fn telemetry(&self) -> AudioTelemetry {
         self.controls.telemetry()
@@ -788,9 +846,30 @@ impl VoiceSession {
     }
 
     pub fn disconnect_peer(&self, peer_id: &str) {
-        self.connections.lock().unwrap().remove(peer_id);
-        self.channels.remove_peer(peer_id);
+        if let Some(peer) = self.connections.lock().unwrap().remove(peer_id) {
+            peer.finished.store(true, Ordering::Release);
+            self.channels.remove_peer_from(peer_id, &peer.source);
+        }
         self.remote_video.lock().unwrap().remove_peer(peer_id);
+    }
+
+    pub fn voice_codec_status(&self) -> Vec<VoiceCodecStatus> {
+        self.connections
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(peer_id, peer)| {
+                if peer.finished.load(Ordering::Acquire) {
+                    return None;
+                }
+                let negotiation = VoiceCodecNegotiation::load(&peer.codec);
+                Some(VoiceCodecStatus {
+                    peer_id: peer_id.clone(),
+                    codec: negotiation.codec(),
+                    negotiation,
+                })
+            })
+            .collect()
     }
 
     /// Close the old immutable TLS allowlist's pin window until a new session
@@ -817,7 +896,17 @@ impl VoiceSession {
         for task in &self.tasks {
             task.abort();
         }
-        self.connections.lock().unwrap().clear();
+        // Retire each source before dropping its worker. `AudioChannels::remove_peer`
+        // is intentionally only the unscoped legacy path; managed connections
+        // must fence queued frames with their exact source identity.
+        let peers: Vec<_> = {
+            let mut connections = self.connections.lock().unwrap();
+            std::mem::take(&mut *connections).into_iter().collect()
+        };
+        for (peer_id, peer) in peers {
+            peer.finished.store(true, Ordering::Release);
+            self.channels.remove_peer_from(&peer_id, &peer.source);
+        }
         self.media.take();
         self.remote_video.lock().unwrap().clear_decoders();
         if let Some(endpoint) = &self.endpoint {
@@ -875,22 +964,30 @@ fn register_peer(
             return;
         }
     }
-    peers.remove(&peer_id);
-    media.channels.remove_peer(&peer_id);
+    if let Some(previous) = peers.remove(&peer_id) {
+        previous.finished.store(true, Ordering::Release);
+        media.channels.remove_peer_from(&peer_id, &previous.source);
+    }
     media.video.lock().unwrap().remove_peer(&peer_id);
     let transport = Arc::new(transport);
     let finished = Arc::new(AtomicBool::new(false));
+    let source = AudioReceiveSource::new(finished.clone());
+    let codec = Arc::new(AtomicU8::new(VoiceCodecNegotiation::Pending as u8));
+    let local_opus = media.channels.opus_available();
     let (capability_tx, capability_rx) = watch::channel(false);
     let member_sender = spawn_member_sender(
         transport.clone(),
         local_id.to_owned(),
         media.member_sync.clone(),
         capability_rx,
+        local_opus,
     );
     let sender_abort = member_sender.abort_handle();
     let receiver = {
         let transport = transport.clone();
         let finished = finished.clone();
+        let source = source.clone();
+        let codec = codec.clone();
         let media = media.clone();
         let id = peer_id.clone();
         let connections = Arc::downgrade(connections);
@@ -902,7 +999,9 @@ fn register_peer(
                         Ok((header, payload)) => {
                             if finished.load(Ordering::Acquire) { break; }
                             if let Some(frame) = parse_voice_packet(&header, &payload) {
-                                media.channels.push_remote(&id, frame, Instant::now());
+                                if frame.codec != CodecKind::Opus || VoiceCodecNegotiation::load(&codec) == VoiceCodecNegotiation::OpusV1 {
+                                    media.channels.push_remote_from(&id, frame, Instant::now(), &source);
+                                }
                             } else if header.packet_type == MediaPacketType::Video
                                 && header.stream_id == VIDEO_MEDIA_STREAM_ID as u8
                             {
@@ -924,15 +1023,17 @@ fn register_peer(
                     },
                     control = transport.recv_control() => match control {
                         // Pin bindings, not a self-asserted Hello, are identity.
-                        Ok(SignalingMessage::Hello { peer_id, protocol_version, member_state_v2, .. }) => {
+                        Ok(SignalingMessage::Hello { peer_id, protocol_version, member_state_v2, opus_voice_v1, .. }) => {
                             if peer_id != id || protocol_version != 1
-                                || advertised_capability.is_some_and(|previous| previous != member_state_v2)
+                                || advertised_capability.is_some_and(|previous| previous != (member_state_v2, opus_voice_v1))
                             { break; }
-                            advertised_capability = Some(member_state_v2);
+                            advertised_capability = Some((member_state_v2, opus_voice_v1));
+                            let selected = if local_opus && opus_voice_v1 { VoiceCodecNegotiation::OpusV1 } else { VoiceCodecNegotiation::Legacy };
+                            codec.store(selected as u8, Ordering::Release);
                             capability_tx.send_replace(member_state_v2);
                         },
                         Ok(SignalingMessage::MemberStateUpdateV2(packet)) => {
-                            if advertised_capability != Some(true) || packet.len() > MEMBER_PACKET_LIMIT { continue; }
+                            if !advertised_capability.is_some_and(|(member, _)| member) || packet.len() > MEMBER_PACKET_LIMIT { continue; }
                             if let (Some(bridge), Some(fingerprint)) = (&media.member_sync, transport.peer_fingerprint()) {
                                 if !finished.load(Ordering::Acquire) {
                                     let _ = bridge.incoming.try_send(AuthenticatedMemberUpdate {
@@ -954,6 +1055,7 @@ fn register_peer(
             // locks. Serialize cleanup with registration so an exiting old
             // worker cannot remove a replacement connection's media state.
             let was_active = !finished.swap(true, Ordering::AcqRel);
+            media.channels.remove_peer_from(&id, &source);
             sender_abort.abort();
             transport.close();
             if was_active {
@@ -963,7 +1065,6 @@ fn register_peer(
                         .get(&id)
                         .is_some_and(|peer| Arc::ptr_eq(&peer.finished, &finished))
                     {
-                        media.channels.remove_peer(&id);
                         media.video.lock().unwrap().remove_peer(&id);
                     }
                 }
@@ -977,6 +1078,8 @@ fn register_peer(
             receiver,
             member_sender,
             finished,
+            source,
+            codec,
             outbound,
         },
     );
@@ -989,6 +1092,7 @@ fn spawn_member_sender(
     local_id: String,
     bridge: Option<MemberSyncBridge>,
     mut capability: watch::Receiver<bool>,
+    opus_voice_v1: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let hello = SignalingMessage::Hello {
@@ -996,6 +1100,7 @@ fn spawn_member_sender(
             display_name: String::new(),
             protocol_version: 1,
             member_state_v2: bridge.is_some(),
+            opus_voice_v1,
         };
         if !matches!(
             tokio::time::timeout(MEMBER_CONTROL_TIMEOUT, transport.send_control(hello)).await,
@@ -1045,7 +1150,8 @@ fn parse_voice_packet(header: &MediaPacketHeader, payload: &[u8]) -> Option<Enco
     }
     let (&marker, data) = payload.split_first()?;
     let codec = CodecKind::try_from(marker).ok()?;
-    if data.len() != codec.payload_len() {
+    // PCM16 remains local-only and cannot fit the voice datagram profile.
+    if codec == CodecKind::Pcm16 || codec.validate_payload(data).is_err() {
         return None;
     }
     Some(EncodedAudioFrame {
@@ -1054,6 +1160,27 @@ fn parse_voice_packet(header: &MediaPacketHeader, payload: &[u8]) -> Option<Enco
         codec,
         payload: data.to_vec(),
     })
+}
+
+fn voice_wire_frame(frame: &EncodedAudioFrame) -> (MediaPacketHeader, Bytes) {
+    let mut payload = Vec::with_capacity(frame.payload.len() + 1);
+    payload.push(frame.codec as u8);
+    payload.extend_from_slice(&frame.payload);
+    (
+        MediaPacketHeader {
+            version: MEDIA_PROTO_VERSION,
+            packet_type: MediaPacketType::Voice,
+            flags: MediaFlags::new(MediaFlags::END_OF_FRAME),
+            stream_id: VOICE_STREAM_ID,
+            packet_seq: frame.sequence,
+            frame_id: frame.timestamp / 960,
+            timestamp: frame.timestamp,
+            frag_index: 0,
+            frag_count: 1,
+            payload_len: payload.len() as u16,
+        },
+        Bytes::from(payload),
+    )
 }
 
 #[cfg(test)]

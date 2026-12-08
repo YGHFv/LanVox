@@ -9,11 +9,14 @@ pub mod jitter;
 pub mod mixer;
 pub mod pipeline;
 
-pub use codec::{AudioFrame, CodecKind, EncodedAudioFrame, ImaAdpcmCodec, Pcm16Codec, VoiceCodec};
+pub use codec::{
+    AudioFrame, CodecKind, EncodedAudioFrame, EncodedAudioVariants, ImaAdpcmCodec, OpusCodec,
+    Pcm16Codec, VoiceCodec, MAX_OPUS_PAYLOAD_BYTES,
+};
 pub use device::{list_audio_devices, AudioDeviceInfo, AudioDeviceSelection, DeviceAudioStream};
 pub use pipeline::{
-    AudioChannels, AudioControls, AudioOperationGate, AudioRuntime, AudioTelemetry,
-    LoopbackAudioHarness,
+    AudioChannels, AudioControls, AudioOperationGate, AudioReceiveSource, AudioRuntime,
+    AudioTelemetry, LoopbackAudioHarness,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,8 @@ pub enum AudioError {
     InvalidFrame(&'static str),
     #[error("unsupported codec marker: {0}")]
     UnsupportedCodec(u8),
+    #[error("audio codec error: {0}")]
+    Codec(&'static str),
     #[error("this voice pipeline requires 48 kHz / 20 ms frames")]
     UnsupportedConfiguration,
     #[error("audio device error: {0}")]
@@ -72,7 +77,9 @@ pub struct AudioPipelineConfig {
     /// Suppress voice packets while the VAD is not speaking.
     #[serde(default = "enabled_by_default")]
     pub dtx_enabled: bool,
+    /// Legacy preference only: Opus in-band FEC is not implemented and stays off.
     pub enable_opus_fec: bool,
+    /// Legacy preference only: native Opus DTX stays off; use capture dtx_enabled.
     pub enable_opus_dtx: bool,
     pub noise_suppression: NoiseSuppressionMode,
     pub system_capture: SystemAudioCaptureMode,

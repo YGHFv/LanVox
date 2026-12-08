@@ -1,6 +1,6 @@
 //! End-to-end Docker relay validation uses real UDP and inner pinned QUIC.
 use super::*;
-use lanvox_audio::{dsp::rms, AudioFrame, FRAME_SAMPLES};
+use lanvox_audio::{dsp::rms, AudioFrame};
 use lanvox_net::adapters::DockerDirectAdapter;
 use lanvox_server::relay::{RelayProvisionSnapshot, RelayV2Server};
 use lanvox_video::{
@@ -135,10 +135,14 @@ async fn relay_roundtrip(address: &str) {
         let (mut heard_a, mut heard_b) = (false, false);
         for _ in 0..30 {
             ac.push_capture(AudioFrame {
-                samples: [0.2; FRAME_SAMPLES],
+                samples: std::array::from_fn(|n| {
+                    (n as f32 * std::f32::consts::TAU * 400.0 / 48_000.0).sin() * 0.2
+                }),
             });
             bc.push_capture(AudioFrame {
-                samples: [0.3; FRAME_SAMPLES],
+                samples: std::array::from_fn(|n| {
+                    (n as f32 * std::f32::consts::TAU * 400.0 / 48_000.0).sin() * 0.3
+                }),
             });
             while let Some(frame) = ac.try_playback() {
                 heard_a |= rms(&frame.samples) > 0.05;

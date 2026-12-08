@@ -10,6 +10,9 @@ $scratch = Join-Path $repo ('.packaging/android-' + [guid]::NewGuid().ToString('
 $credentialNames = @('ANDROID_KEYSTORE_FILE', 'ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD', 'GRADLE_OPTS')
 $saved = @{}
 foreach ($name in $credentialNames) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+$nativeVariableNames = @('ANDROID_NDK_HOME', 'ANDROID_PLATFORM', 'ANDROID_STL')
+$savedNative = @{}
+foreach ($name in $nativeVariableNames) { $savedNative[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
     Set-Location -LiteralPath $repo
     $env:GRADLE_OPTS = "$env:GRADLE_OPTS -Dorg.gradle.configuration-cache=false -Dorg.gradle.daemon=false"
@@ -19,6 +22,11 @@ try {
     if (-not $env:ANDROID_HOME -or -not (Test-Path -LiteralPath $env:ANDROID_HOME)) { throw 'Set ANDROID_HOME to the Android SDK.' }
     if (-not $env:NDK_HOME) { $env:NDK_HOME = Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358' }
     if (-not (Test-Path -LiteralPath $env:NDK_HOME)) { throw 'Install Android NDK 28.2.13676358.' }
+    # The bundled Opus build consumes these names; keep the same NDK/API as CPAL.
+    $env:ANDROID_NDK_HOME = $env:NDK_HOME
+    $env:ANDROID_PLATFORM = 'android-24'
+    $env:ANDROID_STL = 'c++_shared'
+    if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { throw 'Install CMake 3.16 or newer and add it to PATH for bundled Opus.' }
     if (-not $env:JAVA_HOME -or -not (Test-Path -LiteralPath $env:JAVA_HOME)) { throw 'Set JAVA_HOME to JDK 21 or newer.' }
     $keytool = Join-Path $env:JAVA_HOME ('bin/keytool' + $(if ($IsWindows) { '.exe' } else { '' }))
     $jarsigner = Join-Path $env:JAVA_HOME ('bin/jarsigner' + $(if ($IsWindows) { '.exe' } else { '' }))
@@ -101,6 +109,7 @@ try {
     Write-Host "Verified Android packages: $output"
 } finally {
     foreach ($name in $credentialNames) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    foreach ($name in $nativeVariableNames) { [Environment]::SetEnvironmentVariable($name, $savedNative[$name], 'Process') }
     $scratchFull = [IO.Path]::GetFullPath($scratch)
     $packagingRoot = [IO.Path]::GetFullPath((Join-Path $repo '.packaging')) + [IO.Path]::DirectorySeparatorChar
     if (-not $scratchFull.StartsWith($packagingRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe temporary directory.' }

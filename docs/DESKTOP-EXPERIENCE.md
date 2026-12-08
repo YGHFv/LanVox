@@ -78,7 +78,7 @@
 | Windows 独立观看 | 已接入 GDI CPU 子窗口路径及 Canvas 回退，D3D11／wgpu swapchain、GPU 硬解与零拷贝仍待实现 |
 | 游戏内透明 overlay | 未实现，设置显示待接入并禁用；可用的是房间浮动小窗或独立置顶观看窗口 |
 | 进程 loopback | 未接入，进程内录选择禁用；当前共享提示仅声明麦克风语音，系统版本支持标志不等于正在录制进程声音 |
-| AEC／语音 FEC | 未接入，设置显示待接入并禁用；当前语音编码为 IMA-ADPCM，不能宣称已经采用 Opus FEC 或回声参考消除 |
+| AEC／语音 FEC | 未接入，设置显示待接入并禁用；当前已按认证连接协商 Opus 或 IMA-ADPCM，但 Opus FEC 与回声参考消除仍未接入 |
 | 降噪与静音省包 | RNNoise 已接入；兼容旧 `DeepFilterNet3` 选项的实现是轻量扩展器，未加载 DFN3 模型；静音省包采用 VAD，不等于编码器原生 DTX 或 FEC |
 | 视频码率 | OpenH264 允许正常码率跳帧；跳帧不消耗传输帧号，不作为编码故障触发 IDR 重试。阶段 9 已接入真实发送压力及保守策略恢复，桌面满队列时采集前跳帧；详见 [NETWORK-FEEDBACK.md](NETWORK-FEEDBACK.md)，仍不等于 GCC 或可用带宽估算 |
 

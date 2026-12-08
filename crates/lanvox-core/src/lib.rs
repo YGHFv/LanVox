@@ -40,7 +40,10 @@ pub use voice_lifecycle::{
     RoomGeneration, RoomVoiceLease, RoomVoicePhase, RoomVoiceStatus, VoiceInterruptionReason,
 };
 pub use voice_session::VIDEO_MEDIA_STREAM_ID;
-pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
+pub use voice_session::{
+    TrustedVoicePeer, VoiceCodecKind, VoiceCodecNegotiation, VoiceCodecStatus, VoiceSession,
+    VoiceSessionConfig, VoiceSessionError,
+};
 
 const MAX_LOG_ENTRIES: usize = 100;
 
@@ -1742,6 +1745,17 @@ impl LanVoxEngine {
             .as_ref()
             .and_then(|room| room.voice.as_ref())
             .map(VoiceSession::channels)
+    }
+
+    /// Current per-connection local sending selection, never cached across reconnects.
+    pub async fn voice_codec_status(&self) -> Vec<VoiceCodecStatus> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|room| room.voice.as_ref())
+            .map(VoiceSession::voice_codec_status)
+            .unwrap_or_default()
     }
 
     pub async fn stop_voice_session(&self) {

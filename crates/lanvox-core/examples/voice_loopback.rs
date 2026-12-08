@@ -253,6 +253,7 @@ async fn main() -> Result<()> {
                 display_name: "spoof".into(),
                 protocol_version: 1,
                 member_state_v2: false,
+                opus_voice_v1: false,
             })
             .await?;
             tokio::time::timeout(Duration::from_secs(3), async {

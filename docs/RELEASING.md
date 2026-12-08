@@ -40,7 +40,7 @@ git push origin v0.1.1
 
 ## Windows 本地打包
 
-需要 PowerShell 7、Rust MSVC、Visual Studio C++ Build Tools、Node.js、pnpm。首次运行 Tauri bundler 会下载 WiX、NSIS 和 WebView2 引导程序，需要访问其下载地址。
+需要 PowerShell 7、Rust MSVC、Visual Studio C++ Build Tools、CMake 3.16 或更新版本、Node.js、pnpm。CMake 需要位于当前构建进程的 PATH，用于静态编译随源码构建的 Opus。首次运行 Tauri bundler 会下载 WiX、NSIS 和 WebView2 引导程序，需要访问其下载地址。
 
 ```powershell
 pnpm --dir apps/desktop install --frozen-lockfile
@@ -55,7 +55,7 @@ cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
 ## Android 本地签名打包
 
-需要 JDK 21 或更新版本，Android SDK Platform 36、Build Tools 36.0.0、NDK 28.2.13676358，以及 `aarch64-linux-android` Rust target。EasyTier 构建还需要主机 protobuf 工具，原生音频依赖需要 CMake。详细说明见 [ANDROID.md](ANDROID.md)。
+需要 JDK 21 或更新版本，Android SDK Platform 36、Build Tools 36.0.0、NDK 28.2.13676358，以及 `aarch64-linux-android` Rust target。EasyTier 构建还需要主机 protobuf 工具，原生音频依赖需要 CMake 3.16 或更新版本并位于 PATH。SDK 安装的 CMake 可将对应 `cmake/<版本>/bin` 加入当前构建终端的 PATH。构建脚本为 Opus 设置与 CPAL 相同的 NDK、API 24 和共享 C++ 运行时，并在退出时恢复这些变量。详细说明见 [ANDROID.md](ANDROID.md)。
 
 ```powershell
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"

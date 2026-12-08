@@ -12,7 +12,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use serde::{Deserialize, Serialize};
 
-use crate::{AudioChannels, AudioError, AudioFrame, FRAME_SAMPLES, SAMPLE_RATE_HZ};
+use crate::{
+    AudioChannels, AudioError, AudioFrame, AudioReceiveSource, FRAME_SAMPLES, SAMPLE_RATE_HZ,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
@@ -227,6 +229,7 @@ impl InputFramer {
 
 struct OutputCursor {
     frame: AudioFrame,
+    sources: Vec<AudioReceiveSource>,
     cursor: usize,
     phase: f64,
     a: f32,
@@ -238,6 +241,7 @@ impl Default for OutputCursor {
     fn default() -> Self {
         Self {
             frame: AudioFrame::default(),
+            sources: Vec::new(),
             cursor: FRAME_SAMPLES,
             phase: 0.0,
             a: 0.0,
@@ -248,23 +252,62 @@ impl Default for OutputCursor {
 }
 
 impl OutputCursor {
+    fn sources_live(&self) -> bool {
+        self.sources.iter().all(|source| !source.is_finished())
+    }
+
+    /// Clear both the currently held PCM block and interpolation state. This
+    /// is required when a source retires after a block has left the bounded
+    /// playback queue but before all resampled output samples were consumed.
+    fn clear(&mut self) {
+        self.frame = AudioFrame::default();
+        self.sources.clear();
+        self.cursor = FRAME_SAMPLES;
+        self.phase = 0.0;
+        self.a = 0.0;
+        self.b = 0.0;
+        self.primed = false;
+    }
+
     fn source(&mut self, channels: &AudioChannels) -> f32 {
+        if !self.sources_live() {
+            self.clear();
+            return 0.0;
+        }
         if self.cursor >= FRAME_SAMPLES {
-            let Some(frame) = channels.try_playback() else {
+            let Some(guarded) = channels.try_playback_guarded() else {
                 return 0.0;
             };
-            self.frame = frame;
+            self.frame = guarded.frame;
+            self.sources = guarded.sources;
+            if !self.sources_live() {
+                self.clear();
+                return 0.0;
+            }
             self.cursor = 0;
         }
         let value = self.frame.samples[self.cursor];
         self.cursor += 1;
-        value
+        if self.sources_live() {
+            value
+        } else {
+            self.clear();
+            0.0
+        }
     }
     fn next(&mut self, channels: &AudioChannels, step: f64) -> f32 {
+        if !self.sources_live() {
+            self.clear();
+            return 0.0;
+        }
         if !self.primed {
             self.a = self.source(channels);
             self.b = self.source(channels);
             self.primed = true;
+        }
+        if !self.sources_live() {
+            self.clear();
+            return 0.0;
         }
         let value = self.a + self.phase as f32 * (self.b - self.a);
         self.phase += step;
@@ -273,7 +316,12 @@ impl OutputCursor {
             self.a = self.b;
             self.b = self.source(channels);
         }
-        value
+        if self.sources_live() {
+            value
+        } else {
+            self.clear();
+            0.0
+        }
     }
 }
 
@@ -327,6 +375,7 @@ where
             config,
             move |data: &mut [T], _| {
                 if !active.load(Ordering::Acquire) {
+                    cursor.clear();
                     data.fill(T::from_sample(0.0));
                     return;
                 }
@@ -501,6 +550,7 @@ impl Drop for DeviceAudioStream {
 mod tests {
     use super::*;
     use crate::{AudioPipelineConfig, LoopbackAudioHarness};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn device_enumeration_is_safe_without_hardware() {
@@ -524,5 +574,60 @@ mod tests {
         assert!(framer.frame.samples[..framer.cursor]
             .iter()
             .all(|x| (*x - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn output_cursor_clears_resampler_state_when_source_retires() {
+        let channels = LoopbackAudioHarness::new(AudioPipelineConfig::default())
+            .unwrap()
+            .channels;
+        let finished = Arc::new(AtomicBool::new(false));
+        let source = AudioReceiveSource::new(finished.clone());
+        let mut cursor = OutputCursor {
+            frame: AudioFrame {
+                samples: [0.75; FRAME_SAMPLES],
+            },
+            sources: vec![source],
+            cursor: 0,
+            phase: 0.25,
+            a: 0.75,
+            b: 0.75,
+            primed: true,
+        };
+        assert!(cursor.next(&channels, 1.0).abs() > 0.1);
+        finished.store(true, Ordering::Release);
+        assert_eq!(cursor.next(&channels, 1.0), 0.0);
+        assert!(cursor.sources.is_empty());
+        assert_eq!(cursor.cursor, FRAME_SAMPLES);
+        assert_eq!(cursor.phase, 0.0);
+        assert_eq!(cursor.a, 0.0);
+        assert_eq!(cursor.b, 0.0);
+        assert!(!cursor.primed);
+    }
+
+    #[test]
+    fn inactive_output_callback_clears_retired_cursor_before_reactivation() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let source = AudioReceiveSource::new(finished.clone());
+        let mut cursor = OutputCursor {
+            frame: AudioFrame {
+                samples: [0.4; FRAME_SAMPLES],
+            },
+            sources: vec![source],
+            cursor: 3,
+            phase: 0.5,
+            a: 0.4,
+            b: 0.4,
+            primed: true,
+        };
+        finished.store(true, Ordering::Release);
+        // This models the callback's inactive branch: it must clear the
+        // resampler even before a later active callback gets a chance to read.
+        cursor.clear();
+        assert!(cursor.sources.is_empty());
+        assert_eq!(cursor.frame.samples[0], 0.0);
+        assert_eq!(cursor.cursor, FRAME_SAMPLES);
+        assert_eq!(cursor.phase, 0.0);
+        assert!(!cursor.primed);
     }
 }

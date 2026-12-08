@@ -37,6 +37,7 @@ impl AudioFrame {
 pub enum CodecKind {
     Pcm16 = 0,
     ImaAdpcm = 1,
+    Opus = 2,
 }
 
 impl TryFrom<u8> for CodecKind {
@@ -45,6 +46,7 @@ impl TryFrom<u8> for CodecKind {
         match value {
             0 => Ok(Self::Pcm16),
             1 => Ok(Self::ImaAdpcm),
+            2 => Ok(Self::Opus),
             other => Err(AudioError::UnsupportedCodec(other)),
         }
     }
@@ -55,14 +57,174 @@ impl CodecKind {
         match self {
             Self::Pcm16 => FRAME_SAMPLES * 2,
             Self::ImaAdpcm => 4 + FRAME_SAMPLES / 2,
+            Self::Opus => panic!("Opus has variable payload length; use payload_bounds"),
         }
     }
 
-    pub fn create(self) -> Box<dyn VoiceCodec> {
+    pub fn payload_bounds(self) -> (usize, usize) {
         match self {
+            Self::Opus => (1, MAX_OPUS_PAYLOAD_BYTES),
+            fixed => (fixed.payload_len(), fixed.payload_len()),
+        }
+    }
+
+    pub fn validate_payload(self, payload: &[u8]) -> Result<(), AudioError> {
+        let (min, max) = self.payload_bounds();
+        if !(min..=max).contains(&payload.len()) {
+            return Err(AudioError::InvalidFrame("invalid codec payload length"));
+        }
+        match self {
+            Self::Pcm16 => Ok(()),
+            Self::ImaAdpcm if payload[2] <= 88 && payload[3] == 0 => Ok(()),
+            Self::ImaAdpcm => Err(AudioError::InvalidFrame("invalid IMA-ADPCM block")),
+            Self::Opus => validate_opus(payload),
+        }
+    }
+
+    pub fn create(self) -> Result<Box<dyn VoiceCodec>, AudioError> {
+        Ok(match self {
             Self::Pcm16 => Box::<Pcm16Codec>::default(),
             Self::ImaAdpcm => Box::<ImaAdpcmCodec>::default(),
+            Self::Opus => Box::new(OpusCodec::new(48)?),
+        })
+    }
+}
+
+pub const MAX_OPUS_PAYLOAD_BYTES: usize = 512;
+
+#[cfg(feature = "opus-voice")]
+fn validate_opus(payload: &[u8]) -> Result<(), AudioError> {
+    let invalid = || AudioError::InvalidFrame("invalid Opus mono 20 ms packet");
+    opus::packet::parse(payload).map_err(|_| invalid())?;
+    if opus::packet::get_nb_channels(payload).map_err(|_| invalid())? != opus::Channels::Mono
+        || opus::packet::get_nb_samples(payload, 48_000).map_err(|_| invalid())? != FRAME_SAMPLES
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "opus-voice"))]
+fn validate_opus(_: &[u8]) -> Result<(), AudioError> {
+    Err(AudioError::UnsupportedCodec(CodecKind::Opus as u8))
+}
+
+/// The constrained LanVox profile. In-band FEC and native Opus DTX stay off.
+pub struct OpusCodec {
+    #[cfg(feature = "opus-voice")]
+    encoder: opus::Encoder,
+    #[cfg(feature = "opus-voice")]
+    decoder: opus::Decoder,
+    losses: u8,
+}
+
+impl OpusCodec {
+    pub fn new(bitrate_kbps: u32) -> Result<Self, AudioError> {
+        if !(16..=96).contains(&bitrate_kbps) {
+            return Err(AudioError::InvalidFrame("Opus bitrate must be 16..96 kbps"));
         }
+        #[cfg(feature = "opus-voice")]
+        {
+            let fail = |_| AudioError::Codec("Opus initialization failed");
+            let mut encoder =
+                opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip)
+                    .map_err(fail)?;
+            encoder
+                .set_bitrate(opus::Bitrate::Bits((bitrate_kbps * 1000) as i32))
+                .map_err(fail)?;
+            encoder.set_vbr(true).map_err(fail)?;
+            encoder.set_vbr_constraint(true).map_err(fail)?;
+            encoder.set_complexity(5).map_err(fail)?;
+            encoder.set_inband_fec(false).map_err(fail)?;
+            encoder.set_dtx(false).map_err(fail)?;
+            encoder.set_packet_loss_perc(0).map_err(fail)?;
+            let decoder = opus::Decoder::new(48_000, opus::Channels::Mono).map_err(fail)?;
+            Ok(Self {
+                encoder,
+                decoder,
+                losses: 0,
+            })
+        }
+        #[cfg(not(feature = "opus-voice"))]
+        Err(AudioError::UnsupportedCodec(CodecKind::Opus as u8))
+    }
+}
+
+impl VoiceCodec for OpusCodec {
+    fn kind(&self) -> CodecKind {
+        CodecKind::Opus
+    }
+
+    fn encode(&mut self, frame: &AudioFrame) -> Result<Vec<u8>, AudioError> {
+        #[cfg(feature = "opus-voice")]
+        {
+            let samples: [f32; FRAME_SAMPLES] = std::array::from_fn(|n| sanitize(frame.samples[n]));
+            let mut output = vec![0; MAX_OPUS_PAYLOAD_BYTES];
+            let length = self
+                .encoder
+                .encode_float(&samples, &mut output)
+                .map_err(|_| AudioError::Codec("Opus encode failed"))?;
+            output.truncate(length);
+            CodecKind::Opus.validate_payload(&output)?;
+            Ok(output)
+        }
+        #[cfg(not(feature = "opus-voice"))]
+        {
+            let _ = frame;
+            Err(AudioError::UnsupportedCodec(2))
+        }
+    }
+
+    fn decode(&mut self, payload: &[u8]) -> Result<AudioFrame, AudioError> {
+        CodecKind::Opus.validate_payload(payload)?;
+        #[cfg(feature = "opus-voice")]
+        {
+            let mut output = AudioFrame::default();
+            let count = self
+                .decoder
+                .decode_float(payload, &mut output.samples, false)
+                .map_err(|_| AudioError::Codec("Opus decode failed"))?;
+            if count != FRAME_SAMPLES {
+                return Err(AudioError::InvalidFrame("invalid Opus output duration"));
+            }
+            output.samples.iter_mut().for_each(|s| *s = sanitize(*s));
+            self.losses = 0;
+            Ok(output)
+        }
+        #[cfg(not(feature = "opus-voice"))]
+        Err(AudioError::UnsupportedCodec(2))
+    }
+
+    fn plc(&mut self) -> AudioFrame {
+        self.losses = self.losses.saturating_add(1);
+        let mut output = AudioFrame::default();
+        #[cfg(feature = "opus-voice")]
+        if self
+            .decoder
+            .decode_float(&[], &mut output.samples, false)
+            .ok()
+            != Some(FRAME_SAMPLES)
+        {
+            return AudioFrame::default();
+        }
+        let gain = if self.losses >= 10 {
+            0.0
+        } else {
+            0.8_f32.powi(self.losses.into())
+        };
+        output
+            .samples
+            .iter_mut()
+            .for_each(|s| *s = sanitize(*s) * gain);
+        output
+    }
+}
+
+fn sanitize(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -75,11 +237,18 @@ pub struct EncodedAudioFrame {
     pub payload: Vec<u8>,
 }
 
+/// Both encodings describe one capture tick and share its sequence/sample clock.
+#[derive(Debug, Clone)]
+pub struct EncodedAudioVariants {
+    pub legacy: EncodedAudioFrame,
+    pub opus: Option<EncodedAudioFrame>,
+}
+
 pub trait VoiceCodec: Send {
     fn kind(&self) -> CodecKind;
     fn encode(&mut self, frame: &AudioFrame) -> Result<Vec<u8>, AudioError>;
     fn decode(&mut self, payload: &[u8]) -> Result<AudioFrame, AudioError>;
-    /// Repeats the last good block with exponential attenuation; never emits NaN.
+    /// Conceals one lost 20 ms block; bounded attenuation eventually silences it.
     fn plc(&mut self) -> AudioFrame;
 }
 
@@ -138,9 +307,7 @@ impl VoiceCodec for Pcm16Codec {
     }
 
     fn decode(&mut self, payload: &[u8]) -> Result<AudioFrame, AudioError> {
-        if payload.len() != self.kind().payload_len() {
-            return Err(AudioError::InvalidFrame("invalid PCM16 block length"));
-        }
+        self.kind().validate_payload(payload)?;
         let mut frame = AudioFrame::default();
         for (sample, bytes) in frame.samples.iter_mut().zip(payload.chunks_exact(2)) {
             *sample = i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.0;
@@ -228,9 +395,7 @@ impl VoiceCodec for ImaAdpcmCodec {
     }
 
     fn decode(&mut self, payload: &[u8]) -> Result<AudioFrame, AudioError> {
-        if payload.len() != self.kind().payload_len() || payload[2] > 88 || payload[3] != 0 {
-            return Err(AudioError::InvalidFrame("invalid IMA-ADPCM block"));
-        }
+        self.kind().validate_payload(payload)?;
         let mut predictor = i32::from(i16::from_le_bytes([payload[0], payload[1]]));
         let mut index = i32::from(payload[2]);
         let mut frame = AudioFrame::default();
@@ -264,8 +429,8 @@ mod tests {
     #[test]
     fn codecs_roundtrip_and_conceal_loss_independently() {
         for (kind, tolerance) in [(CodecKind::Pcm16, 0.00004), (CodecKind::ImaAdpcm, 0.015)] {
-            let mut encoder = kind.create();
-            let mut decoder = kind.create();
+            let mut encoder = kind.create().unwrap();
+            let mut decoder = kind.create().unwrap();
             assert!(decoder.plc().is_silent());
             let input = tone();
             let bytes = encoder.encode(&input).unwrap();
@@ -299,7 +464,7 @@ mod tests {
         assert!(AudioFrame::from_slice(&[0.0; 10]).is_err());
         assert!(CodecKind::try_from(255).is_err());
         for kind in [CodecKind::Pcm16, CodecKind::ImaAdpcm] {
-            let mut codec = kind.create();
+            let mut codec = kind.create().unwrap();
             assert!(codec.decode(&[]).is_err());
             let frame = AudioFrame {
                 samples: [f32::NAN; FRAME_SAMPLES],
@@ -316,5 +481,133 @@ mod tests {
         let mut bytes = codec.encode(&tone()).unwrap();
         bytes[2] = 89;
         assert!(codec.decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn centralized_payload_validation_preserves_fixed_lengths_and_opus_marker() {
+        assert_eq!(CodecKind::try_from(2).unwrap(), CodecKind::Opus);
+        assert_eq!(CodecKind::Opus.payload_bounds(), (1, 512));
+        for kind in [CodecKind::Pcm16, CodecKind::ImaAdpcm] {
+            let payload = kind.create().unwrap().encode(&tone()).unwrap();
+            kind.validate_payload(&payload).unwrap();
+            assert!(kind
+                .validate_payload(&payload[..payload.len() - 1])
+                .is_err());
+            let mut oversized = payload;
+            oversized.push(0);
+            assert!(kind.validate_payload(&oversized).is_err());
+        }
+        assert!(CodecKind::Opus.validate_payload(&[]).is_err());
+        assert!(CodecKind::Opus
+            .validate_payload(&[0; MAX_OPUS_PAYLOAD_BYTES + 1])
+            .is_err());
+        assert!(OpusCodec::new(15).is_err());
+        assert!(OpusCodec::new(97).is_err());
+    }
+
+    #[cfg(not(feature = "opus-voice"))]
+    #[test]
+    fn opus_disabled_build_rejects_marker_two_without_breaking_legacy() {
+        assert!(matches!(
+            CodecKind::Opus.create(),
+            Err(AudioError::UnsupportedCodec(2))
+        ));
+        assert!(matches!(
+            CodecKind::Opus.validate_payload(&[0xf8, 0xff, 0xfe]),
+            Err(AudioError::UnsupportedCodec(2))
+        ));
+        assert!(CodecKind::ImaAdpcm.create().is_ok());
+    }
+
+    #[cfg(feature = "opus-voice")]
+    #[test]
+    fn opus_real_profile_roundtrip_plc_and_native_configuration() {
+        for bitrate in [16, 48, 96] {
+            let mut encoder = OpusCodec::new(bitrate).unwrap();
+            assert_eq!(
+                encoder.encoder.get_bitrate().unwrap(),
+                opus::Bitrate::Bits((bitrate * 1000) as i32)
+            );
+            assert!(encoder.encoder.get_vbr().unwrap());
+            assert!(encoder.encoder.get_vbr_constraint().unwrap());
+            assert_eq!(encoder.encoder.get_complexity().unwrap(), 5);
+            assert!(!encoder.encoder.get_inband_fec().unwrap());
+            assert!(!encoder.encoder.get_dtx().unwrap());
+            assert_eq!(encoder.encoder.get_packet_loss_perc().unwrap(), 0);
+            let mut decoder = OpusCodec::new(48).unwrap();
+            let mut energy = 0.0;
+            for _ in 0..12 {
+                let bytes = encoder.encode(&tone()).unwrap();
+                assert!((1..=MAX_OPUS_PAYLOAD_BYTES).contains(&bytes.len()));
+                assert_eq!(
+                    opus::packet::get_nb_samples(&bytes, 48_000).unwrap(),
+                    FRAME_SAMPLES
+                );
+                let decoded = decoder.decode(&bytes).unwrap();
+                assert!(decoded
+                    .samples
+                    .iter()
+                    .all(|s| s.is_finite() && s.abs() <= 1.0));
+                energy += decoded.samples.iter().map(|s| s * s).sum::<f32>();
+            }
+            assert!(energy > 1.0, "actual lossy decoder must produce the tone");
+            for _ in 0..10 {
+                assert!(decoder
+                    .plc()
+                    .samples
+                    .iter()
+                    .all(|s| s.is_finite() && s.abs() <= 1.0));
+            }
+            assert!(decoder.plc().is_silent());
+            let recovered = decoder.decode(&encoder.encode(&tone()).unwrap()).unwrap();
+            assert!(recovered.samples.iter().any(|s| s.abs() > 0.001));
+            let nonfinite = encoder
+                .encode(&AudioFrame {
+                    samples: [f32::NAN; FRAME_SAMPLES],
+                })
+                .unwrap();
+            assert!(decoder
+                .decode(&nonfinite)
+                .unwrap()
+                .samples
+                .iter()
+                .all(|s| s.is_finite()));
+        }
+    }
+
+    #[cfg(feature = "opus-voice")]
+    #[test]
+    fn opus_native_parser_rejects_wrong_duration_stereo_and_accepts_exact_byte_cap() {
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        for count in [120, 240, 480, 1920, 2880] {
+            let mut bytes = [0; MAX_OPUS_PAYLOAD_BYTES];
+            let len = encoder.encode_float(&vec![0.1; count], &mut bytes).unwrap();
+            assert!(
+                CodecKind::Opus.validate_payload(&bytes[..len]).is_err(),
+                "duration={count}"
+            );
+        }
+        let mut stereo =
+            opus::Encoder::new(48_000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
+        stereo
+            .set_force_channels(Some(opus::Channels::Stereo))
+            .unwrap();
+        let mut bytes = [0; MAX_OPUS_PAYLOAD_BYTES];
+        let len = stereo
+            .encode_float(&[0.1; FRAME_SAMPLES * 2], &mut bytes)
+            .unwrap();
+        assert!(CodecKind::Opus.validate_payload(&bytes[..len]).is_err());
+        let mut codec = OpusCodec::new(48).unwrap();
+        let mut packet = codec.encode(&tone()).unwrap();
+        let original = packet.len();
+        packet.resize(MAX_OPUS_PAYLOAD_BYTES, 0);
+        opus::packet::pad(&mut packet, original).unwrap();
+        CodecKind::Opus.validate_payload(&packet).unwrap();
+        assert!(codec.decode(&packet).is_ok());
+        // Inconsistent code-3 frame count/padding, short and oversized input.
+        for malformed in [&[0xff][..], &[0xff, 0xff][..], &[0xff, 0x00][..]] {
+            assert!(CodecKind::Opus.validate_payload(malformed).is_err());
+        }
     }
 }

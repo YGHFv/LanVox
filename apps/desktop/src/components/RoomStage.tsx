@@ -613,6 +613,7 @@ export function RoomStage() {
   const {
     snapshot,
     audioTelemetry,
+    voiceCodecs,
     voiceLifecycle,
     voicePending,
     voiceError,
@@ -754,6 +755,7 @@ export function RoomStage() {
           <div className="participant-grid">
             {participants.map((p) => {
               const peerAudio = !p.self ? audioTelemetry.peers[p.id] : undefined;
+              const voiceCodec = !p.self ? voiceCodecs.find((codec) => codec.peer_id === p.id) : undefined;
               const isSpeaking = (!nativeAndroidVoice || mediaRunning) && (p.self
                 ? !snapshot.muted && (pttPressed || (audioTelemetry.running && audioTelemetry.microphone.speaking))
                 : p.muted !== true && p.deafened !== true && Boolean(peerAudio && peerAudio.jitter.buffered_frames > 0));
@@ -788,6 +790,11 @@ export function RoomStage() {
                           {p.sharing === true && <> · <span className="text-green" title="对方声明已开启共享；不证明已收到视频帧">声明共享中</span></>}
                           {p.sharing !== true && <> · <span>{p.sharing === false ? "未声明共享" : "共享状态未知"}</span></>}
                         </>}
+                      </small>}
+                      {!p.self && <small aria-label="发送给此成员的语音编码" title="本机向此成员发送语音所使用的编码">
+                        {!voiceCodec ? "语音编码未知" : voiceCodec.negotiation === "pending"
+                          ? "发送 ADPCM · 等待协商" : voiceCodec.negotiation === "legacy"
+                            ? "发送 ADPCM · 兼容模式" : "发送 Opus"}
                       </small>}
                       {!p.self && actualFrames && <small title="已由本机解码器收到画面；独立于对方状态声明，不代表此刻仍在持续推流">
                         已收到画面 · 解码 {actualFrames.frames_decoded} 帧

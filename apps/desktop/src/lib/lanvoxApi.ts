@@ -211,6 +211,31 @@ export interface AudioTelemetry {
   last_device_error: string | null;
 }
 
+/** The codec this client sends to one authenticated connection. */
+export interface VoiceCodecStatus {
+  peer_id: string;
+  codec: "ima_adpcm" | "opus";
+  negotiation: "pending" | "legacy" | "opus_v1";
+}
+
+export function normalizeVoiceCodecStatuses(value: unknown): VoiceCodecStatus[] {
+  if (!Array.isArray(value) || value.length > 64) return [];
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  const result: VoiceCodecStatus[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const raw = item as Record<string, unknown>;
+    if (typeof raw.peer_id !== "string" || !raw.peer_id.trim() || raw.peer_id.length > 256 || /[\u0000-\u001f\u007f]/.test(raw.peer_id)) continue;
+    if (seen.has(raw.peer_id)) duplicates.add(raw.peer_id);
+    seen.add(raw.peer_id);
+    if (!((raw.codec === "ima_adpcm" && (raw.negotiation === "pending" || raw.negotiation === "legacy")) ||
+      (raw.codec === "opus" && raw.negotiation === "opus_v1"))) continue;
+    result.push({ peer_id: raw.peer_id, codec: raw.codec, negotiation: raw.negotiation } as VoiceCodecStatus);
+  }
+  return result.filter((item) => !duplicates.has(item.peer_id));
+}
+
 export type RoomVoicePhase = "preparing_native" | "waiting_for_peer" | "starting_media" |
   "media_running" | "interrupted" | "stopped" | "failed";
 export type VoiceInterruptionReason = "focus_loss" | "focus_transient" | "focus_duck" |
@@ -1011,6 +1036,11 @@ export const lanvoxApi = {
   async getRoomVoiceStatus(): Promise<RoomVoiceStatus | null> {
     if (!isTauri) return null;
     return normalizeRoomVoiceStatus(await invoke<unknown>("get_room_voice_status", {}));
+  },
+
+  async getVoiceCodecStatus(): Promise<VoiceCodecStatus[]> {
+    if (!isTauri) return [];
+    return normalizeVoiceCodecStatuses(await invoke<unknown>("get_voice_codec_status", {}));
   },
 
   setMobileTheme(dark: boolean): Promise<void> {

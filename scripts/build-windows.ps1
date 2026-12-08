@@ -13,6 +13,7 @@ try {
     }
     if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { throw 'Install NASM and add it to PATH before building: OpenH264 otherwise silently disables x64 SIMD.' }
     if (-not $IsWindows) { throw 'Windows packaging requires a Windows MSVC host.' }
+    if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { throw 'Install CMake 3.16 or newer and add it to PATH for bundled Opus.' }
     $windowsTarget = ((& rustc -vV | Select-String '^host: (.+)$').Matches.Groups[1].Value)
     if (-not $windowsTarget.StartsWith('x86_64-') -or -not $windowsTarget.EndsWith('-windows-msvc')) { throw 'Use an x64 Windows MSVC Rust host.' }
     Invoke-Checked node @('scripts/check-release.mjs')

@@ -47,7 +47,7 @@ LanVox 是一款面向 PC 游戏玩家的**去中心化 / 混合组网、超低�
 |  | 信令与房间状态机       |  | 实时音频引擎 (高优线程) |  | 屏幕采集/硬编解码 |  |
 |  | - QUIC Control Stream |  | - WASAPI / 进程内录    |  | - WGC / DXGI    |  |
 |  | - Gossip + Host 租约   |  | - 3A (AEC/RNNoise)    |  | - NVENC/AMF/QSV |  |
-|  | - Ed25519 身份鉴权     |  | - Opus (FEC + DTX)    |  | - D3D11VA 硬解   |  |
+|  | - Ed25519 身份鉴权     |  | - Opus（协商语音）    |  | - D3D11VA 硬解   |  |
 |  +-----------+-----------+  +-----------+-----------+  +--------+--------+  |
 |              |                          |                       |           |
 |  +-----------v--------------------------v-----------------------v--------+  |
@@ -184,8 +184,8 @@ Docker 房票必须由配置 v2 的 HTTP 服务先创建并预置。客户端本
 2. **双模式无回声进程内录（Windows 10 20H1+ `PROCESS_LOOPBACK`）**：
    - **游戏进程专属模式（默认）**：`INCLUDE_TARGET_PROCESS_TREE`，仅采集目标游戏进程树音频。
    - **全桌面无回声模式**：`EXCLUDE_TARGET_PROCESS_TREE`，排除 LanVox 自身进程音频，彻底根除语音回声闭环。
-3. **3A + DSP 链路**：48kHz/10ms 采集 → 高通滤波 → AEC 回声消除 → AI 降噪（RNNoise 轻量档 / DeepFilterNet3 强力档）→ AGC + 限幅器 → VAD / 全局热键 PTT → Opus（20ms 帧，带内 FEC + DTX，人声 24~64kbps；游戏立体声独立轨 96~160kbps）。
-4. **接收端混音**：每路独立自适应 Jitter Buffer（20~80ms）→ Opus 解码 → 独立音量控制（0%~200%）→ 32-bit 浮点混音 + Soft-Clipper → 输出。
+3. **3A + DSP 链路**：48kHz/20ms 采集 → 高通滤波 → 当前配置的降噪 → AGC + 限幅器 → VAD/应用内 PTT → 按认证连接协商的 Opus 或 IMA-ADPCM（Opus 16~96kbps，默认 48kbps；当前关闭 FEC、原生 DTX 和 AEC）。
+4. **接收端混音**：每路独立有界 Jitter Buffer → 对应连接的 Opus/IMA-ADPCM 解码与 PLC → 独立音量控制（0%~200%）→ 32-bit 浮点混音 + Soft-Clipper → 输出；连接 source 退休会清除队列和输出游标缓存。
 
 ---
 
@@ -214,7 +214,7 @@ Docker 房票必须由配置 v2 的 HTTP 服务先创建并预置。客户端本
 ```
 
 ### 6.3 分级抗丢包与拥塞控制
-- **语音流最高 QoS**：独立高优队列，绝不被视频流阻塞；Opus 带内 FEC + 丢包 > 3% 自动启用 RED 冗余发送。
+- **语音流最高 QoS**：独立高优队列，绝不被视频流阻塞；当前使用有界 QUIC 媒体队列和 Opus PLC，FEC/RED 自动冗余尚未接入。
 - **视频流抗丢包**：RTT < 60ms 时优先 **NACK 选择性快速重传**；中高丢包开启自适应 **ULP-FEC**；不可恢复时发送 **PLI** 触发快速 IDR/LTR 恢复。
 - **拥塞控制（简化 GCC）**：每 100ms 反馈到达时间差，触发三级优雅降级（先降码率 → 再降帧率 → 最后降分辨率），编码器热更新不黑屏。
 

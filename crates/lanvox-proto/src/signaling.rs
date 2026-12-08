@@ -51,6 +51,9 @@ pub enum SignalingMessage {
         protocol_version: u8,
         #[serde(default, skip_serializing_if = "is_false")]
         member_state_v2: bool,
+        /// Supports the bounded mono/48 kHz/20 ms Opus profile; no FEC or DTX.
+        #[serde(default, skip_serializing_if = "is_false")]
+        opus_voice_v1: bool,
     },
     MemberStateUpdate(PeerMemberState),
     /// Authenticated member-state envelope. Send only after this connection's
@@ -117,6 +120,7 @@ mod tests {
             display_name: "member".into(),
             protocol_version: 1,
             member_state_v2: true,
+            opus_voice_v1: true,
         };
         let decoded: LegacySignalingMessage =
             ciborium::from_reader(encode(&hello).as_slice()).unwrap();
@@ -127,10 +131,28 @@ mod tests {
             display_name: "member".into(),
             protocol_version: 1,
             member_state_v2: false,
+            opus_voice_v1: false,
         };
         let decoded: SignalingMessage = ciborium::from_reader(encode(&legacy).as_slice()).unwrap();
         assert_eq!(decoded, without_capability);
         assert_eq!(encode(&without_capability), encode(&legacy));
+
+        // Each capability is independent and survives a real wire round trip.
+        for (member_state_v2, opus_voice_v1) in [(false, true), (true, false), (true, true)] {
+            let hello = SignalingMessage::Hello {
+                peer_id: "peer".into(),
+                display_name: "member".into(),
+                protocol_version: 1,
+                member_state_v2,
+                opus_voice_v1,
+            };
+            let decoded: SignalingMessage =
+                ciborium::from_reader(encode(&hello).as_slice()).unwrap();
+            assert_eq!(decoded, hello);
+            let decoded: LegacySignalingMessage =
+                ciborium::from_reader(encode(&hello).as_slice()).unwrap();
+            assert_eq!(decoded, legacy);
+        }
     }
 
     #[test]

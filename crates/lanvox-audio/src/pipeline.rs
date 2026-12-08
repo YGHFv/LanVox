@@ -14,8 +14,8 @@ use crate::jitter::{JitterBuffer, JitterOutput, JitterStats};
 use crate::mixer::AudioMixer;
 use crate::{
     AudioDeviceSelection, AudioError, AudioFrame, AudioPipelineConfig, CodecKind,
-    DeviceAudioStream, EncodedAudioFrame, NoiseSuppressionMode, VoiceCodec, FRAME_DURATION_MS,
-    FRAME_SAMPLES, SAMPLE_RATE_HZ,
+    DeviceAudioStream, EncodedAudioFrame, EncodedAudioVariants, NoiseSuppressionMode, VoiceCodec,
+    FRAME_DURATION_MS, FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
 
 const QUEUE_FRAMES: usize = 6;
@@ -192,15 +192,57 @@ impl AudioControls {
 }
 
 #[derive(Clone)]
+pub struct AudioReceiveSource {
+    finished: Arc<AtomicBool>,
+}
+
+impl AudioReceiveSource {
+    /// The connection owner must never reset finished to false. Clones retain
+    /// the same process-local identity; no remote-supplied value creates it.
+    pub fn new(finished: Arc<AtomicBool>) -> Self {
+        Self { finished }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.finished, &other.finished)
+    }
+}
+
+fn same_source(a: &Option<AudioReceiveSource>, b: &Option<AudioReceiveSource>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same(b),
+        _ => false,
+    }
+}
+
+struct PlaybackFrame {
+    frame: AudioFrame,
+    sources: Vec<AudioReceiveSource>,
+}
+
+/// Playback block plus the connection identities that contributed to it.
+/// Device callbacks keep this fence through resampling; the public legacy
+/// `try_playback` intentionally projects only the PCM frame.
+pub(crate) struct GuardedPlayback {
+    pub(crate) frame: AudioFrame,
+    pub(crate) sources: Vec<AudioReceiveSource>,
+}
+
+#[derive(Clone)]
 struct RemoteFrame {
     peer_id: String,
     frame: EncodedAudioFrame,
     arrival: Instant,
+    source: Option<AudioReceiveSource>,
 }
 
 enum Incoming {
     Frame(RemoteFrame),
-    Remove(String),
+    Remove(String, Option<AudioReceiveSource>),
 }
 
 /// All queues are bounded. Device callbacks never acquire the control/telemetry
@@ -208,20 +250,22 @@ enum Incoming {
 #[derive(Clone)]
 pub struct AudioChannels {
     capture: Arc<ArrayQueue<AudioFrame>>,
-    playback: Arc<ArrayQueue<AudioFrame>>,
-    encoded: Arc<ArrayQueue<EncodedAudioFrame>>,
+    playback: Arc<ArrayQueue<PlaybackFrame>>,
+    encoded: Arc<ArrayQueue<EncodedAudioVariants>>,
     incoming: Arc<ArrayQueue<Incoming>>,
     controls: AudioControls,
+    opus_available: bool,
 }
 
 impl AudioChannels {
-    fn new(controls: AudioControls) -> Self {
+    fn new(controls: AudioControls, opus_available: bool) -> Self {
         Self {
             capture: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
             playback: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
             encoded: Arc::new(ArrayQueue::new(QUEUE_FRAMES)),
             incoming: Arc::new(ArrayQueue::new(MAX_PEERS * QUEUE_FRAMES)),
             controls,
+            opus_available,
         }
     }
 
@@ -231,14 +275,32 @@ impl AudioChannels {
         }
     }
     pub fn try_playback(&self) -> Option<AudioFrame> {
+        self.try_playback_guarded().map(|guarded| guarded.frame)
+    }
+
+    pub(crate) fn try_playback_guarded(&self) -> Option<GuardedPlayback> {
         if self.controls.is_deafened() {
             while self.playback.pop().is_some() {}
             return None;
         }
-        let frame = self.playback.pop()?;
-        (!self.controls.is_deafened()).then_some(frame)
+        // At most six queued blocks: a retired contribution invalidates its
+        // whole mixed block, rather than playing any old connection's samples.
+        for _ in 0..QUEUE_FRAMES {
+            let frame = self.playback.pop()?;
+            if !self.controls.is_deafened() && frame.sources.iter().all(|s| !s.is_finished()) {
+                return Some(GuardedPlayback {
+                    frame: frame.frame,
+                    sources: frame.sources,
+                });
+            }
+        }
+        None
     }
     pub fn try_encoded(&self) -> Option<EncodedAudioFrame> {
+        self.try_encoded_variants().map(|frame| frame.legacy)
+    }
+    /// Same single-consumer queue as try_encoded; callers must not compete.
+    pub fn try_encoded_variants(&self) -> Option<EncodedAudioVariants> {
         if self.controls.is_muted() {
             while self.encoded.pop().is_some() {}
             return None;
@@ -246,10 +308,36 @@ impl AudioChannels {
         let frame = self.encoded.pop()?;
         (!self.controls.is_muted()).then_some(frame)
     }
+    pub fn opus_available(&self) -> bool {
+        self.opus_available
+    }
+
     pub fn push_remote(&self, peer_id: &str, frame: EncodedAudioFrame, arrival: Instant) -> bool {
+        self.push_remote_inner(peer_id, frame, arrival, None)
+    }
+
+    pub fn push_remote_from(
+        &self,
+        peer_id: &str,
+        frame: EncodedAudioFrame,
+        arrival: Instant,
+        source: &AudioReceiveSource,
+    ) -> bool {
+        self.push_remote_inner(peer_id, frame, arrival, Some(source.clone()))
+    }
+
+    fn push_remote_inner(
+        &self,
+        peer_id: &str,
+        frame: EncodedAudioFrame,
+        arrival: Instant,
+        source: Option<AudioReceiveSource>,
+    ) -> bool {
         if !self.controls.media_permitted()
-            || frame.payload.len() != frame.codec.payload_len()
+            || frame.codec.validate_payload(&frame.payload).is_err()
+            || peer_id.is_empty()
             || peer_id.len() > 256
+            || source.as_ref().is_some_and(AudioReceiveSource::is_finished)
         {
             return false;
         }
@@ -258,12 +346,25 @@ impl AudioChannels {
                 peer_id: peer_id.to_owned(),
                 frame,
                 arrival,
+                source,
             }))
             .is_ok()
     }
     pub fn remove_peer(&self, peer_id: &str) {
+        if peer_id.is_empty() || peer_id.len() > 256 {
+            return;
+        }
         self.incoming
-            .force_push(Incoming::Remove(peer_id.to_owned()));
+            .force_push(Incoming::Remove(peer_id.to_owned(), None));
+    }
+    pub fn remove_peer_from(&self, peer_id: &str, source: &AudioReceiveSource) {
+        // Closing permission is synchronous even when the worker queue is full.
+        source.finished.store(true, Ordering::Release);
+        if peer_id.is_empty() || peer_id.len() > 256 {
+            return;
+        }
+        self.incoming
+            .force_push(Incoming::Remove(peer_id.to_owned(), Some(source.clone())));
     }
     pub fn controls(&self) -> &AudioControls {
         &self.controls
@@ -272,7 +373,9 @@ impl AudioChannels {
 
 struct PeerDecoder {
     jitter: JitterBuffer,
-    codec: Box<dyn VoiceCodec>,
+    codecs: BTreeMap<u8, Box<dyn VoiceCodec>>,
+    last_played: Option<CodecKind>,
+    source: Option<AudioReceiveSource>,
     errors: u64,
 }
 
@@ -281,6 +384,8 @@ pub struct AudioProcessor {
     channels: AudioChannels,
     dsp: CaptureDsp,
     encoder: Box<dyn VoiceCodec>,
+    opus_encoder: Option<Box<dyn VoiceCodec>>,
+    opus_failures: u8,
     peers: BTreeMap<String, PeerDecoder>,
     mixer: AudioMixer,
     sequence: u16,
@@ -296,12 +401,19 @@ impl AudioProcessor {
         {
             return Err(AudioError::UnsupportedConfiguration);
         }
-        let channels = AudioChannels::new(controls.clone());
+        #[cfg(feature = "opus-voice")]
+        let opus_encoder: Option<Box<dyn VoiceCodec>> =
+            Some(Box::new(crate::OpusCodec::new(config.voice_bitrate_kbps)?));
+        #[cfg(not(feature = "opus-voice"))]
+        let opus_encoder: Option<Box<dyn VoiceCodec>> = None;
+        let channels = AudioChannels::new(controls.clone(), opus_encoder.is_some());
         Ok(Self {
             controls,
             channels,
             dsp: CaptureDsp::new(config.noise_suppression),
-            encoder: CodecKind::ImaAdpcm.create(),
+            encoder: CodecKind::ImaAdpcm.create()?,
+            opus_encoder,
+            opus_failures: 0,
             peers: BTreeMap::new(),
             mixer: AudioMixer::default(),
             sequence: 0,
@@ -360,10 +472,42 @@ impl AudioProcessor {
                         codec: self.encoder.kind(),
                         payload,
                     };
+                    let opus = if let Some(encoder) = &mut self.opus_encoder {
+                        match encoder.encode(&frame) {
+                            Ok(payload) => {
+                                self.opus_failures = 0;
+                                Some(EncodedAudioFrame {
+                                    sequence: self.sequence,
+                                    timestamp: self.timestamp,
+                                    codec: CodecKind::Opus,
+                                    payload,
+                                })
+                            }
+                            Err(_) => {
+                                self.opus_failures = self.opus_failures.saturating_add(1);
+                                if self.opus_failures == 3 {
+                                    self.controls.record_device_error(
+                                        "Opus encoder failed repeatedly".into(),
+                                    );
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if !self.controls.media_permitted() {
                         return;
                     }
-                    if self.channels.encoded.force_push(packet).is_some() {
+                    if self
+                        .channels
+                        .encoded
+                        .force_push(EncodedAudioVariants {
+                            legacy: packet,
+                            opus,
+                        })
+                        .is_some()
+                    {
                         self.dropped_outgoing += 1;
                     }
                     self.encoded_frames += 1;
@@ -380,48 +524,119 @@ impl AudioProcessor {
                 break;
             };
             match incoming {
-                Incoming::Remove(id) => {
-                    self.peers.remove(&id);
-                    self.mixer.remove_peer(&id);
+                Incoming::Remove(id, source) => {
+                    if self
+                        .peers
+                        .get(&id)
+                        .is_some_and(|peer| same_source(&peer.source, &source))
+                    {
+                        self.peers.remove(&id);
+                        self.mixer.remove_peer(&id);
+                    }
                 }
                 Incoming::Frame(remote) => {
+                    if remote
+                        .source
+                        .as_ref()
+                        .is_some_and(AudioReceiveSource::is_finished)
+                    {
+                        continue;
+                    }
                     if !self.peers.contains_key(&remote.peer_id) && self.peers.len() >= MAX_PEERS {
                         continue;
+                    }
+                    if let Some(old) = self.peers.get(&remote.peer_id) {
+                        if !same_source(&old.source, &remote.source) {
+                            // Only a retired scoped connection or an unscoped
+                            // legacy source may give way to a new scoped one.
+                            if remote.source.is_none()
+                                || old.source.as_ref().is_some_and(|s| !s.is_finished())
+                            {
+                                continue;
+                            }
+                            self.peers.remove(&remote.peer_id);
+                            self.mixer.remove_peer(&remote.peer_id);
+                            // In particular, an unscoped legacy mixed block
+                            // cannot remain playable after scoped admission.
+                            while self.channels.playback.pop().is_some() {}
+                        }
                     }
                     let peer = self
                         .peers
                         .entry(remote.peer_id)
                         .or_insert_with(|| PeerDecoder {
                             jitter: JitterBuffer::new(),
-                            codec: remote.frame.codec.create(),
+                            codecs: BTreeMap::new(),
+                            last_played: None,
+                            source: remote.source,
                             errors: 0,
                         });
                     peer.jitter.push(remote.frame, remote.arrival);
                 }
             }
         }
+        let retired: Vec<String> = self
+            .peers
+            .iter()
+            .filter_map(|(id, peer)| {
+                peer.source
+                    .as_ref()
+                    .is_some_and(AudioReceiveSource::is_finished)
+                    .then_some(id.clone())
+            })
+            .collect();
+        for id in retired {
+            self.peers.remove(&id);
+            self.mixer.remove_peer(&id);
+        }
         self.mixer.set_deafened(state.deafened);
         let mut frames = Vec::with_capacity(self.peers.len());
         let mut telemetry = BTreeMap::new();
+        let mut sources = Vec::with_capacity(self.peers.len());
         for (id, peer) in &mut self.peers {
             let volume = state.volumes.get(id).copied().unwrap_or(100);
             self.mixer.set_peer_volume(id, f32::from(volume) / 100.0);
             let frame = match peer.jitter.pop(now) {
                 JitterOutput::Packet(packet) => {
-                    if peer.codec.kind() != packet.codec {
-                        peer.codec = packet.codec.create();
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        peer.codecs.entry(packet.codec as u8)
+                    {
+                        match packet.codec.create() {
+                            Ok(codec) => {
+                                slot.insert(codec);
+                            }
+                            Err(_) => {
+                                peer.errors = peer.errors.saturating_add(1);
+                                continue;
+                            }
+                        }
                     }
-                    match peer.codec.decode(&packet.payload) {
+                    peer.last_played = Some(packet.codec);
+                    let codec = peer
+                        .codecs
+                        .get_mut(&(packet.codec as u8))
+                        .expect("codec was inserted");
+                    match codec.decode(&packet.payload) {
                         Ok(frame) => frame,
                         Err(_) => {
                             peer.errors += 1;
-                            peer.codec.plc()
+                            codec.plc()
                         }
                     }
                 }
-                JitterOutput::Conceal => peer.codec.plc(),
+                JitterOutput::Conceal => peer
+                    .last_played
+                    .and_then(|kind| peer.codecs.get_mut(&(kind as u8)))
+                    .map(|codec| codec.plc())
+                    .unwrap_or_default(),
                 JitterOutput::Waiting => AudioFrame::default(),
             };
+            if let Some(source) = &peer.source {
+                if source.is_finished() {
+                    continue;
+                }
+                sources.push(source.clone());
+            }
             frames.push((id.as_str(), frame));
             let jitter = peer.jitter.stats();
             telemetry.insert(
@@ -440,7 +655,10 @@ impl AudioProcessor {
         if !self.controls.media_permitted() {
             return;
         }
-        self.channels.playback.force_push(mixed);
+        self.channels.playback.force_push(PlaybackFrame {
+            frame: mixed,
+            sources,
+        });
         let mut meter = self.controls.telemetry.write().unwrap();
         // No input callback => clear stale speaking/meter state.
         meter.microphone = microphone.unwrap_or_default();
@@ -621,6 +839,10 @@ impl LoopbackAudioHarness {
 }
 
 #[cfg(test)]
+#[path = "negotiated_audio_tests.rs"]
+mod negotiated_audio_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -649,7 +871,7 @@ mod tests {
         let now = Instant::now();
         channels.push_capture(frame.clone());
         processor.process_tick(now);
-        let encoded = channels.encoded.pop().unwrap();
+        let encoded = channels.try_encoded().unwrap();
         assert!(channels.push_remote("remote", encoded.clone(), now));
         channels.push_capture(frame.clone());
         processor.process_tick(now + Duration::from_millis(40));
@@ -826,7 +1048,7 @@ mod tests {
                 samples: [level; FRAME_SAMPLES],
             });
         }
-        let mut decoder = CodecKind::ImaAdpcm.create();
+        let mut decoder = CodecKind::ImaAdpcm.create().unwrap();
         for n in 0..2 {
             host.tick(start + Duration::from_millis(n * 20));
             let packet = host
@@ -1024,6 +1246,7 @@ mod tests {
         let packet = host.channels.try_encoded().unwrap();
         let output = CodecKind::ImaAdpcm
             .create()
+            .unwrap()
             .decode(&packet.payload)
             .unwrap();
         assert!((output.samples[0] - 0.2).abs() < 0.001);
@@ -1065,6 +1288,7 @@ mod tests {
             codec: CodecKind::ImaAdpcm,
             payload: CodecKind::ImaAdpcm
                 .create()
+                .unwrap()
                 .encode(&AudioFrame {
                     samples: [0.1; FRAME_SAMPLES],
                 })
