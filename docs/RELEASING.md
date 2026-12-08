@@ -24,6 +24,8 @@ main 自动构建不创建 Release、标签或推送 GHCR。正式镜像发布�
 
 ## 固定依赖与版本
 
+Android SDK 初始化显式指定 `platform-tools`，不使用 `setup-android@v3` 默认的 `tools platform-tools`；旧 `tools` 已从 SDK 仓库移除，会导致准备环境阶段失败。平台 36、Build Tools 36.0.0 和 NDK 仍由后续步骤按版本安装。
+
 使用 Rust 1.92.0、Node.js 22、`packageManager` 指定的 pnpm 10.28.0。根工作区和独立 Tauri 工作区的 `Cargo.lock` 均受版本管理，桌面端构建使用 `--locked`，Android 构建在导出产物前检查锁文件未发生改变。
 
 发布前同步以下四处版本：根 `Cargo.toml` 的 `[workspace.package]`、`apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json`。修改 Rust 清单后更新两个锁文件并完成检查。
