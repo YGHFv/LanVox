@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Activity, AlertTriangle, ArrowDownToLine, Check, Copy, Globe, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
 import { type EngineLogEntry } from "../lib/lanvoxApi";
 import { loopbackListenUrl, networkDiagnostics } from "../lib/networkDiagnostics";
+import { endpointRole, measuredRttLabel, recommendationLabel, recommendationReason, selectedMediaLabel } from "../lib/mediaPath";
 import { useLanVoxStore } from "../store/useLanVoxStore";
 import { IconButton, Tag, modeLabels, peerName, virtualIp } from "./ui";
 
@@ -268,7 +269,9 @@ export function NetworkPanel() {
   const avgRtt = measuredPeers.length
     ? Math.round(measuredPeers.reduce((sum, p) => sum + p.rtt_ms, 0) / measuredPeers.length)
     : null;
-  const loopbackUrl = snapshot.listen_urls.length ? loopbackListenUrl(snapshot.listen_urls[0]) : null;
+  const isRelayEndpoint = endpointRole(snapshot) === "relay";
+  const addressLabel = isRelayEndpoint ? "中继端点" : "本机监听地址";
+  const loopbackUrl = !isRelayEndpoint && snapshot.listen_urls.length ? loopbackListenUrl(snapshot.listen_urls[0]) : null;
 
   async function copyText(value: string, label: string) {
     try {
@@ -321,15 +324,25 @@ export function NetworkPanel() {
           <strong className="mono">
             {direct}/{snapshot.peers.length}
           </strong>
-          <small>P2P 直连</small>
+          <small>组网直连</small>
         </div>
         <div>
           <strong className="mono">{avgRtt !== null ? `${avgRtt}ms` : "—"}</strong>
-          <small>平均延迟</small>
+          <small>已测 RTT 均值</small>
         </div>
       </div>
 
       <div className="inspector-block">
+        <div className="kv-row">
+          <span>已选媒体路径</span>
+          <strong>{selectedMediaLabel(snapshot)}</strong>
+        </div>
+        <p className="muted-sm">此为房间发送策略，不表示已有认证媒体连接或正在传输。</p>
+        <p className="muted-sm" aria-label="拓扑推荐">{recommendationLabel(snapshot)}</p>
+        <details>
+          <summary className="muted-sm">查看推荐估算依据</summary>
+          <p className="muted-sm">{recommendationReason(snapshot)}</p>
+        </details>
         <div className="kv-row">
           <span>组网内核</span>
           <strong>{modeLabels[snapshot.mode]}</strong>
@@ -357,7 +370,7 @@ export function NetworkPanel() {
 
       <div className="inspector-block">
         <div className="inspector-subhead">
-          <span>监听地址</span>
+          <span>{addressLabel}</span>
           {loopbackUrl && (
             <button type="button" className="link-btn" onClick={() => void copyText(loopbackUrl, "本机联调地址")}>
               复制本机地址
@@ -371,7 +384,7 @@ export function NetworkPanel() {
                 type="button"
                 className="url-item mono"
                 key={url}
-                onClick={() => void copyText(url, "监听地址")}
+                onClick={() => void copyText(url, addressLabel)}
                 title="点击复制"
               >
                 <span>{url}</span>
@@ -380,7 +393,7 @@ export function NetworkPanel() {
             ))}
           </div>
         ) : (
-          <div className="muted-sm">无本地监听端口</div>
+          <div className="muted-sm">{isRelayEndpoint ? "无中继端点" : "无本地监听端口"}</div>
         )}
 
         <details className="ticket-fold">
@@ -398,7 +411,7 @@ export function NetworkPanel() {
       {snapshot.peers.length > 0 && (
         <div className="inspector-block">
           <div className="inspector-subhead">
-            <span>路径</span>
+            <span>组网发现路径</span>
             <span>RTT</span>
           </div>
           <div className="path-list">
@@ -407,9 +420,9 @@ export function NetworkPanel() {
                 <span className={`dot ${peer.is_direct_p2p ? "green" : "amber"}`} />
                 <span className="path-name">{peerName(peer.peer_id)}</span>
                 <span className={peer.is_direct_p2p ? "text-green" : "text-amber"}>
-                  {peer.is_direct_p2p ? "P2P" : "中继"}
+                  {peer.is_direct_p2p ? "组网直连" : "组网中继"}
                 </span>
-                <span className="mono">{Math.round(peer.rtt_ms)}ms</span>
+                <span className="mono">{measuredRttLabel(peer.rtt_ms)}</span>
               </div>
             ))}
           </div>

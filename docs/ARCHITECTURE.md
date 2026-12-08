@@ -290,3 +290,7 @@ IPv4/IPv6 本机双 engine 音视频门槛已通过。协议、配置、超时�
 | **Phase 2: 屏幕共享与桌面端** | 第 4~7 周 | WGC 采集、HDR→SDR、NVENC/AMF/QSV 硬编、Process Loopback、NACK/GCC、Tauri v2 + 原生子窗渲染 | 1080p60 端到端延迟 < 50ms，游戏内录零回声，游戏掉帧 < 5% |
 | **Phase 3: 三模完备与多人转发** | 第 8~11 周 | SuperNode 选举转发、Docker SFU 服务端、Tailscale Sidecar、媒体 E2EE、可选游戏联机 TUN + WFP 隔离 | 1 推 6 看流畅无卡顿，Docker 1 分钟部署，445/3389 扫描 100% 拦截 |
 | **Phase 4: 电竞体验打磨** | 第 12 周+ | 非注入式透明悬浮窗、全局热键 PTT、成员独立音量、DeepFilterNet3、macOS/Linux 适配 | 主流竞技游戏无边框全屏稳定运行，零反作弊告警 |
+
+## 实际策略与拓扑建议的快照语义
+
+当前媒体会话按 peer Mesh 发送，`selected_media_path` 由成功提交的适配器 endpoint 派生，标记 Mesh 和 EasyTier／Tailnet／Docker relay 承载网络；它不提供物理直连或媒体认证成功的证明。无已提交 endpoint 时为 `None`。历史 `active_topology=MeshDirect` 仅代表逻辑 Mesh，旧名字不保证物理直连。`TopologyDecision` 和 IPC 的 `topology_recommendation` 为独立建议；兼容 `topology_mode/reason` 继续保留推荐语义。引擎不将房票 `sfu_addr` 当 codec SFU 能力，真实转发、带宽反馈和自动切流需后续独立实施。

@@ -21,7 +21,8 @@ import { Sidebar } from "./components/Sidebar";
 import { Lobby } from "./components/Lobby";
 import { RoomStage } from "./components/RoomStage";
 import { SettingsModal } from "./components/SettingsModal";
-import { CopyInvite, IconButton, Spinner, Tag, modeLabels, topologyLabel } from "./components/ui";
+import { CopyInvite, IconButton, Spinner, Tag, modeLabels } from "./components/ui";
+import { selectedMediaLabel } from "./lib/mediaPath";
 
 function usePushToTalk() {
   const settingsOpen = useLanVoxStore((state) => state.settingsOpen);
@@ -82,8 +83,8 @@ function TopBar({ onOpenMobileNav }: { onOpenMobileNav: () => void }) {
             <Tag tone="neutral" className="hide-xs">
               {modeLabels[snapshot.mode]}
             </Tag>
-            <Tag tone="green" className="hide-sm">
-              {topologyLabel(snapshot.topology_mode)}
+            <Tag tone="neutral" className="hide-sm">
+              {selectedMediaLabel(snapshot)}
             </Tag>
           </>
         ) : (

@@ -327,6 +327,11 @@ export function normalizeRemoteVideoStats(stats: RemotePeerVideoStats): RemotePe
 }
 
 /** The IPC snapshot is backend-owned; presentation-only state stays in Zustand. */
+export interface SelectedMediaPath {
+  topology: "mesh";
+  carrier: "easytier_overlay" | "tailnet_overlay" | "docker_relay_v2";
+}
+
 export interface RoomSnapshot {
   connected: boolean;
   room_name: string | null;
@@ -338,6 +343,8 @@ export interface RoomSnapshot {
   listen_urls: string[];
   topology_mode: string;
   topology_reason: string;
+  selected_media_path?: SelectedMediaPath | null;
+  topology_recommendation?: { mode: string; reason: string };
   peers: PeerNodeInfo[];
   muted: boolean;
   deafened: boolean;
@@ -383,6 +390,7 @@ export function emptySnapshot(): RoomSnapshot {
     listen_urls: [],
     topology_mode: "MeshDirect",
     topology_reason: "尚未加入房间",
+    selected_media_path: null,
     peers: [],
     muted: false,
     deafened: false,
@@ -461,7 +469,7 @@ function tickDemo() {
     appendDemoLog(
       "INFO",
       demoSnapshot.mode === "docker"
-        ? "[DEMO] Echo、Nova、Orbit 均通过 Docker SFU 中继"
+        ? "[DEMO] Echo、Nova、Orbit 均通过 Docker packet relay 承载逻辑 Mesh"
         : "[DEMO] Echo、Nova 建立 P2P 直连；Orbit 使用中继路径",
     );
   }
@@ -515,13 +523,15 @@ async function createDemoRoom(options: CreateRoomOptions, ticket?: string): Prom
     local_peer_id: "demo-local",
     local_virtual_addr: "10.144.8.2:11010",
     listen_urls: options.mode === "easytier" ? ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"] : [],
-    topology_mode: options.mode === "docker" ? "DockerSfu" : "MeshDirect",
-    topology_reason: options.mode === "docker" ? "已选择 Docker SFU 转发（浏览器模拟）" : "小队规模 ≤ 4，优先点对点直连（浏览器模拟）",
+    selected_media_path: { topology: "mesh", carrier: options.mode === "docker" ? "docker_relay_v2" : options.mode === "tailscale" ? "tailnet_overlay" : "easytier_overlay" },
+    topology_mode: "MeshDirect",
+    topology_reason: "模拟推荐 Mesh；成员数量与上行均为演示估算，非测量",
+    topology_recommendation: { mode: "MeshDirect", reason: "模拟推荐 Mesh；成员数量与上行均为演示估算，非测量" },
   };
   appendDemoLog("INFO", `[DEMO] ${options.mode} adapter initialized · userspace / no-tun`);
   appendDemoLog("INFO", `[DEMO] ${options.displayName} joined room "${options.roomName}" · 10.144.8.2`);
   for (const peer of options.bootstrapPeers) appendDemoLog("DEBUG", `[DEMO] bootstrap configured: ${peer}`);
-  if (options.sfuAddr) appendDemoLog("INFO", `[DEMO] SFU endpoint: ${options.sfuAddr}`);
+  if (options.sfuAddr) appendDemoLog("INFO", `[DEMO] configured server endpoint: ${options.sfuAddr}`);
   emitDemo();
   return clone(demoSnapshot);
 }
@@ -660,11 +670,11 @@ function buildSimulatedDockerSession(cleanUrl: string, username: string, mode: "
       },
       {
         roomId: "guild-raid-sfu",
-        roomName: "团本观战大厅 · SFU",
+        roomName: "团本观战大厅 · 中继",
         mode: "docker",
         hostName: "Echo",
         maxMembers: 24,
-        ticketUri: encodeDemoTicket("团本观战大厅 · SFU", "docker"),
+        ticketUri: encodeDemoTicket("团本观战大厅 · 中继", "docker"),
         assistedRelay: true,
         persistent: true,
         members: [

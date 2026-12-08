@@ -35,6 +35,7 @@ import { useLanVoxStore, usePreference, type Preferences } from "../store/useLan
 import { VideoCanvas } from "./VideoCanvas";
 import { openViewerWindow } from "../lib/viewerWindow";
 import { useViewerFullscreen } from "../lib/useViewerFullscreen";
+import { measuredRttLabel, recommendationLabel, selectedMediaLabel } from "../lib/mediaPath";
 import { NetworkPanel } from "./NetworkPanel";
 import { CopyInvite, IconButton, Select, Tag, peerName } from "./ui";
 
@@ -617,7 +618,7 @@ export function RoomStage() {
       id: peer.peer_id,
       name: peer.display_name || peerName(peer.peer_id),
       self: false,
-      rtt: Math.round(peer.rtt_ms),
+      rtt: peer.rtt_ms,
       direct: peer.is_direct_p2p,
       sync: peer.member_sync_status ?? "unknown",
       muted: peer.member_sync_status === "fresh" ? peer.is_muted : null,
@@ -669,7 +670,7 @@ export function RoomStage() {
           <div className="panel-head">
             <div className="panel-head-left">
               <h3>语音成员（{participants.length}）</h3>
-              <span className="muted">{snapshot.topology_reason}</span>
+              <span className="muted" aria-label="已选媒体路径" title="房间发送策略；不证明媒体已认证或正在传输">{selectedMediaLabel(snapshot)}</span>
             </div>
             {activeDockerRoom && (
               <button
@@ -681,6 +682,7 @@ export function RoomStage() {
               </button>
             )}
           </div>
+          <p className="muted-sm" aria-label="拓扑推荐">{recommendationLabel(snapshot)}</p>
 
           {activeDockerRoom && inviteOpen && (
             <div className="stage-invite-box">
@@ -730,7 +732,7 @@ export function RoomStage() {
                           ? audioTelemetry.running
                             ? `本机 · ${Math.max(-60, Math.round(audioTelemetry.microphone.dbfs))} dB`
                             : "本机"
-                          : `${p.direct ? "P2P" : "中继"} · ${p.rtt}ms${
+                          : `${p.direct ? "组网直连" : "组网中继"} · ${measuredRttLabel(p.rtt ?? 0)}${
                               peerAudio ? ` · JB ${peerAudio.jitter.current_depth_ms}ms` : ""
                             }`}
                       </small>

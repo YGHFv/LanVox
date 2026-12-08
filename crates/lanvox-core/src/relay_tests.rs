@@ -51,6 +51,22 @@ async fn relay_roundtrip(address: &str) {
             .await
             .unwrap();
         let b = bob.join_room_uri(&uri, "Bob relay".into()).await.unwrap();
+        let selected = Some(SelectedMediaPath {
+            topology: SelectedMediaTopology::Mesh,
+            carrier: MediaCarrier::DockerRelayV2,
+        });
+        for snapshot in [&a, &b] {
+            assert_eq!(snapshot.selected_media_path, selected);
+            assert_eq!(
+                snapshot.room_state.active_topology,
+                MediaTopology::MeshDirect
+            );
+            assert_eq!(
+                snapshot.topology.topology,
+                MediaTopology::MeshDirect,
+                "packet-relay endpoint is not a codec-SFU capability"
+            );
+        }
         let aid = a.local_endpoint.unwrap().peer_id;
         let bid = b.local_endpoint.unwrap().peer_id;
         assert_ne!(aid, bid, "same room clients have independent identities");
@@ -199,7 +215,14 @@ async fn relay_roundtrip(address: &str) {
             tokio::time::sleep(Duration::from_millis(80)).await;
             assert!(sink.remote_video_preview(id).await.is_none());
         }
+        alice.stop_voice_session().await;
+        assert_eq!(
+            alice.snapshot().selected_media_path,
+            selected,
+            "stopping media retains the committed room policy"
+        );
         alice.leave_room().await.unwrap();
+        assert!(alice.snapshot().selected_media_path.is_none());
         observe("peer leave", async || {
             !bob.snapshot().peers.iter().any(|peer| peer.peer_id == aid)
         })
@@ -222,6 +245,8 @@ async fn relay_roundtrip(address: &str) {
     .expect("relay integration cleanup within five seconds");
     assert!(adapter_a.local_endpoint().await.is_none());
     assert!(adapter_b.local_endpoint().await.is_none());
+    assert!(alice.snapshot().selected_media_path.is_none());
+    assert!(bob.snapshot().selected_media_path.is_none());
     result
         .expect("two engine relay flow within 15 second local budget")
         .expect("relay flow assertions");

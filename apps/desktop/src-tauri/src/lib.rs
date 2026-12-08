@@ -64,6 +64,12 @@ pub struct EngineLogDto {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TopologyRecommendationDto {
+    pub mode: String,
+    pub reason: String,
+}
+
 /// 与 `apps/desktop/src/lib/lanvoxApi.ts` 对齐的扁平房间状态 DTO
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomSnapshotDto {
@@ -75,6 +81,10 @@ pub struct RoomSnapshotDto {
     pub local_peer_id: Option<String>,
     pub local_virtual_addr: Option<String>,
     pub listen_urls: Vec<String>,
+    /// Committed room send policy; does not assert authenticated media delivery.
+    pub selected_media_path: Option<lanvox_core::SelectedMediaPath>,
+    pub topology_recommendation: TopologyRecommendationDto,
+    /// Compatibility aliases for topology_recommendation.
     pub topology_mode: String,
     pub topology_reason: String,
     pub peers: Vec<PeerNodeDto>,
@@ -129,6 +139,11 @@ impl From<RoomSnapshot> for RoomSnapshotDto {
                 .as_ref()
                 .map(|e| e.listen_urls.clone())
                 .unwrap_or_default(),
+            selected_media_path: s.selected_media_path,
+            topology_recommendation: TopologyRecommendationDto {
+                mode: topology_mode.clone(),
+                reason: s.topology.reason.clone(),
+            },
             topology_mode,
             topology_reason: s.topology.reason,
             peers: s
@@ -2524,18 +2539,88 @@ mod tests {
                 "peers",
                 "privilege_mode",
                 "room_name",
+                "selected_media_path",
                 "ticket_uri",
                 "topology_mode",
                 "topology_reason",
+                "topology_recommendation",
             ]
         );
         assert_eq!(json["connected"], false);
         assert_eq!(json["mode"], "easytier");
         assert_eq!(json["privilege_mode"], "UserspaceNoTun");
         assert_eq!(json["topology_mode"], "MeshDirect");
+        assert!(json["selected_media_path"].is_null());
+        assert_eq!(
+            json["topology_recommendation"]["mode"],
+            json["topology_mode"]
+        );
+        assert_eq!(
+            json["topology_recommendation"]["reason"],
+            json["topology_reason"]
+        );
         assert_eq!(json["noise_suppression"], "RnNoise");
         assert!(json["peers"].is_array());
         assert!(json["logs"].is_array());
+    }
+
+    #[test]
+    fn snapshot_dto_preserves_selected_carrier_separately_from_topology_recommendation() {
+        use lanvox_core::{MediaCarrier, SelectedMediaPath, SelectedMediaTopology};
+
+        for (mode, carrier, encoded_carrier) in [
+            (
+                NetworkMode::EasyTier,
+                MediaCarrier::EasyTierOverlay,
+                "easytier_overlay",
+            ),
+            (
+                NetworkMode::Tailscale,
+                MediaCarrier::TailnetOverlay,
+                "tailnet_overlay",
+            ),
+            (
+                NetworkMode::Docker,
+                MediaCarrier::DockerRelayV2,
+                "docker_relay_v2",
+            ),
+        ] {
+            let mut snapshot = LanVoxEngine::default().snapshot();
+            snapshot.local_endpoint = Some(lanvox_net::LocalEndpoint {
+                peer_id: "local-policy-only".into(),
+                virtual_addr: "100.64.0.1:19443".parse().unwrap(),
+                mode,
+                privilege_mode: TunnelPrivilegeMode::UserspaceNoTun,
+                listen_urls: Vec::new(),
+            });
+            snapshot.selected_media_path = Some(SelectedMediaPath {
+                topology: SelectedMediaTopology::Mesh,
+                carrier,
+            });
+            // A recommendation may differ from the committed mesh path. No
+            // peer, TLS authentication or received media is fabricated here.
+            snapshot.topology.topology = MediaTopology::DockerSfu {
+                sfu_addr: "recommendation.example:9000".into(),
+            };
+            snapshot.topology.reason = "Capacity recommendation only".into();
+            let json = serde_json::to_value(RoomSnapshotDto::from(snapshot)).unwrap();
+            assert_eq!(json["connected"], true);
+            assert_eq!(
+                json["selected_media_path"],
+                serde_json::json!({
+                    "topology": "mesh", "carrier": encoded_carrier,
+                })
+            );
+            assert_eq!(
+                json["topology_recommendation"],
+                serde_json::json!({
+                    "mode": "DockerSfu", "reason": "Capacity recommendation only",
+                })
+            );
+            assert_eq!(json["topology_mode"], "DockerSfu");
+            assert_eq!(json["topology_reason"], "Capacity recommendation only");
+            assert_eq!(json["peers"], serde_json::json!([]));
+        }
     }
 }
 mod mobile;

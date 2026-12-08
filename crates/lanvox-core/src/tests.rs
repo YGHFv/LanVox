@@ -319,6 +319,99 @@ fn peer(id: &str, rtt: f32) -> PeerNodeInfo {
     }
 }
 
+fn selected_mesh(carrier: MediaCarrier) -> Option<SelectedMediaPath> {
+    Some(SelectedMediaPath {
+        topology: SelectedMediaTopology::Mesh,
+        carrier,
+    })
+}
+
+#[test]
+fn selected_media_path_serialization_and_legacy_snapshot_default_are_stable() {
+    for (carrier, name) in [
+        (MediaCarrier::EasyTierOverlay, "easytier_overlay"),
+        (MediaCarrier::TailnetOverlay, "tailnet_overlay"),
+        (MediaCarrier::DockerRelayV2, "docker_relay_v2"),
+    ] {
+        let value = serde_json::to_value(selected_mesh(carrier)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "topology": "mesh", "carrier": name })
+        );
+        assert_eq!(
+            serde_json::from_value::<Option<SelectedMediaPath>>(value).unwrap(),
+            selected_mesh(carrier)
+        );
+    }
+    let engine = LanVoxEngine::new(
+        Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16)),
+        EngineConfig::default(),
+    );
+    let snapshot = engine.snapshot();
+    assert!(snapshot.selected_media_path.is_none());
+    let mut legacy = serde_json::to_value(&snapshot).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("selected_media_path");
+    assert_eq!(
+        serde_json::from_value::<RoomSnapshot>(legacy).unwrap(),
+        snapshot
+    );
+}
+
+#[tokio::test]
+async fn supernode_recommendation_and_ticket_relay_never_change_selected_mesh() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
+    let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
+    let joined = engine
+        .create_room(
+            "estimated topology".into(),
+            NetworkMode::EasyTier,
+            "host".into(),
+            vec![],
+            Some("packet-relay.example:5001".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        joined.topology.topology,
+        MediaTopology::MeshDirect,
+        "ticket endpoint does not advertise a codec-SFU capability"
+    );
+    assert_eq!(
+        joined.selected_media_path,
+        selected_mesh(MediaCarrier::EasyTierOverlay)
+    );
+    let mut events = engine.subscribe_snapshots();
+    for id in ["viewer-a", "viewer-b", "viewer-c", "viewer-d"] {
+        adapter.emit(PeerTopologyEvent::PeerJoined(peer(id, 12.0)));
+    }
+    let planned = wait_snapshot(&mut events, |snapshot| snapshot.peers.len() == 4).await;
+    assert_eq!(planned.room_state.members.len(), 5);
+    assert!(matches!(
+        planned.topology.topology,
+        MediaTopology::SuperNodeRelay { .. }
+    ));
+    assert_eq!(
+        planned.selected_media_path,
+        selected_mesh(MediaCarrier::EasyTierOverlay)
+    );
+    assert_eq!(
+        planned.room_state.active_topology,
+        MediaTopology::MeshDirect
+    );
+    // Selecting a policy does not assert media authentication or audio I/O.
+    assert!(engine.voice_audio_channels().await.is_none());
+    engine.stop_voice_session().await;
+    assert_eq!(
+        engine.snapshot().selected_media_path,
+        planned.selected_media_path
+    );
+    engine.leave_room().await.unwrap();
+    assert!(engine.snapshot().selected_media_path.is_none());
+}
+
 #[tokio::test]
 async fn cancelled_prepared_docker_switch_cleans_retained_adapters_and_room_state() {
     let old = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
@@ -370,6 +463,10 @@ async fn cancelled_prepared_docker_switch_cleans_retained_adapters_and_room_stat
         engine.snapshot().local_endpoint.is_none(),
         "shutdown publishes disconnected state before awaiting cleanup"
     );
+    assert!(
+        engine.snapshot().selected_media_path.is_none(),
+        "prepared adapter admission is not a committed room path"
+    );
     switch.abort();
     assert!(switch.await.unwrap_err().is_cancelled());
     timeout(Duration::from_secs(2), async {
@@ -383,6 +480,7 @@ async fn cancelled_prepared_docker_switch_cleans_retained_adapters_and_room_stat
     let cleared = engine.snapshot();
     assert!(cleared.ticket.is_none() && cleared.ticket_uri.is_none());
     assert!(cleared.local_endpoint.is_none() && cleared.peers.is_empty());
+    assert!(cleared.selected_media_path.is_none());
     assert!(cleared.room_state.members.is_empty() && cleared.member_sync_status.is_empty());
     assert!(!engine.is_local_stream_current(&lease));
     assert!(
@@ -418,6 +516,10 @@ async fn docker_endpoint_loss_clears_snapshot_and_shuts_down_the_matching_sessio
         )
         .await
         .unwrap();
+    assert_eq!(
+        engine.snapshot().selected_media_path,
+        selected_mesh(MediaCarrier::DockerRelayV2)
+    );
     let lease = engine.begin_local_stream().unwrap();
     let mut events = engine.subscribe_snapshots();
     adapter.emit(PeerTopologyEvent::PeerJoined(peer("remote", 5.0)));
@@ -425,6 +527,7 @@ async fn docker_endpoint_loss_clears_snapshot_and_shuts_down_the_matching_sessio
     *adapter.endpoint.write().unwrap() = None;
     let snapshot = wait_snapshot(&mut events, |snapshot| snapshot.ticket.is_none()).await;
     assert!(snapshot.local_endpoint.is_none() && snapshot.ticket_uri.is_none());
+    assert!(snapshot.selected_media_path.is_none());
     assert!(snapshot.peers.is_empty() && snapshot.room_state.members.is_empty());
     assert!(snapshot.member_sync_status.is_empty());
     assert!(!engine.is_local_stream_current(&lease));
@@ -450,6 +553,7 @@ async fn docker_endpoint_loss_clears_snapshot_and_shuts_down_the_matching_sessio
         engine.snapshot().room_state.members.is_empty(),
         "late overlay events cannot restore a disconnected room"
     );
+    assert!(engine.snapshot().selected_media_path.is_none());
     engine.leave_room().await.unwrap();
 }
 
@@ -483,6 +587,10 @@ async fn unspecified_non_docker_endpoint_and_old_generation_cannot_clear_or_rest
     );
     assert_eq!(engine.snapshot().ticket, previous.ticket);
     assert_eq!(engine.snapshot().local_endpoint, previous.local_endpoint);
+    assert_eq!(
+        engine.snapshot().selected_media_path,
+        previous.selected_media_path
+    );
     engine.leave_room().await.unwrap();
     *adapter.endpoint.write().unwrap() = previous.local_endpoint;
     assert!(
@@ -500,6 +608,7 @@ async fn unspecified_non_docker_endpoint_and_old_generation_cannot_clear_or_rest
         engine.snapshot().local_endpoint.is_none(),
         "an old refresh cannot resurrect a departed endpoint"
     );
+    assert!(engine.snapshot().selected_media_path.is_none());
     adapter.disconnect().await.unwrap();
 }
 
@@ -628,11 +737,19 @@ async fn a_single_engine_switches_adapter_modes_and_rejects_bad_invites() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        engine.snapshot().selected_media_path,
+        selected_mesh(MediaCarrier::EasyTierOverlay)
+    );
     assert!(engine
         .join_room_uri("not-an-invite", "Alice".into())
         .await
         .is_err());
     assert_eq!(engine.snapshot().ticket.unwrap().room_name, "First");
+    assert_eq!(
+        engine.snapshot().selected_media_path,
+        selected_mesh(MediaCarrier::EasyTierOverlay)
+    );
     assert_eq!(easytier.disconnected.load(Ordering::Relaxed), 0);
     let ticket = RoomTicket::generate(NetworkMode::Tailscale, "Second");
     engine
@@ -642,6 +759,10 @@ async fn a_single_engine_switches_adapter_modes_and_rejects_bad_invites() {
     assert_eq!(
         engine.snapshot().local_endpoint.unwrap().mode,
         NetworkMode::Tailscale
+    );
+    assert_eq!(
+        engine.snapshot().selected_media_path,
+        selected_mesh(MediaCarrier::TailnetOverlay)
     );
     assert_eq!(easytier.disconnected.load(Ordering::Relaxed), 1);
     let snapshot = engine
@@ -654,14 +775,18 @@ async fn a_single_engine_switches_adapter_modes_and_rejects_bad_invites() {
         )
         .await
         .unwrap();
+    assert_eq!(snapshot.topology.topology, MediaTopology::MeshDirect);
     assert_eq!(
-        snapshot.topology.topology,
-        MediaTopology::DockerSfu {
-            sfu_addr: "sfu.test:19443".into()
-        }
+        snapshot.room_state.active_topology,
+        MediaTopology::MeshDirect
+    );
+    assert_eq!(
+        snapshot.selected_media_path,
+        selected_mesh(MediaCarrier::DockerRelayV2)
     );
     assert_eq!(tailscale.disconnected.load(Ordering::Relaxed), 1);
     engine.leave_room().await.unwrap();
+    assert!(engine.snapshot().selected_media_path.is_none());
     assert_eq!(docker.disconnected.load(Ordering::Relaxed), 1);
 }
 
@@ -686,6 +811,7 @@ async fn failed_startup_cleans_session_and_broadcasts_failure() {
     })
     .await;
     assert!(failed.ticket.is_none() && failed.local_endpoint.is_none());
+    assert!(failed.selected_media_path.is_none());
     assert_eq!(adapter.disconnected.load(Ordering::Relaxed), 1);
     engine.leave_room().await.unwrap();
 }
@@ -1385,6 +1511,14 @@ async fn real_easy_tier_rooms_preserve_session_when_unprovisioned_docker_admissi
     assert_eq!(
         preserved.local_endpoint.as_ref().unwrap().mode,
         NetworkMode::EasyTier
+    );
+    assert_eq!(
+        preserved.selected_media_path,
+        before_rejected_switch.selected_media_path
+    );
+    assert_eq!(
+        preserved.selected_media_path,
+        selected_mesh(MediaCarrier::EasyTierOverlay)
     );
     assert!(preserved.peers.iter().any(|peer| peer.peer_id == guest_id));
     assert!(preserved.room_state.members.contains_key(&guest_id));

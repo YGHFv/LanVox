@@ -140,11 +140,26 @@
 
 codec SFU、simulcast、自动回落、多人大带宽与外网真机矩阵仍保留为后续任务。
 
+## 阶段 6：实际媒体路径与推荐分离
+
+引擎从成功提交的适配器派生 `selected_media_path`（Mesh＋EasyTier／Tailnet／Docker relay）。规划器仍独立给出建议，房票中继地址不再当作 codec SFU 能力。DTO 新增建议对象并保留旧推荐字段；旧后端缺新路径时前端显示未知。失联／离房清空策略，停止语音但保留房间不清空策略；该字段不证明存在认证媒体连接。
+
+网络面板和成员／顶栏分别展示策略与推荐，Docker 地址标为远端中继端点，零 RTT 显示未测量。导出诊断 schema 2 加入白名单枚举和地址角色，拒绝带节点身份的 Debug 字符串，不导出推荐理由、房票与日志。畸形路径或推荐理由不会导致 UI 崩溃。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 核心 | `cargo test -p lanvox-core --locked -- --test-threads=1`：75 项通过，含五成员推荐 SuperNode 而实际 Mesh、三 carrier 序列化／旧快照兼容、IPv4／IPv6 双 engine 音视频及停止／离房策略；`topology-core.log` |
+| 桌面与 Android | Tauri 40 项通过，两个工作区严格 all-targets Clippy 通过，ARM64 Rust check 通过；`topology-desktop.log`、`topology-clippy.log`、`topology-desktop-clippy.log`、`topology-android.log` |
+| 前端 | 生产构建与 23 项 Playwright 通过（2 workers），含旧 DTO／不同推荐／退出／畸形对象的生产 UI 回归和诊断脱敏；`topology-frontend.log` |
+| 归档 | 两工作区 fmt 和 diff-check 通过；显式暂存源码，归档 `.packaging/archives/20261208-selected-media-path/` 保存源码、补丁、SHA256、日志和普通推送核对记录 |
+
+本阶段不实现 SuperNode／SFU 转发、自动切流、GCC 带宽闭环或公网／真机验收。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
-3. **实际拓扑与带宽反馈**：推荐与已选路径分离，实施 SuperNode/SFU 发送转发、断线回退、GCC 反馈入编码/采集；当前安全码率 setter 及跳帧回归不等于 GCC 闭环。
+3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，继续实施 SuperNode/SFU 发送转发、断线回退、GCC 反馈入编码/采集；当前安全码率 setter 及跳帧回归不等于 GCC 闭环。
 4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。
 5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
 6. **凭据与环境验收**：系统凭据库迁移；双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。

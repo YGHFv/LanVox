@@ -27,6 +27,7 @@ import {
   type VideoCapabilities,
   normalizePeerMemberState,
 } from "../lib/lanvoxApi";
+import { selectedMediaPath } from "../lib/mediaPath";
 
 import {
   defaultPreferences,
@@ -285,7 +286,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   };
   const accept = (snapshot: RoomSnapshot) => {
     set({ snapshot: {
-      ...snapshot, peers: snapshot.peers.map(normalizePeerMemberState), logs: snapshot.logs.slice(-300),
+      ...snapshot, selected_media_path: selectedMediaPath(snapshot),
+      peers: snapshot.peers.map(normalizePeerMemberState), logs: snapshot.logs.slice(-300),
     }, initialized: true });
   };
   const persistProfile = () => {

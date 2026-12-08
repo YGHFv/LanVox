@@ -3,9 +3,34 @@ use std::collections::HashSet;
 use lanvox_proto::PeerMemberState;
 use serde::{Deserialize, Serialize};
 
+/// The committed network adapter carrying peer-to-peer media connections.
+/// This identifies neither physical directness nor media authentication success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaCarrier {
+    #[serde(rename = "easytier_overlay")]
+    EasyTierOverlay,
+    TailnetOverlay,
+    DockerRelayV2,
+}
+
+/// The sending strategy actually implemented by the media session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedMediaTopology {
+    Mesh,
+}
+
+/// Selected room policy, not evidence of active or authenticated media peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedMediaPath {
+    pub topology: SelectedMediaTopology,
+    pub carrier: MediaCarrier,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MediaTopology {
-    /// Tier 1: 2~4 人纯 Mesh 点对点直连
+    /// Historical name for logical Mesh; physical traffic can use an overlay relay.
     #[default]
     MeshDirect,
     /// Tier 2: 房间内最优节点作为无重编码包转发 SuperNode
@@ -20,7 +45,9 @@ pub struct TopologyDecision {
     pub reason: String,
 }
 
-/// 动态拓扑决策器：根据观战人数、推流端上行余量与是否配置 SFU 自动切换 Mesh / SuperNode / SFU
+/// Computes recommendations only; it never changes the media sending strategy.
+/// Member count and supplied uplink estimates are planning inputs, not measured
+/// viewer subscriptions or proof that a relay/SFU can forward media.
 pub struct TopologyPlanner {
     pub mesh_max_viewers: usize,
     pub uplink_headroom_ratio: f32,
@@ -36,6 +63,8 @@ impl Default for TopologyPlanner {
 }
 
 impl TopologyPlanner {
+    /// `docker_sfu_addr` describes an explicitly supplied codec-SFU candidate.
+    /// A packet-relay endpoint in a room ticket does not establish that capability.
     pub fn decide(
         &self,
         broadcaster_id: &str,

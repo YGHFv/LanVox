@@ -29,7 +29,10 @@ pub use lanvox_audio::{
 };
 pub use lanvox_net::{adapters::create_adapter, Ipv6Capabilities};
 pub use lanvox_video::{CapturedFrame, RemotePeerVideoStats, VideoPacket};
-pub use topology::{MediaTopology, TopologyDecision, TopologyPlanner};
+pub use topology::{
+    MediaCarrier, MediaTopology, SelectedMediaPath, SelectedMediaTopology, TopologyDecision,
+    TopologyPlanner,
+};
 pub use voice_auth::VoicePeerAnnouncement;
 pub use voice_session::VIDEO_MEDIA_STREAM_ID;
 pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
@@ -112,6 +115,8 @@ pub struct Ipv6AssistStatus {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoomState {
     pub members: BTreeMap<String, PeerMemberState>,
+    /// Legacy field: the implemented logical Mesh strategy. `MeshDirect` does
+    /// not guarantee physical directness through the selected network adapter.
     pub active_topology: MediaTopology,
 }
 
@@ -190,6 +195,10 @@ pub struct RoomSnapshot {
     pub room_state: RoomState,
     #[serde(default)]
     pub member_sync_status: BTreeMap<String, MemberSyncStatus>,
+    /// Derived from the committed endpoint; not a count or proof of active media.
+    #[serde(default)]
+    pub selected_media_path: Option<SelectedMediaPath>,
+    /// Planner recommendation, independent of the actual sending strategy.
     pub topology: TopologyDecision,
     pub audio: LocalAudioUiState,
     pub logs: Vec<EngineLogEntry>,
@@ -269,6 +278,14 @@ impl EngineState {
             peers: self.peers.values().cloned().collect(),
             room_state: self.room_state.clone(),
             member_sync_status: self.member_sync_status.clone(),
+            selected_media_path: self.endpoint.as_ref().map(|endpoint| SelectedMediaPath {
+                topology: SelectedMediaTopology::Mesh,
+                carrier: match endpoint.mode {
+                    NetworkMode::EasyTier => MediaCarrier::EasyTierOverlay,
+                    NetworkMode::Tailscale => MediaCarrier::TailnetOverlay,
+                    NetworkMode::Docker => MediaCarrier::DockerRelayV2,
+                },
+            }),
             topology: self.topology.clone(),
             audio: self.audio.clone(),
             logs: self.logs.iter().cloned().collect(),
@@ -521,9 +538,13 @@ impl EngineState {
                     .values()
                     .cloned()
                     .collect::<Vec<_>>(),
-                self.ticket.as_ref().and_then(|t| t.sfu_addr.as_deref()),
+                // A room's relay endpoint is not a codec-SFU capability.
+                None,
             );
-            self.room_state.active_topology = self.topology.topology.clone();
+            // Media still fans out to authenticated peers. Recommendations do
+            // not install a forwarding path; the legacy name implies no physical
+            // directness through the network adapter.
+            self.room_state.active_topology = MediaTopology::MeshDirect;
         }
     }
 

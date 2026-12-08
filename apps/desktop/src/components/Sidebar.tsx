@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { isBrowserDemo, type PeerNodeInfo } from "../lib/lanvoxApi";
+import { measuredRttLabel } from "../lib/mediaPath";
 import { useLanVoxStore } from "../store/useLanVoxStore";
 import { CopyInvite, IconButton, Logo, Select, Spinner, Tag, modeLabels, peerName, virtualIp } from "./ui";
 
@@ -36,8 +37,8 @@ function MemberRow({ peer, speaking }: { peer: PeerNodeInfo; speaking: boolean }
           <small className="mono">{virtualIp(peer.virtual_addr)}</small>
         </span>
         <span className="member-rtt">
-          <span className={`dot ${peer.is_direct_p2p ? "green" : "amber"}`} title={peer.is_direct_p2p ? "P2P 直连" : "中继"} />
-          <span className="mono">{Math.round(peer.rtt_ms)}ms</span>
+          <span className={`dot ${peer.is_direct_p2p ? "green" : "amber"}`} title={peer.is_direct_p2p ? "组网直连" : "组网中继"} />
+          <span className="mono">{measuredRttLabel(peer.rtt_ms)}</span>
         </span>
       </button>
       {expanded && (

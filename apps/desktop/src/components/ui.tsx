@@ -289,16 +289,8 @@ export function virtualIp(address: string | null | undefined): string {
 export const modeLabels = {
   easytier: "EasyTier",
   tailscale: "Tailscale",
-  docker: "Docker SFU",
+  docker: "Docker 中继",
 } as const;
-
-export function topologyLabel(mode: string): string {
-  const value = mode.toLowerCase();
-  if (value.includes("docker") || value.includes("sfu")) return "建议 SFU（尚未切流）";
-  if (value.includes("super") || value.includes("relay")) return "建议 SuperNode（尚未切流）";
-  if (value.includes("mesh") || value.includes("direct")) return "Mesh 直连";
-  return mode || "待连接";
-}
 
 export function peerName(peerId: string): string {
   const remote = useLanVoxStore.getState().snapshot.peers.find((peer) => peer.peer_id === peerId);

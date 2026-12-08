@@ -308,7 +308,7 @@ function DockerServerBar() {
               options={[
                 { value: "easytier", label: "EasyTier + 辅助" },
                 { value: "tailscale", label: "Tailscale + 辅助" },
-                { value: "docker", label: "Docker SFU" },
+                { value: "docker", label: "Docker 中继" },
               ]}
               onChange={(value) => setNewRoomMode(value as NetworkMode)}
             />
