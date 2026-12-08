@@ -12,7 +12,8 @@ pub mod pipeline;
 pub use codec::{AudioFrame, CodecKind, EncodedAudioFrame, ImaAdpcmCodec, Pcm16Codec, VoiceCodec};
 pub use device::{list_audio_devices, AudioDeviceInfo, AudioDeviceSelection, DeviceAudioStream};
 pub use pipeline::{
-    AudioChannels, AudioControls, AudioRuntime, AudioTelemetry, LoopbackAudioHarness,
+    AudioChannels, AudioControls, AudioOperationGate, AudioRuntime, AudioTelemetry,
+    LoopbackAudioHarness,
 };
 
 use serde::{Deserialize, Serialize};

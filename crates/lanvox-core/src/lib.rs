@@ -6,6 +6,7 @@ mod relay_tests;
 mod room_voice;
 pub mod topology;
 pub mod voice_auth;
+mod voice_lifecycle;
 pub mod voice_session;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -35,6 +36,9 @@ pub use topology::{
     TopologyPlanner,
 };
 pub use voice_auth::VoicePeerAnnouncement;
+pub use voice_lifecycle::{
+    RoomGeneration, RoomVoiceLease, RoomVoicePhase, RoomVoiceStatus, VoiceInterruptionReason,
+};
 pub use voice_session::VIDEO_MEDIA_STREAM_ID;
 pub use voice_session::{TrustedVoicePeer, VoiceSession, VoiceSessionConfig, VoiceSessionError};
 
@@ -240,6 +244,7 @@ struct EngineState {
     room_state: RoomState,
     member_sync_status: BTreeMap<String, MemberSyncStatus>,
     room_generation: Option<[u8; 16]>,
+    voice_authority: voice_lifecycle::VoiceAuthority,
     local_member_tx: Option<tokio::sync::watch::Sender<(lanvox_proto::LocalMemberState, u64)>>,
     local_stream_generation: u64,
     local_stream_lease: Option<LocalStreamLease>,
@@ -271,6 +276,7 @@ impl EngineState {
             room_state: RoomState::default(),
             member_sync_status: BTreeMap::new(),
             room_generation: None,
+            voice_authority: voice_lifecycle::VoiceAuthority::default(),
             local_member_tx: None,
             local_stream_generation: 0,
             local_stream_lease: None,
@@ -408,6 +414,7 @@ impl EngineState {
     }
 
     fn clear_room(&mut self) {
+        self.voice_authority.clear();
         self.active_ipv6_helper_count = 0;
         self.host_bootstrap_base = None;
         self.ticket = None;
@@ -661,7 +668,9 @@ struct RoomSession {
     listener: Option<JoinHandle<()>>,
     voice: Option<VoiceSession>,
     voice_discovery: Option<JoinHandle<()>>,
-    voice_config: Option<tokio::sync::watch::Sender<Option<VoiceSessionConfig>>>,
+    voice_config: Option<tokio::sync::watch::Sender<Option<voice_lifecycle::RoomVoiceRequest>>>,
+    voice_operation: Option<RoomVoiceLease>,
+    voice_owner: Option<RoomVoiceLease>,
     member_bridge: Option<member_bridge::MemberSyncBridge>,
     video_feedback: StreamFeedbackTracker,
     // Transport allowlists are immutable; retain verified room bindings for the
@@ -671,6 +680,9 @@ struct RoomSession {
 
 impl RoomSession {
     async fn shutdown(mut self) -> Result<(), NetError> {
+        if let Some(lease) = &self.voice_operation {
+            lease.gate.revoke();
+        }
         if let Some(task) = self.voice_discovery.take() {
             task.abort();
             let _ = task.await;
@@ -691,6 +703,9 @@ impl RoomSession {
 
 impl Drop for RoomSession {
     fn drop(&mut self) {
+        if let Some(lease) = &self.voice_operation {
+            lease.gate.revoke();
+        }
         if let Some(task) = self.voice_discovery.take() {
             task.abort();
         }
@@ -912,6 +927,8 @@ impl LanVoxEngine {
             voice: None,
             voice_discovery: None,
             voice_config: None,
+            voice_operation: None,
+            voice_owner: None,
             member_bridge: None,
             video_feedback: StreamFeedbackTracker::default(),
             voice_announcements: BTreeMap::new(),
@@ -1038,6 +1055,18 @@ impl LanVoxEngine {
     }
 
     pub async fn leave_room(&self) -> Result<(), CoreError> {
+        // A constructing voice may hold the async session lock. Revoke before
+        // waiting so it cannot commit or process audio while leave is pending.
+        {
+            let mut state = self.state.write().unwrap();
+            if let Some(lease) = state.voice_authority.current.clone() {
+                if lease.gate.revoke() {
+                    state
+                        .voice_authority
+                        .phase(&lease, RoomVoicePhase::Stopped, None);
+                }
+            }
+        }
         let mut session = self.session.lock().await;
         self.stop_session(&mut session).await
     }
@@ -1527,7 +1556,7 @@ impl LanVoxEngine {
         trusted_peers: Vec<TrustedVoicePeer>,
         config: VoiceSessionConfig,
     ) -> Result<std::net::SocketAddr, CoreError> {
-        self.start_voice_session_in_generation(identity, trusted_peers, config, None)
+        self.start_voice_session_in_generation(identity, trusted_peers, config, None, None)
             .await
     }
 
@@ -1537,6 +1566,7 @@ impl LanVoxEngine {
         mut trusted_peers: Vec<TrustedVoicePeer>,
         mut config: VoiceSessionConfig,
         generation: Option<[u8; 16]>,
+        lease: Option<&RoomVoiceLease>,
     ) -> Result<std::net::SocketAddr, CoreError> {
         let mut room = self.session.lock().await;
         let room = room.as_mut().ok_or(CoreError::NotInRoom)?;
@@ -1545,6 +1575,11 @@ impl LanVoxEngine {
         }
         {
             let state = self.state.read().unwrap();
+            if lease.is_some_and(|lease| !state.voice_authority.is_current(lease))
+                || (lease.is_none() && state.voice_authority.current.is_some())
+            {
+                return Err(VoiceSessionError::Stopped.into());
+            }
             let ticket = state.ticket.as_ref().ok_or(CoreError::NotInRoom)?;
             let now = now_ms();
             // Expired cached announcements never silently become startup pins.
@@ -1579,6 +1614,7 @@ impl LanVoxEngine {
             }
         }
         if let Some(mut voice) = room.voice.take() {
+            room.voice_owner = None;
             voice.stop().await;
         }
         let id = {
@@ -1591,17 +1627,70 @@ impl LanVoxEngine {
                 .peer_id
                 .clone()
         };
-        let voice = VoiceSession::start_with_controls_and_member_sync(
+        let controls = lease.map_or_else(
+            || self.audio_controls.clone(),
+            |lease| self.audio_controls.for_operation(lease.gate.clone()),
+        );
+        if let Some(lease) = lease {
+            let mut state = self.state.write().unwrap();
+            if !state.voice_authority.is_current(lease) {
+                return Err(VoiceSessionError::Stopped.into());
+            }
+            state
+                .voice_authority
+                .phase(lease, RoomVoicePhase::StartingMedia, None);
+        }
+        let result = VoiceSession::start_with_controls_and_member_sync(
             room.adapter.as_ref().ok_or(CoreError::NotInRoom)?.clone(),
             id,
             identity,
             trusted_peers,
             config,
-            self.audio_controls.clone(),
+            controls,
             room.member_bridge.clone(),
         )
-        .await?;
+        .await;
+        let mut voice = match result {
+            Ok(voice) => voice,
+            Err(error) => {
+                if let Some(lease) = lease {
+                    let mut state = self.state.write().unwrap();
+                    if state.voice_authority.is_current(lease) {
+                        lease.gate.revoke();
+                        state.voice_authority.phase(
+                            lease,
+                            RoomVoicePhase::Failed,
+                            Some(VoiceInterruptionReason::DeviceError),
+                        );
+                    }
+                }
+                return Err(error.into());
+            }
+        };
         let address = voice.local_addr()?;
+        if let Some(lease) = lease {
+            // Revocation and opening permission serialize on this same short
+            // authority lock. No constructor await is held under that lock.
+            let committed = {
+                let mut state = self.state.write().unwrap();
+                if state.room_generation == Some(lease.generation.0)
+                    && state.voice_authority.is_current(lease)
+                    && lease.gate.enable()
+                {
+                    state
+                        .voice_authority
+                        .phase(lease, RoomVoicePhase::MediaRunning, None);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !committed {
+                voice.stop().await;
+                return Err(VoiceSessionError::Stopped.into());
+            }
+        }
+        room.voice_owner = lease.cloned();
         room.voice = Some(voice);
         Ok(address)
     }
@@ -1611,7 +1700,7 @@ impl LanVoxEngine {
         peer_id: &str,
         address: std::net::SocketAddr,
     ) -> Result<(), CoreError> {
-        self.connect_voice_peer_in_generation(peer_id, address, None)
+        self.connect_voice_peer_in_generation(peer_id, address, None, None)
             .await
     }
 
@@ -1620,6 +1709,7 @@ impl LanVoxEngine {
         peer_id: &str,
         address: std::net::SocketAddr,
         generation: Option<[u8; 16]>,
+        lease: Option<&RoomVoiceLease>,
     ) -> Result<(), CoreError> {
         let connector = {
             let room = self.session.lock().await;
@@ -1628,6 +1718,11 @@ impl LanVoxEngine {
                     .is_none_or(|room| room.generation != generation)
             }) {
                 return Err(CoreError::NotInRoom);
+            }
+            if room.as_ref().and_then(|room| room.voice_owner.as_ref()) != lease
+                || lease.is_some_and(|lease| !self.room_voice_is_current(lease))
+            {
+                return Err(VoiceSessionError::Stopped.into());
             }
             room.as_ref()
                 .and_then(|room| room.voice.as_ref())
@@ -1650,11 +1745,24 @@ impl LanVoxEngine {
     }
 
     pub async fn stop_voice_session(&self) {
+        {
+            let mut state = self.state.write().unwrap();
+            if let Some(lease) = state.voice_authority.current.clone() {
+                if lease.gate.revoke() {
+                    state
+                        .voice_authority
+                        .phase(&lease, RoomVoicePhase::Stopped, None);
+                }
+            }
+        }
         let mut room = self.session.lock().await;
         if let Some(config) = room.as_ref().and_then(|room| room.voice_config.as_ref()) {
             config.send_replace(None);
         }
-        if let Some(mut voice) = room.as_mut().and_then(|room| room.voice.take()) {
+        if let Some(mut voice) = room.as_mut().and_then(|room| {
+            room.voice_owner = None;
+            room.voice.take()
+        }) {
             voice.stop().await;
         }
     }

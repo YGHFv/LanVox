@@ -13,6 +13,8 @@ use crate::member_bridge::{
     AuthenticatedMemberUpdate, MemberSyncBridge, MEMBER_UPDATE_QUEUE_CAPACITY,
 };
 use crate::member_sync::{MemberSync, MemberSyncAction};
+use crate::voice_lifecycle::RoomVoiceRequest;
+use crate::{RoomVoicePhase, VoiceInterruptionReason};
 
 use super::{
     now_ms, voice_auth::VOICE_PEER_AUTH_MAX_SKEW_MS, CoreError, LanVoxEngine,
@@ -63,10 +65,16 @@ impl LanVoxEngine {
         self.audio_controls.clear_device_error();
         let room = self.session.lock().await;
         let room = room.as_ref().ok_or(CoreError::NotInRoom)?;
+        if self.state.read().unwrap().voice_authority.current.is_some() {
+            return Err(super::VoiceSessionError::Stopped.into());
+        }
         room.voice_config
             .as_ref()
             .ok_or(CoreError::NotInRoom)?
-            .send_replace(Some(config));
+            .send_replace(Some(RoomVoiceRequest {
+                config,
+                lease: None,
+            }));
         Ok(())
     }
 
@@ -106,6 +114,7 @@ impl LanVoxEngine {
         // authority becomes visible, even when presence starts without media.
         // Call stop directly: the public stop helper would reacquire this lock.
         if let Some(mut voice) = room.voice.take() {
+            room.voice_owner = None;
             if tokio::time::timeout(Duration::from_secs(4), voice.stop())
                 .await
                 .is_err()
@@ -357,7 +366,7 @@ async fn broadcast_presence(
 struct PresenceSession {
     identity: Arc<QuicIdentity>,
     ticket: lanvox_proto::RoomTicket,
-    config_rx: tokio::sync::watch::Receiver<Option<VoiceSessionConfig>>,
+    config_rx: tokio::sync::watch::Receiver<Option<RoomVoiceRequest>>,
     generation: [u8; 16],
     member_session_id: [u8; 16],
     local_member_rx: tokio::sync::watch::Receiver<(LocalMemberState, u64)>,
@@ -365,11 +374,43 @@ struct PresenceSession {
     incoming_rx: tokio::sync::mpsc::Receiver<AuthenticatedMemberUpdate>,
 }
 
+struct PresenceLifetime {
+    engine: Weak<LanVoxEngine>,
+    generation: [u8; 16],
+}
+
+impl Drop for PresenceLifetime {
+    fn drop(&mut self) {
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let lease = {
+            let state = engine
+                .state
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (state.room_generation == Some(self.generation))
+                .then(|| state.voice_authority.current.clone())
+                .flatten()
+        };
+        if let Some(lease) = lease {
+            // A task panic/cancel cannot leave audio permission live while
+            // authenticated presence is gone. The supervisor observes terminal
+            // status and owns asynchronous exact-operation cleanup.
+            engine.revoke_room_voice(&lease, VoiceInterruptionReason::Canceled);
+        }
+    }
+}
+
 async fn run(
     engine: Weak<LanVoxEngine>,
     socket: Arc<dyn AsyncDatagramSocket>,
     session: PresenceSession,
 ) {
+    let _lifetime = PresenceLifetime {
+        engine: engine.clone(),
+        generation: session.generation,
+    };
     let PresenceSession {
         identity,
         ticket,
@@ -587,7 +628,15 @@ async fn run(
                 if engine.state.read().unwrap().room_generation != Some(generation) { break }
                 let Some(endpoint) = snapshot.local_endpoint.as_ref() else { break };
                 let config_updated = config_rx.has_changed().unwrap_or(false);
-                let config = config_rx.borrow_and_update().clone();
+                let config = config_rx.borrow_and_update().clone().filter(|request|
+                    request.lease.as_ref().is_none_or(|lease| engine.room_voice_is_current(lease)));
+                if let Some(lease) = config.as_ref().and_then(|request| request.lease.as_ref()) {
+                    if engine.audio_controls.telemetry().last_device_error.is_some() {
+                        engine.revoke_room_voice(lease, VoiceInterruptionReason::DeviceError);
+                        engine.stop_room_voice_for_lease(lease).await;
+                        continue;
+                    }
+                }
                 let local = if config.is_some() {
                     VoicePeerAnnouncement::sign_with_address(&ticket, endpoint.peer_id.clone(),
                         at_port(endpoint.virtual_addr, 19443), identity.fingerprint(), now_ms())
@@ -605,18 +654,24 @@ async fn run(
                         dialing.clear();
                         retries.clear();
                         let mut room = engine.session.lock().await;
-                        if let Some(mut voice) = room.as_mut().filter(|room| room.generation == generation).and_then(|room| room.voice.take()) { voice.stop().await; }
+                        if let Some(mut voice) = room.as_mut().filter(|room| room.generation == generation).and_then(|room| { room.voice_owner = None; room.voice.take() }) { voice.stop().await; }
                     }
                     continue;
                 };
                 let pins: BTreeMap<_, _> = known.iter().filter(|(_, peer)| peer.voice_addr.is_some()).map(|(id, peer)| (id.clone(), (peer.fingerprint, peer.voice_addr))).collect();
                 retries.retain(|id, _| pins.contains_key(id));
                 if pins.is_empty() {
+                    if let Some(lease) = &config.lease {
+                        let mut state = engine.state.write().unwrap();
+                        if state.voice_authority.is_current(lease) {
+                            state.voice_authority.phase(lease, RoomVoicePhase::WaitingForPeer, None);
+                        }
+                    }
                     if installed.take().is_some() {
                         dials.shutdown().await;
                         dialing.clear();
                         let mut room = engine.session.lock().await;
-                        if let Some(mut voice) = room.as_mut().filter(|room| room.generation == generation).and_then(|r| r.voice.take()) { voice.stop().await; }
+                        if let Some(mut voice) = room.as_mut().filter(|room| room.generation == generation).and_then(|room| { room.voice_owner = None; room.voice.take() }) { voice.stop().await; }
                     }
                     continue;
                 }
@@ -631,7 +686,15 @@ async fn run(
                     retries.clear();
                     installed = None;
                     let peers = known.values().filter(|ann| ann.voice_addr.is_some()).filter_map(|ann| ann.verify(&ticket, now_ms(), VOICE_PEER_AUTH_MAX_SKEW_MS).ok()).collect();
-                    if let Err(error) = engine.start_voice_session_in_generation(&identity, peers, config, Some(generation)).await {
+                    if let Err(error) = engine.start_voice_session_in_generation(&identity, peers, config.config, Some(generation), config.lease.as_ref()).await {
+                        if let Some(lease) = &config.lease {
+                            let mut state = engine.state.write().unwrap();
+                            if state.voice_authority.is_current(lease) {
+                                lease.gate.revoke();
+                                state.voice_authority.phase(lease, RoomVoicePhase::Failed, Some(VoiceInterruptionReason::DeviceError));
+                            }
+                            continue;
+                        }
                         engine.audio_controls.record_device_error(error.to_string());
                         startup_retry.fail(Instant::now());
                         if startup_retry.failures == 1 {
@@ -662,8 +725,9 @@ async fn run(
                         dialing.insert(id.clone());
                         let id = id.clone();
                         let engine = engine.clone();
+                        let lease = config.lease.clone();
                         dials.spawn(async move {
-                            let result = match tokio::time::timeout(DIAL_TIMEOUT, engine.connect_voice_peer_in_generation(&id, address, Some(generation))).await {
+                            let result = match tokio::time::timeout(DIAL_TIMEOUT, engine.connect_voice_peer_in_generation(&id, address, Some(generation), lease.as_ref())).await {
                                 Ok(result) => result.map_err(|error| error.to_string()),
                                 Err(_) => Err("QUIC handshake timed out".into()),
                             };

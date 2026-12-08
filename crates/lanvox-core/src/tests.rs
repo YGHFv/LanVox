@@ -1574,13 +1574,13 @@ impl AsyncDatagramSocket for PresenceTestSocket {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return Ok(bytes.len());
         }
-        let physical = self
-            .routes
-            .read()
-            .unwrap()
-            .get(&target)
-            .copied()
-            .ok_or(NetError::NotConnected)?;
+        let physical = self.routes.read().unwrap().get(&target).copied();
+        // An advertised remote media port may not have bound yet. UDP loses
+        // that datagram; it does not disconnect the sender's local adapter.
+        // NotConnected would permanently poison DatagramIo's shared endpoint.
+        let Some(physical) = physical else {
+            return Ok(bytes.len());
+        };
         Ok(self.socket.send_to(bytes, physical).await?)
     }
     async fn recv_from(&self, bytes: &mut [u8]) -> Result<(usize, std::net::SocketAddr), NetError> {
@@ -1608,6 +1608,9 @@ struct PresenceTestAdapter {
     events: broadcast::Sender<PeerTopologyEvent>,
     connected: AtomicBool,
     allow_media: AtomicBool,
+    pause_media_bind_once: AtomicBool,
+    media_bind_started: tokio::sync::Notify,
+    media_bind_release: tokio::sync::Notify,
 }
 impl PresenceTestAdapter {
     async fn new(id: &str, octet: u8, routes: PresenceTestRoutes) -> Arc<Self> {
@@ -1638,6 +1641,9 @@ impl PresenceTestAdapter {
             events,
             connected: AtomicBool::new(false),
             allow_media: AtomicBool::new(false),
+            pause_media_bind_once: AtomicBool::new(false),
+            media_bind_started: tokio::sync::Notify::new(),
+            media_bind_release: tokio::sync::Notify::new(),
         })
     }
     fn peer(&self) -> PeerNodeInfo {
@@ -1699,6 +1705,10 @@ impl NetworkAdapter for PresenceTestAdapter {
             port == 19443 && self.allow_media.load(Ordering::Relaxed),
             "presence-only test must never create a media socket"
         );
+        if self.pause_media_bind_once.swap(false, Ordering::AcqRel) {
+            self.media_bind_started.notify_one();
+            self.media_bind_release.notified().await;
+        }
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         self.socket
             .routes
@@ -1715,6 +1725,48 @@ impl NetworkAdapter for PresenceTestAdapter {
         }))
     }
 }
+
+#[tokio::test]
+async fn presence_fixture_unbound_remote_port_drops_only_that_datagram() {
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let alice = PresenceTestAdapter::new("alice", 1, routes.clone()).await;
+    let bob = PresenceTestAdapter::new("bob", 2, routes).await;
+    alice.allow_media.store(true, Ordering::Release);
+    bob.allow_media.store(true, Ordering::Release);
+    let a = alice.bind_datagram_socket(19443).await.unwrap();
+    assert_eq!(
+        a.send_to(b"before bind", bob.endpoint.virtual_addr)
+            .await
+            .unwrap(),
+        b"before bind".len(),
+        "an unopened remote UDP port cannot disconnect the local adapter"
+    );
+    let b = bob.bind_datagram_socket(19443).await.unwrap();
+    for (sender, receiver, target, source) in [
+        (
+            &a,
+            &b,
+            bob.endpoint.virtual_addr,
+            alice.endpoint.virtual_addr,
+        ),
+        (
+            &b,
+            &a,
+            alice.endpoint.virtual_addr,
+            bob.endpoint.virtual_addr,
+        ),
+    ] {
+        sender.send_to(b"after bind", target).await.unwrap();
+        let mut bytes = [0; 32];
+        let (length, from) = timeout(Duration::from_secs(1), receiver.recv_from(&mut bytes))
+            .await
+            .expect("same sockets receive after remote bind")
+            .unwrap();
+        assert_eq!(&bytes[..length], b"after bind");
+        assert_eq!(from, source);
+    }
+}
+
 async fn observe_presence(engine: &LanVoxEngine, condition: impl Fn(&RoomSnapshot) -> bool) {
     let mut changes = engine.subscribe_snapshots();
     loop {
@@ -1723,6 +1775,552 @@ async fn observe_presence(engine: &LanVoxEngine, condition: impl Fn(&RoomSnapsho
         }
         let _ = changes.recv().await;
     }
+}
+
+async fn lifecycle_engine() -> (Arc<LanVoxEngine>, Arc<PresenceTestAdapter>) {
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let adapter = PresenceTestAdapter::new("lifecycle", 1, routes).await;
+    let engine = Arc::new(LanVoxEngine::new(adapter.clone(), EngineConfig::default()));
+    engine
+        .create_room(
+            "lifecycle".into(),
+            NetworkMode::Tailscale,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    (engine, adapter)
+}
+
+#[tokio::test]
+async fn voice_leases_are_monotonic_and_exact_stop_preserves_new_config_and_presence() {
+    let (engine, _) = lifecycle_engine().await;
+    let generation = engine.room_generation().unwrap();
+    let registry = engine.state.read().unwrap().remote_video.clone();
+    let share = engine.begin_local_stream().unwrap();
+    let mut changes = engine.subscribe_room_voice_status();
+    assert!(changes.borrow().is_none());
+    let first = engine.reserve_room_voice(generation).await.unwrap();
+    changes.changed().await.unwrap();
+    assert_eq!(
+        changes.borrow().as_ref().unwrap().phase,
+        RoomVoicePhase::PreparingNative
+    );
+    assert!(!first.gate.is_enabled());
+    engine
+        .start_room_voice_for_lease(&first, VoiceSessionConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.room_voice_status().unwrap().phase,
+        RoomVoicePhase::WaitingForPeer
+    );
+    assert!(
+        !engine.audio_telemetry().running,
+        "no peers never constructs audio devices or a worker"
+    );
+    let second = engine.reserve_room_voice(generation).await.unwrap();
+    assert!(second.operation() > first.operation());
+    assert!(first.gate.is_revoked());
+    assert!(!engine.room_voice_is_current(&first));
+    engine
+        .start_room_voice_for_lease(&second, VoiceSessionConfig::default())
+        .await
+        .unwrap();
+    engine.stop_room_voice_for_lease(&first).await;
+    assert!(engine.room_voice_is_current(&second));
+    assert_eq!(
+        engine.room_voice_status().unwrap().operation,
+        second.operation().to_string()
+    );
+    {
+        let guard = engine.session.lock().await;
+        let room = guard.as_ref().unwrap();
+        assert_eq!(
+            room.voice_config
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .lease
+                .as_ref(),
+            Some(&second)
+        );
+        assert!(room.voice.is_none());
+        assert!(!room.voice_discovery.as_ref().unwrap().is_finished());
+        assert!(Arc::ptr_eq(
+            &registry,
+            &room.member_bridge.as_ref().unwrap().remote_video
+        ));
+    }
+    assert!(engine.is_local_stream_current(&share));
+    assert!(engine.revoke_room_voice(&second, VoiceInterruptionReason::FocusTransient));
+    assert!(!engine.revoke_room_voice(&second, VoiceInterruptionReason::FocusLoss));
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    assert!(!second.gate.enable());
+    assert!(engine
+        .start_room_voice_for_lease(&second, VoiceSessionConfig::default())
+        .await
+        .is_err());
+    engine.stop_room_voice_for_lease(&second).await;
+    assert_eq!(
+        engine.room_voice_status().unwrap().phase,
+        RoomVoicePhase::Interrupted
+    );
+    assert_eq!(engine.room_generation(), Some(generation));
+    let retained = engine.snapshot();
+    assert!(retained.ticket.is_some());
+    let endpoint = retained.local_endpoint.as_ref().unwrap();
+    assert!(retained.room_state.members.contains_key(&endpoint.peer_id));
+    assert!(!engine
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .voice_discovery
+        .as_ref()
+        .unwrap()
+        .is_finished());
+    engine.leave_room().await.unwrap();
+    assert!(engine.room_voice_status().is_none());
+}
+
+#[tokio::test]
+async fn old_generation_voice_lease_cannot_reserve_start_or_stop_a_rejoined_room() {
+    let (engine, _) = lifecycle_engine().await;
+    let old_generation = engine.room_generation().unwrap();
+    let ticket = engine.snapshot().ticket.unwrap();
+    let old = engine.reserve_room_voice(old_generation).await.unwrap();
+    engine.leave_room().await.unwrap();
+    assert!(old.gate.is_revoked());
+    engine.join_room(&ticket).await.unwrap();
+    let generation = engine.room_generation().unwrap();
+    assert_ne!(
+        generation, old_generation,
+        "same room ticket still gets fresh local authority"
+    );
+    assert!(engine.reserve_room_voice(old_generation).await.is_err());
+    let current = engine.reserve_room_voice(generation).await.unwrap();
+    engine
+        .start_room_voice_for_lease(&current, VoiceSessionConfig::default())
+        .await
+        .unwrap();
+    assert!(engine
+        .start_room_voice_for_lease(&old, VoiceSessionConfig::default())
+        .await
+        .is_err());
+    assert!(!engine.revoke_room_voice(&old, VoiceInterruptionReason::ServiceDestroyed));
+    engine.stop_room_voice_for_lease(&old).await;
+    assert!(engine.room_voice_is_current(&current));
+    assert_eq!(
+        engine.room_voice_status().unwrap().operation,
+        current.operation().to_string()
+    );
+    assert_eq!(current.generation_hex().len(), 32);
+    let status = serde_json::to_value(engine.room_voice_status().unwrap()).unwrap();
+    assert_eq!(status["phase"], "waiting_for_peer");
+    assert_eq!(status["operation"], current.operation().to_string());
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn revoked_voice_constructor_never_commits_or_opens_its_audio_gate() {
+    let (engine, adapter) = lifecycle_engine().await;
+    adapter.allow_media.store(true, Ordering::Release);
+    adapter.pause_media_bind_once.store(true, Ordering::Release);
+    let lease = engine
+        .reserve_room_voice(engine.room_generation().unwrap())
+        .await
+        .unwrap();
+    let constructing_engine = engine.clone();
+    let constructing_lease = lease.clone();
+    let startup = tokio::spawn(async move {
+        let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+        constructing_engine
+            .start_voice_session_in_generation(
+                &identity,
+                vec![],
+                VoiceSessionConfig::default(),
+                Some(constructing_lease.generation.0),
+                Some(&constructing_lease),
+            )
+            .await
+    });
+    timeout(
+        Duration::from_secs(2),
+        adapter.media_bind_started.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        engine.room_voice_status().unwrap().phase,
+        RoomVoicePhase::StartingMedia
+    );
+    assert!(engine.revoke_room_voice(&lease, VoiceInterruptionReason::NotificationStop));
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    adapter.media_bind_release.notify_one();
+    assert!(timeout(Duration::from_secs(3), startup)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert!(engine
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .voice
+        .is_none());
+    assert!(!engine.audio_telemetry().running);
+    assert!(!lease.gate.enable());
+    assert_eq!(
+        engine.room_voice_status().unwrap().reason,
+        Some(VoiceInterruptionReason::NotificationStop)
+    );
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn leave_revokes_constructing_voice_before_waiting_for_the_session_lock() {
+    let (engine, adapter) = lifecycle_engine().await;
+    adapter.allow_media.store(true, Ordering::Release);
+    adapter.pause_media_bind_once.store(true, Ordering::Release);
+    let lease = engine
+        .reserve_room_voice(engine.room_generation().unwrap())
+        .await
+        .unwrap();
+    let start_engine = engine.clone();
+    let start_lease = lease.clone();
+    let startup = tokio::spawn(async move {
+        let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+        start_engine
+            .start_voice_session_in_generation(
+                &identity,
+                vec![],
+                VoiceSessionConfig::default(),
+                Some(start_lease.generation.0),
+                Some(&start_lease),
+            )
+            .await
+    });
+    timeout(
+        Duration::from_secs(2),
+        adapter.media_bind_started.notified(),
+    )
+    .await
+    .unwrap();
+    let leave_engine = engine.clone();
+    let leave = tokio::spawn(async move { leave_engine.leave_room().await });
+    timeout(Duration::from_secs(2), async {
+        while !lease.gate.is_revoked() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !leave.is_finished(),
+        "constructor still owns session, but permission is already gone"
+    );
+    adapter.media_bind_release.notify_one();
+    assert!(timeout(Duration::from_secs(3), startup)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    timeout(Duration::from_secs(3), leave)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(engine.room_voice_status().is_none());
+    assert!(engine.room_generation().is_none());
+    assert!(!engine.audio_telemetry().running);
+}
+
+#[tokio::test]
+async fn leased_constructor_failure_is_terminal_but_new_operation_can_run() {
+    let (engine, adapter) = lifecycle_engine().await;
+    adapter.allow_media.store(true, Ordering::Release);
+    engine.start_room_presence().await.unwrap();
+    let first = engine
+        .reserve_room_voice(engine.room_generation().unwrap())
+        .await
+        .unwrap();
+    let identity = lanvox_transport::QuicIdentity::generate().unwrap();
+    let remote_identity = lanvox_transport::QuicIdentity::generate().unwrap();
+    let pins = vec![TrustedVoicePeer {
+        peer_id: "remote".into(),
+        fingerprint: remote_identity.fingerprint(),
+    }];
+    let mut invalid = VoiceSessionConfig::default();
+    invalid.audio.sample_rate_hz = 123;
+    assert!(matches!(
+        engine
+            .start_voice_session_in_generation(
+                &identity,
+                pins.clone(),
+                invalid,
+                Some(first.generation.0),
+                Some(&first)
+            )
+            .await,
+        Err(CoreError::Voice(VoiceSessionError::Audio(
+            lanvox_audio::AudioError::UnsupportedConfiguration
+        )))
+    ));
+    assert_eq!(
+        engine.room_voice_status().unwrap().phase,
+        RoomVoicePhase::Failed
+    );
+    assert!(first.gate.is_revoked());
+    let next = engine
+        .reserve_room_voice(engine.room_generation().unwrap())
+        .await
+        .unwrap();
+    engine
+        .start_voice_session_in_generation(
+            &identity,
+            pins,
+            VoiceSessionConfig::default(),
+            Some(next.generation.0),
+            Some(&next),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.room_voice_status().unwrap().phase,
+        RoomVoicePhase::MediaRunning
+    );
+    let channels = engine.voice_audio_channels().await.unwrap();
+    assert!(channels.controls().media_permitted());
+    engine.stop_room_voice_for_lease(&first).await;
+    assert!(channels.controls().media_permitted());
+    assert!(engine.revoke_room_voice(&next, VoiceInterruptionReason::DeviceError));
+    engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+    assert!(channels.try_encoded().is_none() && channels.try_playback().is_none());
+    engine.stop_room_voice_for_lease(&next).await;
+    assert!(engine.voice_audio_channels().await.is_none());
+    let retained = engine.snapshot();
+    assert!(retained.ticket.is_some());
+    let endpoint = retained.local_endpoint.as_ref().unwrap();
+    assert!(retained.room_state.members.contains_key(&endpoint.peer_id));
+    assert!(!engine
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .voice_discovery
+        .as_ref()
+        .unwrap()
+        .is_finished());
+    engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn leased_voice_waits_for_peer_then_runs_real_quic_and_revokes_without_stopping_presence() {
+    let routes = Arc::new(RwLock::new(BTreeMap::new()));
+    let a = PresenceTestAdapter::new("alice", 1, routes.clone()).await;
+    let b = PresenceTestAdapter::new("bob", 2, routes).await;
+    a.add(b.peer());
+    b.add(a.peer());
+    a.allow_media.store(true, Ordering::Release);
+    b.allow_media.store(true, Ordering::Release);
+    let alice = Arc::new(LanVoxEngine::new(a, EngineConfig::default()));
+    let bob = Arc::new(LanVoxEngine::new(b, EngineConfig::default()));
+    // Runtime preferences deliberately override VoiceSessionConfig. Keep this
+    // constant-amplitude virtual fixture independent of the VAD's DC rejection.
+    alice.set_audio_dsp_options(false, false);
+    bob.set_audio_dsp_options(false, false);
+    let stage = Arc::new(std::sync::Mutex::new("create and join"));
+    let body_stage = stage.clone();
+    let aa = alice.clone();
+    let bb = bob.clone();
+    let mut body = tokio::spawn(async move {
+        let ticket = aa
+            .create_room(
+                "leased".into(),
+                NetworkMode::Tailscale,
+                "Alice".into(),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        bb.join_room(&ticket).await.unwrap();
+        aa.start_room_presence().await.unwrap();
+        bb.start_room_presence().await.unwrap();
+        let lease = aa
+            .reserve_room_voice(aa.room_generation().unwrap())
+            .await
+            .unwrap();
+        let config = VoiceSessionConfig {
+            audio: AudioPipelineConfig {
+                noise_suppression: NoiseSuppressionMode::Off,
+                dtx_enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        aa.start_room_voice_for_lease(&lease, config.clone())
+            .await
+            .unwrap();
+        *body_stage.lock().unwrap() = "authenticated presence without media";
+        timeout(
+            Duration::from_secs(3),
+            observe_presence(&bb, |snapshot| {
+                snapshot.member_sync_status.get("alice") == Some(&MemberSyncStatus::Fresh)
+            }),
+        )
+        .await
+        .expect("signed presence arrives before either peer opens media");
+        assert_eq!(
+            aa.room_voice_status().unwrap().phase,
+            RoomVoicePhase::WaitingForPeer
+        );
+        assert!(
+            aa.voice_audio_channels().await.is_none(),
+            "presence alone opens no media runtime"
+        );
+        let other = bb
+            .reserve_room_voice(bb.room_generation().unwrap())
+            .await
+            .unwrap();
+        bb.start_room_voice_for_lease(&other, config).await.unwrap();
+        *body_stage.lock().unwrap() = "leased QUIC construction and connection";
+        let mut last_connected = Vec::new();
+        let connected = timeout(Duration::from_secs(5), async {
+            loop {
+                let connected = aa
+                    .session
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|room| room.voice.as_ref())
+                    .map(|voice| voice.connected_peers())
+                    .unwrap_or_default();
+                let alice_connected = connected == ["bob"];
+                last_connected = connected;
+                if alice_connected
+                    && bb
+                        .room_voice_status()
+                        .is_some_and(|status| status.phase == RoomVoicePhase::MediaRunning)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if connected.is_err() {
+            for engine in [&aa, &bb] {
+                eprintln!("leased QUIC recent network diagnostics:");
+                for entry in engine.snapshot().logs.iter().rev().take(8) {
+                    eprintln!("{}", entry.message);
+                }
+            }
+        }
+        assert!(connected.is_ok(), "leased QUIC did not connect: peers={last_connected:?}, alice={:?}, bob={:?}, alice_audio={:?}, bob_audio={:?}", aa.room_voice_status(), bb.room_voice_status(), aa.audio_telemetry(), bb.audio_telemetry());
+        assert_eq!(
+            aa.room_voice_status().unwrap().phase,
+            RoomVoicePhase::MediaRunning
+        );
+        let channels = aa.voice_audio_channels().await.unwrap();
+        *body_stage.lock().unwrap() = "real encoded voice reaches Bob jitter buffer";
+        let received = timeout(Duration::from_secs(3), async {
+            loop {
+                channels.push_capture(lanvox_audio::AudioFrame {
+                    samples: [0.2; lanvox_audio::FRAME_SAMPLES],
+                });
+                if bb.audio_telemetry().peers.contains_key("alice") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            received.is_ok(),
+            "leased audio did not arrive: alice={:?}, bob={:?}, alice_audio={:?}, bob_audio={:?}",
+            aa.room_voice_status(),
+            bb.room_voice_status(),
+            aa.audio_telemetry(),
+            bb.audio_telemetry()
+        );
+        let generation = aa.room_generation();
+        assert!(aa.revoke_room_voice(&lease, VoiceInterruptionReason::FocusLoss));
+        aa.update_audio_state(false, false, NoiseSuppressionMode::Off);
+        assert!(channels.try_encoded().is_none() && channels.try_playback().is_none());
+        *body_stage.lock().unwrap() = "exact-operation media teardown";
+        timeout(Duration::from_secs(4), aa.stop_room_voice_for_lease(&lease))
+            .await
+            .expect("exact-operation media teardown is bounded");
+        assert!(aa.voice_audio_channels().await.is_none());
+        assert_eq!(aa.room_generation(), generation);
+        let retained = aa.snapshot();
+        assert_eq!(retained.ticket.as_ref().unwrap().room_id, ticket.room_id);
+        assert_eq!(retained.local_endpoint.as_ref().unwrap().peer_id, "alice");
+        assert!(retained.room_state.members.contains_key("alice"));
+        assert!(retained.room_state.members.contains_key("bob"));
+        assert!(retained.peers.iter().any(|peer| peer.peer_id == "bob"));
+        assert!(!aa
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .voice_discovery
+            .as_ref()
+            .unwrap()
+            .is_finished());
+        // The member-state channel remains authoritative after media shutdown.
+        aa.update_audio_state(true, true, NoiseSuppressionMode::Off);
+        *body_stage.lock().unwrap() = "signed state after media stop";
+        timeout(
+            Duration::from_secs(3),
+            observe_presence(&bb, |snapshot| {
+                snapshot
+                    .room_state
+                    .members
+                    .get("alice")
+                    .is_some_and(|member| member.is_muted && member.is_deafened)
+            }),
+        )
+        .await
+        .expect("mute and deafen remain synchronized after exact media stop");
+        assert_eq!(
+            aa.room_voice_status().unwrap().phase,
+            RoomVoicePhase::Interrupted
+        );
+        assert!(!lease.gate.enable());
+    });
+    let outcome = timeout(Duration::from_secs(15), &mut body).await;
+    let diagnostic = format!(
+        "stage={}, alice={:?}, bob={:?}, alice_audio={:?}, bob_audio={:?}",
+        *stage.lock().unwrap(),
+        alice.room_voice_status(),
+        bob.room_voice_status(),
+        alice.audio_telemetry(),
+        bob.audio_telemetry()
+    );
+    if outcome.is_err() {
+        body.abort();
+        let _ = body.await;
+    }
+    // Always release sockets/workers, including an assertion failure or timeout.
+    alice.leave_room().await.unwrap();
+    bob.leave_room().await.unwrap();
+    outcome
+        .unwrap_or_else(|_| panic!("leased QUIC lifecycle exceeded 15 seconds: {diagnostic}"))
+        .unwrap();
 }
 
 #[tokio::test]

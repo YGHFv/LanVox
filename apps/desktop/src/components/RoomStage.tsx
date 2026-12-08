@@ -30,6 +30,7 @@ import {
   type CaptureSourceDescriptor,
   type VideoTelemetry,
   type VideoStageTiming,
+  type RoomVoiceStatus,
 } from "../lib/lanvoxApi";
 import { useLanVoxStore, usePreference, type Preferences } from "../store/useLanVoxStore";
 import { VideoCanvas } from "./VideoCanvas";
@@ -45,6 +46,32 @@ interface PreviewCaptureSource {
   title: string;
   resolution: string;
   primary?: boolean;
+}
+
+function nativeVoiceMessage(status: RoomVoiceStatus | null): string {
+  if (!status) return "语音状态暂不可用，正在查询原生服务。";
+  switch (status.phase) {
+    case "preparing_native": return "正在申请麦克风权限并准备语音服务，请留意系统提示。";
+    case "waiting_for_peer": return "语音已准备，等待已认证的队友连接。";
+    case "starting_media": return "正在启动语音设备。";
+    case "media_running": return "语音设备已启动。";
+    case "stopped": return "语音已停止，可手动启动。";
+    case "failed": return status.reason === "device_error"
+      ? "语音设备启动失败，请检查设备后手动重试。"
+      : "语音未能启动，可手动重试。";
+    case "interrupted": {
+      switch (status.reason) {
+        case "focus_loss": case "focus_transient": case "focus_duck":
+          return "语音已被其他通话或系统音频中断；返回前台后可手动恢复。";
+        case "permission_revoked": return "麦克风权限已撤销；请允许录音后手动恢复语音。";
+        case "notification_stop": return "语音已从通知中停止，可手动恢复。";
+        case "service_destroyed": return "语音服务已停止，返回前台后可手动恢复。";
+        case "activity_destroyed": return "应用页面重建后语音已停止，可手动恢复。";
+        case "device_error": return "语音设备发生错误，请检查设备后手动恢复。";
+        default: return "语音已中断，可手动恢复。";
+      }
+    }
+  }
 }
 
 const fallbackPreviewSources: PreviewCaptureSource[] = [
@@ -586,6 +613,12 @@ export function RoomStage() {
   const {
     snapshot,
     audioTelemetry,
+    voiceLifecycle,
+    voicePending,
+    voiceError,
+    startVoice,
+    platformInfo,
+    busy,
     displayName,
     dockerServer,
     inviteMemberToDockerRoom,
@@ -601,9 +634,15 @@ export function RoomStage() {
   const [inviteInput, setInviteInput] = useState("");
   const [inviteError, setInviteError] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
-  const [voiceBusy, setVoiceBusy] = useState(false);
-  const [voiceError, setVoiceError] = useState("");
   const [volPeerId, setVolPeerId] = useState<string | null>(null);
+  const nativeAndroidVoice = platformInfo?.os === "android" && isTauri;
+  const mediaRunning = nativeAndroidVoice ? voiceLifecycle?.phase === "media_running" : audioTelemetry.running;
+  const nativeCanStart = voiceLifecycle
+    ? ["interrupted", "stopped", "failed"].includes(voiceLifecycle.phase)
+    : Boolean(voiceError);
+  const showVoiceStatus = nativeAndroidVoice || Boolean(audioTelemetry.last_device_error || voiceError || !audioTelemetry.running);
+  const voiceButton = nativeAndroidVoice && voiceLifecycle?.phase === "interrupted" ? "恢复语音" :
+    nativeAndroidVoice && voiceLifecycle?.phase === "stopped" ? "启动语音" : "重试语音";
 
   const activeDockerRoom = dockerServer.connected
     ? dockerServer.lobbyRooms.find((r) => r.roomId === dockerServer.activeRoomId) ?? null
@@ -655,14 +694,18 @@ export function RoomStage() {
             <span>房间已在本机启动，尚未连接到队友。若双方都只看到自己，请让电脑重新复制最新邀请码，并确认引导节点或房主地址可达。</span>
           </div>
         )}
-        {(audioTelemetry.last_device_error || voiceError || !audioTelemetry.running) && !isBrowserDemo && (
-          <div className="alert-bar" role="status">
-            <MicOff size={15} />
-            <span>{voiceError || audioTelemetry.last_device_error || "语音正在启动或等待连接，请确认双方均已更新到最新版本。"}</span>
-            <button className="btn btn-subtle btn-sm" disabled={voiceBusy} onClick={() => {
-              setVoiceBusy(true); setVoiceError("");
-              void lanvoxApi.startRoomVoice().catch((e: unknown) => setVoiceError(String(e))).finally(() => setVoiceBusy(false));
-            }}>{voiceBusy ? "启动中…" : "重试语音"}</button>
+        {showVoiceStatus && !isBrowserDemo && (
+          <div className="alert-bar" role="status" aria-label="语音运行状态">
+            {mediaRunning ? <Mic size={15} /> : <MicOff size={15} />}
+            <span>{nativeAndroidVoice ? nativeVoiceMessage(voiceLifecycle) :
+              audioTelemetry.last_device_error || "语音正在启动或等待连接，请确认双方均已更新到最新版本。"}
+              {voiceError && <> {voiceError}</>}
+            </span>
+            {(!nativeAndroidVoice || nativeCanStart || voicePending) && <button
+              className="btn btn-subtle btn-sm"
+              disabled={voicePending || Boolean(busy)}
+              onClick={() => void startVoice()}
+            >{voicePending ? "启动中…" : voiceButton}</button>}
           </div>
         )}
         <ScreenStage />
@@ -711,9 +754,9 @@ export function RoomStage() {
           <div className="participant-grid">
             {participants.map((p) => {
               const peerAudio = !p.self ? audioTelemetry.peers[p.id] : undefined;
-              const isSpeaking = p.self
+              const isSpeaking = (!nativeAndroidVoice || mediaRunning) && (p.self
                 ? !snapshot.muted && (pttPressed || (audioTelemetry.running && audioTelemetry.microphone.speaking))
-                : p.muted !== true && p.deafened !== true && Boolean(peerAudio && peerAudio.jitter.buffered_frames > 0);
+                : p.muted !== true && p.deafened !== true && Boolean(peerAudio && peerAudio.jitter.buffered_frames > 0));
               const actualFrames = !p.self && remoteVideoPeers.find((peer) => peer.peer_id === p.id && peer.frames_decoded > 0);
               const peerVol = volumes[p.id] ?? 100;
               const volExpanded = !p.self && volPeerId === p.id;
@@ -730,7 +773,7 @@ export function RoomStage() {
                       </strong>
                       <small className="mono">
                         {p.self
-                          ? audioTelemetry.running
+                          ? mediaRunning
                             ? `本机 · ${Math.max(-60, Math.round(audioTelemetry.microphone.dbfs))} dB`
                             : "本机"
                           : `${p.direct ? "组网直连" : "组网中继"} · ${measuredRttLabel(p.rtt ?? 0)}${
@@ -751,7 +794,9 @@ export function RoomStage() {
                       </small>}
                     </div>
                     {p.self ? (
-                      snapshot.muted ? <MicOff size={14} className="text-danger" /> : <Mic size={14} className="text-green" />
+                      snapshot.muted ? <MicOff size={14} className="text-danger" /> :
+                        nativeAndroidVoice && !mediaRunning ? <MicOff size={14} className="muted-icon" aria-label="语音设备未运行" /> :
+                        <Mic size={14} className="text-green" />
                     ) : (
                       <>
                       {p.sync === "fresh" && p.muted === true && <MicOff size={14} className="text-danger" aria-label="对方麦克风已静音" />}

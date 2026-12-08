@@ -225,15 +225,34 @@ Windows 已接入当前用户的 Credential Manager，Android 已接入 Keystore
 
 本阶段不移除 JS 内存 bearer，不清理外部历史代理日志；真实 Windows WebView2、Android release streaming/后台、跨运营商网络及设备生命周期仍待验收。同步短响应仍没有新增大小上限，完整原生 HTTP 代理与进一步 HTTP 资源治理留待独立阶段。
 
-## 后续实施队列（未完成）
-
-### GitHub 自动构建修复（阶段 10 后插入）
+## GitHub 自动构建修复（阶段 10 后插入）
 
 用户反馈缺少 Windows、Android、Docker 下载及 CI 报错。已核查运行 `47970918810` 和 `47977565044`：Docker 镜像本身构建成功，失败在旧 smoke 仍要求随机 Docker 邀请码成功；LVSF v2 已改为 HTTP 预置，这个拒绝属于正确行为。现 smoke 保留离线 Docker 邀请拒绝，另验证实际 HTTP 健康、Bearer 注册、服务器预置 Docker 房票、列表一致及注销后拒绝。
 
 main 推送和 main 上手动运行新增 Windows NSIS/MSI、Android ARM64 APK/AAB、Docker 导出镜像三个独立 artifacts；Android 统一复用用户既有四项仓库签名 secrets，不生成替代密钥。PR 不生成包或读取签名；复用 CI 的发布门槛不重复打包。Release 的 Docker 构建不再依赖 Windows/Android 成功，正式草稿仍等待所有正式包。下载、导入及正式发布差异见 [RELEASING.md](RELEASING.md)。
 
 本地 actionlint 1.7.12、版本检查、四项 Android 准备脚本回归、实际生产服务 HTTP smoke、diff-check 通过；主机无 Docker，容器与完整远端安装包必须以新 Actions 的 job/artifacts 为准。没有推送二进制、创建标签、发布 Release 或修改签名材料；该源码修复不包含仍在实施的 Android 生命周期补丁。
+
+源码修复 `15f25c4` 后，远端发现 Android SDK 初始化动作默认安装的旧 `tools` 包已移除。后续 `f7dba75` 显式指定 `platform-tools`，两个工作流均通过 actionlint。运行 [47980755985](https://github.com/YGHFv/LanVox/actions/runs/47980755985) 的 Android APK/AAB 和 Docker 镜像已实际构建、验证并上传；下载的两类 Android 包校验和正确，证书均与用户原有本机 keystore 一致，证据 `github-android-signature-match.json`。Windows 仍在运行，未把它标为已产出。CI 修复分别归档在 `.packaging/archives/20261208-ci-platform-packages/` 和 `20261208-ci-sdk-tools/`。
+
+## 阶段 11：Android 语音操作所有权与中断恢复
+
+核心、音频运行时、Tauri 和 Kotlin 以房间 generation 与进程单调 operation 绑定操作。音频许可 pending/enabled/revoked 不可复活，构造提交与撤权通过短锁复核；旧设备错误、旧拨号和旧 stop 不影响替代操作。Tauri 使用单 worker、最新请求及进程单 Channel，调用方取消、换房、离房和退出先关闭许可；普通停止未获原生确认则拒绝继续准备。Kotlin 增加精确服务 ready、stop tombstone、焦点丢失与通知停止处理。前端准确区分等待连接和设备运行，中断后需用户显式恢复，权限弹窗等待不阻塞离房。契约与限制见 [ANDROID-VOICE-LIFECYCLE.md](ANDROID-VOICE-LIFECYCLE.md)。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 核心与音频 | 完整 core 92、audio 31 项通过，含真实双端 QUIC 音频与保留 presence、构造屏障撤权、同票跨代、旧设备回调、实际 worker/队列永久门禁；`lifecycle-core-audio-complete.log` |
+| Tauri | 完整 55 项通过，新增七项原生适配器/实际 Rust Channel 回归覆盖待权限取消、调用方取消、替换、迟到事件、设备失败、原生停止失败、突发及退出撤权；`lifecycle-desktop.log` |
+| 前端 | TypeScript/Vite 生产构建与完整 Playwright 62 项通过，2 workers，新增六项生产 UI 状态/恢复/迟到响应回归；`lifecycle-frontend.log` |
+| Android | ARM64 Rust check、`:app:compileArm64DebugKotlin` 及生产纯 Kotlin policy 七项确定性用例通过；`lifecycle-android-rust.log`、`lifecycle-android-kotlin.log`、`lifecycle-kotlin-policy.log`。未安装或操作手机 |
+| 静态 | 两工作区严格 all-targets Clippy、两个 fmt 与 diff-check 通过；`lifecycle-clippy.log`、`lifecycle-desktop-clippy.log`、`lifecycle-static.log` |
+| 归档 | `.packaging/archives/20261208-android-voice-lifecycle/` 保存 23 项显式源码、补丁、SHA256、审查及成功/失败日志；普通源码推送状态以 `push.json` 为准 |
+
+集中验证先发现新测试引用不存在的快照字段，改为 ticket、endpoint、成员状态和真实 presence 任务断言。真实 QUIC 新用例随后发现测试 UDP 适配器把未绑定远端端口当成本地 socket 断线，导致 Quinn 关闭端点；现按单包丢失处理并增加原 socket 后续双向通信回归，保留 5 秒连接/15 秒整体门槛。测试也通过引擎真实偏好关闭 AGC/DTX，避免仅设置启动 config 被覆盖。交叉审查修复 supervisor 退出两次锁间发布新许可的竞态，并加入 worker 异常清理。失败日志均保留。
+
+本阶段不承诺无缝 Activity 重建：旧系统权限回调未返回时拒绝新准备。Exit 同步关 gate 并派发精确 stop，不阻塞 Android 主线程等 JNI 回执；已进入设备/transport/Quinn/OS 的在途内容不可追回。构造屏障和 fake native 不等于真实 CPAL、权限、来电、锁屏、通知、蓝牙及后台验收，跨运营商双设备也未验收。后续 Opus、FEC、全局 PTT、硬件和平台任务保持未完成。
+
+## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。

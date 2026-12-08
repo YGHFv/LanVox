@@ -24,6 +24,7 @@ import {
   type PlatformInfo,
   type RemotePeerVideoStats,
   type RoomSnapshot,
+  type RoomVoiceStatus,
   type VideoCapabilities,
   normalizePeerMemberState,
 } from "../lib/lanvoxApi";
@@ -141,6 +142,9 @@ interface LanVoxStore {
   roomIpv6Helpers: DockerIpv6AssistHelper[];
   remoteVideoPeers: RemotePeerVideoStats[];
   audioTelemetry: AudioTelemetry;
+  voiceLifecycle: RoomVoiceStatus | null;
+  voicePending: boolean;
+  voiceError: string | null;
   displayName: string;
   preferences: Preferences;
   dockerServer: DockerAssistState;
@@ -175,6 +179,7 @@ interface LanVoxStore {
   notify: (message: string | null) => void;
   connect: () => () => void;
   refresh: () => Promise<void>;
+  startVoice: () => Promise<void>;
   connectDockerServer: (options: DockerServerConnectOptions) => Promise<boolean>;
   disconnectDockerServer: () => Promise<void>;
   refreshDockerRooms: () => Promise<void>;
@@ -235,6 +240,44 @@ export function describeError(error: unknown): string {
 
 export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   let previousProfile: PreferencesProfile | null = null;
+  // Presentation fences only: native Rust/Kotlin own the operation and cleanup.
+  let voiceEpoch = 0;
+  let voiceQuerySerial = 0;
+  let voiceFence: RoomVoiceStatus | null = null;
+  let voicePoll: { epoch: number; promise: Promise<void> } | null = null;
+  const invalidateVoice = () => {
+    ++voiceEpoch;
+    ++voiceQuerySerial;
+    voiceFence = null;
+    voicePoll = null;
+    set({ voiceLifecycle: null, voicePending: false, voiceError: null });
+  };
+  const refreshVoiceLifecycle = (): Promise<void> => {
+    if (!get().snapshot.connected || get().platformInfo?.os !== "android") return Promise.resolve();
+    if (voicePoll?.epoch === voiceEpoch) return voicePoll.promise;
+    const epoch = voiceEpoch;
+    const query = ++voiceQuerySerial;
+    const promise: Promise<void> = lanvoxApi.getRoomVoiceStatus().then((status) => {
+      if (epoch !== voiceEpoch || query !== voiceQuerySerial || !get().snapshot.connected) return;
+      const previous = voiceFence;
+      if (previous && status) {
+        const older = status.operation.length < previous.operation.length ||
+          (status.operation.length === previous.operation.length && status.operation < previous.operation);
+        if (older || (status.operation === previous.operation && status.generation !== previous.generation)) return;
+        // Interrupted leases cannot become running again. A resume needs a new operation.
+        const terminal = ["interrupted", "stopped", "failed"];
+        if (status.operation === previous.operation && terminal.includes(previous.phase) && !terminal.includes(status.phase)) return;
+      }
+      if (status) voiceFence = status;
+      set({ voiceLifecycle: status });
+    }).catch(() => {
+      if (epoch === voiceEpoch && query === voiceQuerySerial) set({ voiceLifecycle: null });
+    }).finally(() => {
+      if (voicePoll?.promise === promise) voicePoll = null;
+    });
+    voicePoll = { epoch, promise };
+    return promise;
+  };
   const replaceProfile = (next: PreferencesProfile, allowUndo = true) => {
     const current = get();
     if (current.snapshot.connected || current.busy || current.dockerBusy || current.audioPending) {
@@ -258,6 +301,8 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     void get().setAudio({ noiseSuppression: next.preferences.noiseSuppression });
   };
   const accept = (snapshot: RoomSnapshot) => {
+    if ((!snapshot.connected && get().snapshot.connected) ||
+        (snapshot.connected && get().snapshot.connected && snapshot.ticket_uri !== get().snapshot.ticket_uri)) invalidateVoice();
     set({ snapshot: {
       ...snapshot, selected_media_path: selectedMediaPath(snapshot),
       peers: snapshot.peers.map(normalizePeerMemberState), logs: snapshot.logs.slice(-300),
@@ -652,6 +697,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
   const roomAction = async (busy: "create" | "join" | "leave", action: () => Promise<RoomSnapshot>, expected?: Stamp) => {
     if (get().busy) return;
+    invalidateVoice();
     ++roomSyncGeneration;
     set({ busy, error: null });
     try {
@@ -663,7 +709,9 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       accept(snapshot);
       if (snapshot.connected && get().pttEnabled) await get().setAudio({ muted: true });
       if (expected && !isDockerCurrent(expected)) return;
-      if (snapshot.connected && busy !== "leave") await lanvoxApi.startRoomVoice();
+      // Permission UI may remain pending. Leaving must not wait for it; the
+      // native supervisor owns and revokes this operation independently.
+      if (snapshot.connected && busy !== "leave") void get().startVoice();
     } catch (error) {
       if (!expected || isDockerCurrent(expected)) set({ error: describeError(error) });
     } finally {
@@ -680,6 +728,9 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     roomIpv6Helpers: [],
     remoteVideoPeers: [],
     audioTelemetry: emptyAudioTelemetry(),
+    voiceLifecycle: null,
+    voicePending: false,
+    voiceError: null,
     displayName: profile.displayName,
     preferences: profile.preferences,
     dockerServer: initialDocker,
@@ -1195,14 +1246,22 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           if (!disposed) await get().setAudio({ noiseSuppression: prefs.noiseSuppression });
 
           if (isTauri && !disposed) {
+            void refreshVoiceLifecycle();
+            let audioInFlight = false;
             telemetryTimer = setInterval(() => {
               if (disposed) return;
-              void lanvoxApi
-                .getAudioTelemetry()
-                .then((audioTelemetry) => {
-                  if (!disposed) set({ audioTelemetry });
-                })
-                .catch(() => {});
+              void refreshVoiceLifecycle();
+              if (!audioInFlight) {
+                audioInFlight = true;
+                const epoch = voiceEpoch;
+                void lanvoxApi
+                  .getAudioTelemetry()
+                  .then((audioTelemetry) => {
+                    if (!disposed && epoch === voiceEpoch) set({ audioTelemetry });
+                  })
+                  .catch(() => {})
+                  .finally(() => { audioInFlight = false; });
+              }
               if (get().snapshot.connected) {
                 void lanvoxApi
                   .listRemoteVideoPeers()
@@ -1219,6 +1278,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       })();
       return () => {
         disposed = true;
+        invalidateVoice();
         unlisten?.();
         closeDockerEvents();
         if (telemetryTimer) clearInterval(telemetryTimer);
@@ -1231,6 +1291,26 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         set({ error: null });
       } catch (error) {
         set({ error: describeError(error) });
+      }
+    },
+
+    startVoice: async () => {
+      if (!get().snapshot.connected || get().voicePending) return;
+      const epoch = voiceEpoch;
+      ++voiceQuerySerial;
+      voicePoll = null;
+      set({ voicePending: true, voiceError: null });
+      try {
+        await lanvoxApi.startRoomVoice();
+      } catch (error) {
+        if (epoch === voiceEpoch && get().snapshot.connected) {
+          set({ voiceError: `语音启动失败：${describeError(error)}` });
+        }
+      } finally {
+        if (epoch === voiceEpoch && get().snapshot.connected) {
+          set({ voicePending: false });
+          void refreshVoiceLifecycle();
+        }
       }
     },
 
@@ -1409,12 +1489,15 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     leaveRoom: async () => {
       const expected = stamp();
       const activeId = get().dockerServer.activeRoomId;
-      if (activeId) await syncRoomIpv6Assist(activeId, false);
       await roomAction("leave", () => lanvoxApi.leaveRoom());
       if (!isDockerCurrent(expected)) return;
       if (!get().snapshot.connected) {
+        const leftEpoch = voiceEpoch;
+        // Native revocation must run before a potentially slow HTTP withdrawal.
+        if (activeId) await syncRoomIpv6Assist(activeId, false);
+        if (!isDockerCurrent(expected) || leftEpoch !== voiceEpoch || get().snapshot.connected) return;
         if (activeId) await markMemberPresence(activeId, false);
-        if (!isDockerCurrent(expected)) return;
+        if (!isDockerCurrent(expected) || leftEpoch !== voiceEpoch || get().snapshot.connected) return;
         set({ volumes: {}, roomIpv6Helpers: [], remoteVideoPeers: [] });
       }
     },

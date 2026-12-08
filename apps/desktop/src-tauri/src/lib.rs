@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
 mod credential_vault;
+#[cfg(any(target_os = "android", test))]
+mod mobile_voice;
 #[cfg(test)]
 mod screen_lifecycle_tests;
 
@@ -851,7 +853,7 @@ struct AppState {
     #[cfg(windows)]
     native_viewer: Arc<native_viewer::NativeViewerManager>,
     #[cfg(target_os = "android")]
-    voice_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    mobile_voice: Mutex<Option<Arc<mobile_voice::MobileVoiceSupervisor>>>,
 }
 
 fn normalize_audio_device_id(device_id: Option<String>) -> Option<String> {
@@ -1025,6 +1027,13 @@ async fn create_room(
     bootstrap_peers: Vec<String>,
     sfu_addr: Option<String>,
 ) -> Result<RoomSnapshotDto, String> {
+    #[cfg(target_os = "android")]
+    let _transition = state
+        .mobile_voice
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|voice| voice.transition());
     state
         .engine
         .create_room(room_name, mode, display_name, bootstrap_peers, sfu_addr)
@@ -1040,6 +1049,13 @@ async fn join_room(
     display_name: String,
     extra_bootstrap_peers: Option<Vec<String>>,
 ) -> Result<RoomSnapshotDto, String> {
+    #[cfg(target_os = "android")]
+    let _transition = state
+        .mobile_voice
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|voice| voice.transition());
     state
         .engine
         .join_room_with_extra_bootstrap(
@@ -1109,62 +1125,60 @@ async fn leave_room(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RoomSnapshotDto, String> {
+    let _ = &app;
     #[cfg(target_os = "android")]
-    if let Some(task) = state.voice_monitor.lock().unwrap().take() {
-        task.abort();
-    }
+    let _transition = state
+        .mobile_voice
+        .lock()
+        .unwrap()
+        .clone()
+        .map(|voice| voice.transition());
     state.stop_screen_share();
     state.engine.leave_room().await.map_err(|e| e.to_string())?;
-    mobile::stop_voice(&app).await;
     Ok(RoomSnapshotDto::from(state.engine.snapshot()))
 }
 
 #[tauri::command]
-async fn start_room_voice(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state
-        .engine
-        .start_room_presence()
-        .await
-        .map_err(|e| e.to_string())?;
-    mobile::prepare_voice(&app).await?;
-    let result = state
-        .engine
-        .start_room_voice(lanvox_core::VoiceSessionConfig {
-            devices: Some(Default::default()),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| e.to_string());
-    if result.is_err() {
-        mobile::stop_voice(&app).await;
-    }
+async fn start_room_voice(
+    _app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    if result.is_ok() {
-        let engine = state.engine.clone();
-        let mut slot = state.voice_monitor.lock().unwrap();
-        if let Some(task) = slot.take() {
-            task.abort();
-        }
-        *slot = Some(tokio::spawn(async move {
-            let room_id = engine.snapshot().ticket.map(|ticket| ticket.room_id);
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let snapshot = engine.snapshot();
-                if snapshot.ticket.as_ref().map(|ticket| ticket.room_id) != room_id {
-                    break;
-                }
-                if engine.audio_telemetry().last_device_error.is_some() {
-                    engine.stop_voice_session().await;
-                    let _ = engine.start_room_presence().await;
-                    mobile::stop_voice(&app).await;
-                    break;
-                }
-            }
-        }));
+    {
+        let generation = state.engine.room_generation().ok_or("voice_not_in_room")?;
+        let supervisor = state
+            .mobile_voice
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("voice_unavailable")?;
+        supervisor.start(generation).await
     }
-    result
+    #[cfg(not(target_os = "android"))]
+    {
+        state
+            .engine
+            .start_room_voice(lanvox_core::VoiceSessionConfig {
+                devices: Some(Default::default()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
+#[tauri::command]
+fn get_room_voice_status(state: State<'_, AppState>) -> Option<lanvox_core::RoomVoiceStatus> {
+    #[cfg(target_os = "android")]
+    {
+        state.engine.room_voice_status()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = state;
+        None
+    }
+}
 #[tauri::command]
 fn get_room_snapshot(state: State<'_, AppState>) -> RoomSnapshotDto {
     RoomSnapshotDto::from(state.engine.snapshot())
@@ -1431,10 +1445,15 @@ pub fn run() {
             #[cfg(windows)]
             native_viewer: Arc::default(),
             #[cfg(target_os = "android")]
-            voice_monitor: Mutex::default(),
+            mobile_voice: Mutex::default(),
         })
         .setup(move |app| {
             credential_vault::init(app.handle());
+            #[cfg(target_os = "android")]
+            {
+                *app.state::<AppState>().mobile_voice.lock().unwrap() =
+                    Some(mobile::voice_supervisor(app.handle(), engine.clone()));
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(window) = app.get_webview_window("main") {
                 // First launch fills the current display's work area. Afterwards the
@@ -1525,6 +1544,7 @@ pub fn run() {
             join_room,
             leave_room,
             get_room_snapshot,
+            get_room_voice_status,
             update_audio_state,
             get_platform_info,
             list_audio_devices,
@@ -1553,6 +1573,16 @@ pub fn run() {
         .run(|app, event| {
             // Tauri exits the process directly, bypassing managed-state Drop.
             if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(target_os = "android")]
+                if let Some(voice) = app
+                    .state::<AppState>()
+                    .mobile_voice
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                {
+                    voice.shutdown();
+                }
                 #[cfg(windows)]
                 let _ = app.state::<AppState>().native_viewer.stop("screen-viewer");
                 app.state::<AppState>().stop_screen_share();

@@ -278,7 +278,13 @@ impl VoiceSession {
         controls: AudioControls,
         member_sync: Option<MemberSyncBridge>,
     ) -> Result<Self, VoiceSessionError> {
+        if controls.operation_revoked() {
+            return Err(VoiceSessionError::Stopped);
+        }
         let socket = adapter.bind_datagram_socket(config.local_port).await?;
+        if controls.operation_revoked() {
+            return Err(VoiceSessionError::Stopped);
+        }
         Self::from_socket_with_controls_and_member_sync(
             socket,
             local_peer_id,
@@ -337,6 +343,9 @@ impl VoiceSession {
         controls: AudioControls,
         member_sync: Option<MemberSyncBridge>,
     ) -> Result<Self, VoiceSessionError> {
+        if controls.operation_revoked() {
+            return Err(VoiceSessionError::Stopped);
+        }
         if local_peer_id.is_empty() || local_peer_id.len() > 256 || trusted_peers.len() > 64 {
             return Err(VoiceSessionError::Trust(
                 "invalid local identity or more than 64 peers",
@@ -488,7 +497,9 @@ impl VoiceSession {
                             payload_len: payload.len() as u16,
                         };
                         for peer in connections.lock().unwrap().values() {
-                            if peer.finished.load(Ordering::Acquire) {
+                            if peer.finished.load(Ordering::Acquire)
+                                || channels.controls().is_muted()
+                            {
                                 continue;
                             }
                             // Voice packet type enters the transport's existing

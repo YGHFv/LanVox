@@ -144,10 +144,10 @@ Android 13+ 应在合适时机请求 `POST_NOTIFICATIONS`，提供明确的房�
 
 ### 5.2 接入方案与生命周期
 
-当前通过 `lanvox-native` 移动插件桥接 Rust 与 Kotlin。已实现可见 Activity 入房时授权、通信音频焦点、默认扬声器路由（保留已连接耳机）、退出与初始化错误清理。以下仍是设备验收要求，不能仅凭构建通过认定全部设备行为已验证：
+当前通过 `lanvox-native` 移动插件桥接 Rust 与 Kotlin。语音使用核心生成的房间代次和操作许可、单 worker 原生协调、按操作精确停止及永久撤权门禁；焦点丢失、通知停止、Activity/Service 销毁后不自动恢复录音。详细状态、权限等待边界和验证范围见 [ANDROID-VOICE-LIFECYCLE.md](ANDROID-VOICE-LIFECYCLE.md)。以下仍是设备验收要求，不能仅凭构建通过认定全部设备行为已验证：
 
 1. Kotlin 插件继承 `app.tauri.plugin.Plugin`，使用 `@TauriPlugin` 注册麦克风 permission alias，通过 Tauri 的权限接口完成 check / request；原生业务入口使用 `@Command`。仅添加 Rust command 或 capability 不会自动弹出 Android 系统录音授权框。
-2. 用户在**可见 Activity 内主动加入语音房间**时请求 `RECORD_AUDIO`。确认授权后，通过 `ContextCompat.startForegroundService()` 启动同进程 `LanVoxAudioService`。Service 创建通知 channel，并立即在系统规定时限内调用 `ServiceCompat.startForeground()`，传入合适的 microphone 类型与持续通知，再启动原生音频流。网络入房或录音启动失败也要撤销 Service，避免挂空通知。
+2. 用户在**可见 Activity 内主动加入语音房间**时请求 `RECORD_AUDIO`。确认授权后，通过 `ContextCompat.startForegroundService()` 启动同进程 `LanVoxAudioService`。Service 创建通知 channel，并立即在系统规定时限内调用 `startForeground()`，传入合适的 microphone 类型与持续通知；实际 ready 确认后才请求核心媒体启动。网络入房或录音启动失败也要撤销对应操作，避免挂空通知。
 3. Android 12+ 限制后台启动前台服务，Android 14+ 对麦克风等 while-in-use 权限还有额外检查。不要等 Activity 已退到后台才启动麦克风服务，也不要从开机广播或后台保活定时器偷偷开始录音。前台服务不是绕过权限、Doze 或厂商进程管理的万能保活手段。
 4. Service 与 Tauri / Rust 引擎共用**同一进程**；不要声明独立 `android:process` 再假定能访问同一个 `Arc<LanVoxEngine>`。显式设计原生桥接与会话所有权，使 Activity 重建、切后台、旋转不重复创建 engine / 音频流；不要把引擎生命周期仅绑定到 WebView 可见性。
 5. 退出房间、通知“挂断”、权限撤销、音频初始化失败时，幂等停止录音、释放 QUIC / overlay 资源，调用 `stopForeground()` 与 `stopSelf()`。处理音频焦点、来电、耳机 / 蓝牙切换、采样率变化及 Wi-Fi / 蜂窝切换。长时间仅播放而不录音的场景需另行评估 `mediaPlayback` 类型及对应权限，不能滥用麦克风服务。
@@ -234,7 +234,7 @@ Android 上线至少补齐以下验收，不能用 Windows 测试、Kotlin / Rus
 - 麦克风允许 / 拒绝 / 永久拒绝 / 撤销、系统录音隐私开关、首次入房与退出再加入、静音 / 耳聋 / PTT 切换，确认真实采音与播放。共用核心已接通认证 mute / deafen / 共享状态和视频代门禁，但未完成 Android 真机状态与音视频验收；不能把本机控制或共用库回环测试写成手机验证完成。
 - Android 13+ 通知授权、Android 14+ microphone FGS、切后台 / 锁屏 / 恢复、通知挂断、来电与焦点丢失、耳机 / 蓝牙路由切换及资源释放。
 - 手机与电脑均为 IPv6、IPv4-only、双栈、同 LAN 与跨网络的两端联通，分别检查真实监听、直连 / 中继、房票候选和已认证媒体；覆盖防火墙拒绝、节点不可达、Wi-Fi / 蜂窝切换、临时 IPv6 轮换、无默认网络、探测异常、15 秒快照过期、弱网与断网恢复。
-- EasyTier 与 Docker 账户 / 常驻房共存、真实 HTTPS / WSS 请求，以及不支持的纯 Docker 媒体和缺少 Android tsnet helper 时的明确失败。两端使用兼容版本，不能以 HTTP 在线或 overlay 成员出现代替音视频双向可用。
+- EasyTier 与 Docker 账户 / 常驻房共存、真实 HTTPS / WSS 请求、LVSF v2 预置媒体房间，以及未配置 v2 或缺少 Android tsnet helper 时的明确失败。两端使用兼容版本，不能以 HTTP 在线或 overlay 成员出现代替音视频双向可用。
 - native / 浏览器 / CSS 全屏回退、应用内小窗、横竖屏、系统返回、系统栏与手势 / 三键导航安全边距；小米 Android 17 等目标设备分别做视觉和交互验收。验证共享停止 / 恢复、远端冻结提示、后台观看与手机实际解码性能。
 - 签名 release 的安装 / 更新、最终合并权限、商店 target SDK、支持 ABI、16 KB ELF / ZIP 对齐及原生依赖完整性；没有新安装包或性能测量时不宣称已经完成发布或延迟 / FPS 目标。
 

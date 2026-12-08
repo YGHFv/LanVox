@@ -211,6 +211,37 @@ export interface AudioTelemetry {
   last_device_error: string | null;
 }
 
+export type RoomVoicePhase = "preparing_native" | "waiting_for_peer" | "starting_media" |
+  "media_running" | "interrupted" | "stopped" | "failed";
+export type VoiceInterruptionReason = "focus_loss" | "focus_transient" | "focus_duck" |
+  "service_destroyed" | "notification_stop" | "activity_destroyed" |
+  "permission_revoked" | "native_error" | "device_error" | "canceled";
+
+/** Read-only native status. These identifiers never authorize a JS operation. */
+export interface RoomVoiceStatus {
+  generation: string;
+  operation: string;
+  phase: RoomVoicePhase;
+  reason: VoiceInterruptionReason | null;
+}
+
+export function normalizeRoomVoiceStatus(value: unknown): RoomVoiceStatus | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.generation !== "string" || !/^[a-f0-9]{32}$/.test(raw.generation) ||
+      typeof raw.operation !== "string" || !/^[1-9][0-9]{0,18}$/.test(raw.operation) ||
+      (raw.operation.length === 19 && raw.operation > "9223372036854775807")) return null;
+  const phases: readonly unknown[] = ["preparing_native", "waiting_for_peer", "starting_media",
+    "media_running", "interrupted", "stopped", "failed"];
+  if (!phases.includes(raw.phase)) return null;
+  const reasons: readonly unknown[] = ["focus_loss", "focus_transient", "focus_duck", "service_destroyed",
+    "notification_stop", "activity_destroyed", "permission_revoked", "native_error", "device_error", "canceled"];
+  return {
+    generation: raw.generation, operation: raw.operation, phase: raw.phase as RoomVoicePhase,
+    reason: reasons.includes(raw.reason) ? raw.reason as VoiceInterruptionReason : null,
+  };
+}
+
 export type CaptureSourceKind = "Window" | "Monitor";
 
 export interface CaptureSourceDescriptor {
@@ -975,6 +1006,11 @@ export const lanvoxApi = {
 
   startRoomVoice(): Promise<void> {
     return isTauri ? invoke<void>("start_room_voice", {}) : Promise.resolve();
+  },
+
+  async getRoomVoiceStatus(): Promise<RoomVoiceStatus | null> {
+    if (!isTauri) return null;
+    return normalizeRoomVoiceStatus(await invoke<unknown>("get_room_voice_status", {}));
   },
 
   setMobileTheme(dark: boolean): Promise<void> {

@@ -1,7 +1,7 @@
 //! Hardware-free runtime shared by CPAL, QUIC and the deterministic harness.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,6 +20,42 @@ use crate::{
 
 const QUEUE_FRAMES: usize = 6;
 const MAX_PEERS: usize = 64;
+
+/// One operation's permission, independent of mutable user preferences.
+/// Revocation is permanent, including when it races with an initial commit.
+#[derive(Clone)]
+pub struct AudioOperationGate(Arc<AtomicU8>);
+
+impl Default for AudioOperationGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioOperationGate {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(0)))
+    }
+
+    pub fn enable(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            || self.is_enabled()
+    }
+
+    pub fn revoke(&self) -> bool {
+        self.0.swap(2, Ordering::AcqRel) != 2
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 1
+    }
+
+    pub fn is_revoked(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 2
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ControlState {
@@ -62,6 +98,7 @@ pub struct AudioControls {
     /// after a user has deafened, or transmit queued frames after mute.
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
+    operation: Option<AudioOperationGate>,
 }
 
 impl AudioControls {
@@ -79,7 +116,28 @@ impl AudioControls {
             telemetry: Arc::new(RwLock::new(AudioTelemetry::default())),
             muted: Arc::new(AtomicBool::new(false)),
             deafened: Arc::new(AtomicBool::new(false)),
+            operation: None,
         }
+    }
+
+    /// Desired preferences are shared; permission belongs only to this fork.
+    pub fn for_operation(&self, gate: AudioOperationGate) -> Self {
+        Self {
+            operation: Some(gate),
+            ..self.clone()
+        }
+    }
+
+    pub fn media_permitted(&self) -> bool {
+        self.operation
+            .as_ref()
+            .is_none_or(AudioOperationGate::is_enabled)
+    }
+
+    pub fn operation_revoked(&self) -> bool {
+        self.operation
+            .as_ref()
+            .is_some_and(AudioOperationGate::is_revoked)
     }
 
     pub fn set_audio_state(&self, muted: bool, deafened: bool, suppression: NoiseSuppressionMode) {
@@ -108,19 +166,28 @@ impl AudioControls {
         state.dtx_enabled = dtx_enabled;
     }
     pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::Acquire)
+        !self.media_permitted() || self.muted.load(Ordering::Acquire)
     }
     pub fn is_deafened(&self) -> bool {
-        self.deafened.load(Ordering::Acquire)
+        !self.media_permitted() || self.deafened.load(Ordering::Acquire)
     }
     pub fn telemetry(&self) -> AudioTelemetry {
         self.telemetry.read().unwrap().clone()
     }
     pub fn record_device_error(&self, error: String) {
-        self.telemetry.write().unwrap().last_device_error = Some(error);
+        let mut telemetry = self.telemetry.write().unwrap();
+        // A native callback may outlive its stream's owner. Recheck after
+        // acquiring the shared telemetry lock so it cannot mark a new operation
+        // failed after waiting behind that operation's error reset.
+        if !self.operation_revoked() {
+            telemetry.last_device_error = Some(error);
+        }
     }
     pub fn clear_device_error(&self) {
-        self.telemetry.write().unwrap().last_device_error = None;
+        let mut telemetry = self.telemetry.write().unwrap();
+        if !self.operation_revoked() {
+            telemetry.last_device_error = None;
+        }
     }
 }
 
@@ -159,24 +226,31 @@ impl AudioChannels {
     }
 
     pub fn push_capture(&self, frame: AudioFrame) {
-        self.capture.force_push(frame);
+        if self.controls.media_permitted() {
+            self.capture.force_push(frame);
+        }
     }
     pub fn try_playback(&self) -> Option<AudioFrame> {
         if self.controls.is_deafened() {
             while self.playback.pop().is_some() {}
             return None;
         }
-        self.playback.pop()
+        let frame = self.playback.pop()?;
+        (!self.controls.is_deafened()).then_some(frame)
     }
     pub fn try_encoded(&self) -> Option<EncodedAudioFrame> {
         if self.controls.is_muted() {
             while self.encoded.pop().is_some() {}
             return None;
         }
-        self.encoded.pop()
+        let frame = self.encoded.pop()?;
+        (!self.controls.is_muted()).then_some(frame)
     }
     pub fn push_remote(&self, peer_id: &str, frame: EncodedAudioFrame, arrival: Instant) -> bool {
-        if frame.payload.len() != frame.codec.payload_len() || peer_id.len() > 256 {
+        if !self.controls.media_permitted()
+            || frame.payload.len() != frame.codec.payload_len()
+            || peer_id.len() > 256
+        {
             return false;
         }
         self.incoming
@@ -244,6 +318,18 @@ impl AudioProcessor {
 
     /// Exactly one call per 20 ms playout tick. Public for deterministic hosts.
     pub fn process_tick(&mut self, now: Instant) {
+        if !self.controls.media_permitted() {
+            while self.channels.capture.pop().is_some() {}
+            while self.channels.playback.pop().is_some() {}
+            while self.channels.encoded.pop().is_some() {}
+            while self.channels.incoming.pop().is_some() {}
+            self.peers.clear();
+            self.mixer = AudioMixer::default();
+            let mut meter = self.controls.telemetry.write().unwrap();
+            meter.microphone = MicrophoneLevel::default();
+            meter.peers.clear();
+            return;
+        }
         let state = self.controls.state.read().unwrap().clone();
         let mut microphone = None;
         // Device callbacks/timers can deliver two blocks together. Keep that
@@ -274,6 +360,9 @@ impl AudioProcessor {
                         codec: self.encoder.kind(),
                         payload,
                     };
+                    if !self.controls.media_permitted() {
+                        return;
+                    }
                     if self.channels.encoded.force_push(packet).is_some() {
                         self.dropped_outgoing += 1;
                     }
@@ -348,6 +437,9 @@ impl AudioProcessor {
         let mixed = self
             .mixer
             .mix(frames.iter().map(|(id, frame)| (*id, frame)));
+        if !self.controls.media_permitted() {
+            return;
+        }
         self.channels.playback.force_push(mixed);
         let mut meter = self.controls.telemetry.write().unwrap();
         // No input callback => clear stale speaking/meter state.
@@ -377,6 +469,9 @@ impl AudioRuntime {
         config: &AudioPipelineConfig,
         controls: AudioControls,
     ) -> Result<Self, AudioError> {
+        if controls.operation_revoked() {
+            return Err(AudioError::Device("voice operation revoked".into()));
+        }
         let mut processor = AudioProcessor::new(config, controls.clone())?;
         let channels = processor.channels();
         let stopped = Arc::new(AtomicBool::new(false));
@@ -449,6 +544,9 @@ impl AudioRuntime {
                 .record_device_error(error.to_string());
             return Err(error);
         }
+        if self.channels.controls.operation_revoked() {
+            return Err(AudioError::Device("voice operation revoked".into()));
+        }
         let replacement = match selection.as_ref() {
             Some(selection) => match prepare(self.channels.clone(), selection.clone()) {
                 Ok(stream) => Some(stream),
@@ -461,6 +559,10 @@ impl AudioRuntime {
             },
             None => None,
         };
+        if self.channels.controls.operation_revoked() {
+            drop(replacement);
+            return Err(AudioError::Device("voice operation revoked".into()));
+        }
         // Joining the old owner also waits out callbacks before the new pair can
         // consume the same queues. No overlapping playback/capture consumers.
         drop(self.devices.take());
@@ -521,6 +623,150 @@ impl LoopbackAudioHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_gate_discards_real_queues_and_user_unmute_cannot_revive_it() {
+        let config = AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            dtx_enabled: false,
+            ..Default::default()
+        };
+        let desired = AudioControls::new(&config);
+        let gate = AudioOperationGate::new();
+        let fork = desired.for_operation(gate.clone());
+        let mut processor = AudioProcessor::new(&config, fork.clone()).unwrap();
+        let channels = processor.channels();
+        let frame = AudioFrame {
+            samples: [0.2; FRAME_SAMPLES],
+        };
+        channels.push_capture(frame.clone());
+        assert!(
+            channels.capture.is_empty(),
+            "pending operations accept no capture"
+        );
+        assert!(gate.enable());
+        let now = Instant::now();
+        channels.push_capture(frame.clone());
+        processor.process_tick(now);
+        let encoded = channels.encoded.pop().unwrap();
+        assert!(channels.push_remote("remote", encoded.clone(), now));
+        channels.push_capture(frame.clone());
+        processor.process_tick(now + Duration::from_millis(40));
+        assert!(!channels.encoded.is_empty() && !channels.playback.is_empty());
+        channels.push_capture(frame.clone());
+        assert!(channels.push_remote("remote", encoded.clone(), now));
+        assert!(gate.revoke());
+        desired.set_audio_state(false, false, NoiseSuppressionMode::Off);
+        assert!(
+            !gate.enable(),
+            "revocation wins over a late construction commit"
+        );
+        assert!(channels.try_encoded().is_none());
+        assert!(channels.try_playback().is_none());
+        assert!(!channels.push_remote("remote", encoded, now));
+        processor.process_tick(now + Duration::from_millis(60));
+        assert!(channels.capture.is_empty() && channels.incoming.is_empty());
+        assert!(processor.peers.is_empty());
+        assert!(!fork.media_permitted());
+        assert!(
+            desired.media_permitted(),
+            "unleased hosts remain compatible"
+        );
+        let next = AudioOperationGate::new();
+        let next_controls = desired.for_operation(next.clone());
+        assert!(next.enable());
+        let mut replacement = AudioProcessor::new(&config, next_controls).unwrap();
+        replacement.channels.push_capture(frame);
+        replacement.process_tick(now);
+        assert!(replacement.channels.try_encoded().is_some());
+        assert!(
+            !fork.media_permitted(),
+            "new operation permission never opens the old fork"
+        );
+    }
+
+    #[test]
+    fn revoked_native_callback_cannot_set_or_clear_new_operation_device_error() {
+        let desired = AudioControls::new(&AudioPipelineConfig::default());
+        let gate = AudioOperationGate::new();
+        let old = desired.for_operation(gate.clone());
+        assert!(gate.enable());
+        // Hold the real shared lock while a native-style callback starts. It
+        // cannot check permission just before waiting and use that stale result.
+        let guard = desired.telemetry.write().unwrap();
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let rendezvous = started.clone();
+        let callback_controls = old.clone();
+        let callback = thread::spawn(move || {
+            rendezvous.wait();
+            callback_controls.record_device_error("obsolete device".into());
+        });
+        started.wait();
+        gate.revoke();
+        drop(guard);
+        desired.clear_device_error();
+        callback.join().unwrap();
+        assert!(desired.telemetry().last_device_error.is_none());
+        desired.record_device_error("current device".into());
+        old.clear_device_error();
+        old.record_device_error("obsolete device".into());
+        assert_eq!(
+            desired.telemetry().last_device_error.as_deref(),
+            Some("current device")
+        );
+        let next = AudioOperationGate::new();
+        let replacement = desired.for_operation(next.clone());
+        assert!(next.enable());
+        replacement.clear_device_error();
+        replacement.record_device_error("replacement device".into());
+        assert_eq!(
+            desired.telemetry().last_device_error.as_deref(),
+            Some("replacement device")
+        );
+    }
+
+    #[test]
+    fn runtime_worker_obeys_permanent_operation_gate_without_devices() {
+        let config = AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            dtx_enabled: false,
+            ..Default::default()
+        };
+        let controls = AudioControls::new(&config);
+        let gate = AudioOperationGate::new();
+        let mut runtime =
+            AudioRuntime::start(&config, controls.for_operation(gate.clone())).unwrap();
+        let channels = runtime.channels();
+        assert!(gate.enable());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            channels.push_capture(AudioFrame {
+                samples: [0.2; FRAME_SAMPLES],
+            });
+            if channels.try_encoded().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "real audio worker must encode before revocation"
+            );
+            thread::park_timeout(Duration::from_millis(2));
+        }
+        gate.revoke();
+        controls.set_audio_state(false, false, NoiseSuppressionMode::Off);
+        let queued_capture = channels.capture.len();
+        channels.push_capture(AudioFrame::default());
+        assert!(channels.try_encoded().is_none() && channels.try_playback().is_none());
+        assert!(
+            channels.capture.len() <= queued_capture,
+            "revoked capture cannot add queued work"
+        );
+        assert!(!gate.enable());
+        runtime.stop();
+        assert!(!controls.telemetry().running);
+        assert!(AudioRuntime::start(&config, controls.for_operation(gate)).is_err());
+    }
 
     #[test]
     fn hardware_free_pipeline_preserves_controls_and_bounded_queues() {

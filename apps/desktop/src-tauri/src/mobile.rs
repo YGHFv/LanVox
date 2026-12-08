@@ -99,30 +99,6 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .build()
 }
 
-pub async fn prepare_voice<R: Runtime>(_app: &tauri::AppHandle<R>) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        let _: serde_json::Value = _app
-            .state::<NativeBridge<R>>()
-            .0
-            .run_mobile_plugin_async("prepareVoice", serde_json::json!({}))
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-pub async fn stop_voice<R: Runtime>(_app: &tauri::AppHandle<R>) {
-    #[cfg(target_os = "android")]
-    {
-        let _: Result<serde_json::Value, _> = _app
-            .state::<NativeBridge<R>>()
-            .0
-            .run_mobile_plugin_async("stopVoice", serde_json::json!({}))
-            .await;
-    }
-}
-
 #[tauri::command]
 pub async fn set_mobile_theme<R: Runtime>(
     app: tauri::AppHandle<R>,
@@ -241,4 +217,108 @@ pub async fn delete_docker_credential<R: Runtime>(
     }
     #[cfg(not(target_os = "android"))]
     Err("vault_unavailable".into())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn voice_supervisor(
+    app: &tauri::AppHandle,
+    engine: std::sync::Arc<lanvox_core::LanVoxEngine>,
+) -> std::sync::Arc<crate::mobile_voice::MobileVoiceSupervisor> {
+    use crate::mobile_voice::{EngineVoiceBackend, MobileVoiceSupervisor};
+    use std::sync::{Arc, OnceLock, Weak};
+    // Tauri retains mobile channels. Create one at process setup and capture Weak.
+    let owner: Arc<OnceLock<Weak<MobileVoiceSupervisor>>> = Arc::default();
+    let callback = owner.clone();
+    let channel = tauri::ipc::Channel::<serde_json::Value>::new(move |body| {
+        if let Some(owner) = callback.get().and_then(Weak::upgrade) {
+            owner.native_body(body);
+        }
+        Ok(())
+    });
+    let native = Arc::new(AndroidVoice {
+        handle: app.state::<NativeBridge<tauri::Wry>>().0.clone(),
+        channel,
+    });
+    let supervisor = MobileVoiceSupervisor::new(Arc::new(EngineVoiceBackend(engine)), native);
+    let _ = owner.set(Arc::downgrade(&supervisor));
+    supervisor
+}
+
+#[cfg(target_os = "android")]
+struct AndroidVoice {
+    handle: tauri::plugin::PluginHandle<tauri::Wry>,
+    channel: tauri::ipc::Channel<serde_json::Value>,
+}
+
+#[cfg(target_os = "android")]
+impl crate::mobile_voice::NativeVoice for AndroidVoice {
+    fn prepare(
+        &self,
+        id: crate::mobile_voice::NativeVoiceId,
+    ) -> crate::mobile_voice::Task<'_, Result<(), String>> {
+        Box::pin(async move {
+            #[derive(serde::Serialize)]
+            struct Binding<'a> {
+                channel: &'a tauri::ipc::Channel<serde_json::Value>,
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Bound {
+                bound: bool,
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Ready {
+                generation: String,
+                operation: String,
+                ready: bool,
+            }
+            // Binding is idempotent across operations and uses the same channel.
+            let bound: Bound = self
+                .handle
+                .run_mobile_plugin_async(
+                    "bindVoiceLifecycle",
+                    Binding {
+                        channel: &self.channel,
+                    },
+                )
+                .await
+                .map_err(|_| "voice_native_unavailable")?;
+            if !bound.bound {
+                return Err("voice_native_unavailable".into());
+            }
+            let ready: Ready = self
+                .handle
+                .run_mobile_plugin_async("prepareVoice", &id)
+                .await
+                .map_err(|_| "voice_native_unavailable")?;
+            if !ready.ready || ready.generation != id.generation || ready.operation != id.operation
+            {
+                return Err("voice_native_invalid_response".into());
+            }
+            Ok(())
+        })
+    }
+    fn stop(
+        &self,
+        id: crate::mobile_voice::NativeVoiceId,
+    ) -> crate::mobile_voice::Task<'_, Result<(), String>> {
+        Box::pin(async move {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Stopped {
+                stopped: bool,
+            }
+            let stopped: Stopped = self
+                .handle
+                .run_mobile_plugin_async("stopVoice", id)
+                .await
+                .map_err(|_| "voice_native_unavailable")?;
+            if stopped.stopped {
+                Ok(())
+            } else {
+                Err("voice_native_invalid_response".into())
+            }
+        })
+    }
 }

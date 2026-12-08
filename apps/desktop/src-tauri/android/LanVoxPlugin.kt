@@ -3,17 +3,11 @@ package com.ygvlive.lanvox
 import android.Manifest
 import android.app.Activity
 import android.content.Context
-import android.content.Intent
 import android.graphics.Color
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
-import android.media.AudioDeviceInfo
 import android.net.ConnectivityManager
 import android.os.Build
 import android.system.OsConstants
 import android.webkit.WebView
-import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -23,23 +17,25 @@ import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
 import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
-import app.tauri.PermissionState
 import app.tauri.plugin.Plugin
 import java.net.Inet6Address
 import org.json.JSONObject
+import androidx.appcompat.app.AppCompatActivity
 
 @InvokeArg
 class ThemeArgs { var dark: Boolean = true }
 
+@InvokeArg
+class VoiceLifecycleBinding { var channel: Channel? = null }
+
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")])
 class LanVoxPlugin(private val host: Activity) : Plugin(host) {
     private var webView: WebView? = null
-    private var focus: AudioFocusRequest? = null
-    private val legacyFocus = AudioManager.OnAudioFocusChangeListener { }
-    private val audio get() = host.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val voice get() = VoiceLifecycleController.get(host.applicationContext)
     private val dockerVault by lazy { DockerSessionVault(host.applicationContext) }
 
     // Errors deliberately carry only a fixed category. Passing an exception to
@@ -155,83 +151,62 @@ class LanVoxPlugin(private val host: Activity) : Plugin(host) {
     }
 
     @Command
-    fun prepareVoice(invoke: Invoke) {
-        if (getPermissionState("microphone") != PermissionState.GRANTED) {
-            requestPermissionForAlias("microphone", invoke, "microphoneResult")
-        } else microphoneResult(invoke)
-    }
-
-    @PermissionCallback
-    fun microphoneResult(invoke: Invoke) {
-        if (getPermissionState("microphone") != PermissionState.GRANTED) {
-            invoke.reject("麦克风权限未授予，语音未启动；请允许录音后重试。")
-            return
-        }
-        host.runOnUiThread {
-            try {
-                ContextCompat.startForegroundService(host, Intent(host, LanVoxAudioService::class.java))
-                audio.mode = AudioManager.MODE_IN_COMMUNICATION
-                val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
-                if (Build.VERSION.SDK_INT >= 26) {
-                    val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                        .setAudioAttributes(attributes).setOnAudioFocusChangeListener { }.build()
-                    focus?.let { audio.abandonAudioFocusRequest(it) }
-                    if (audio.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                        host.stopService(Intent(host, LanVoxAudioService::class.java))
-                        audio.mode = AudioManager.MODE_NORMAL
-                        invoke.reject("无法取得语音音频焦点，请结束其他通话后重试。")
-                        return@runOnUiThread
-                    }
-                    focus = request
-                } else {
-                    @Suppress("DEPRECATION")
-                    val granted = audio.requestAudioFocus(legacyFocus, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN)
-                    if (granted != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) throw IllegalStateException("无法取得音频焦点")
-                }
-                val external = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-                    it.type in intArrayOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_BLE_HEADSET)
-                }
-                if (!external) {
-                    if (Build.VERSION.SDK_INT >= 31) {
-                        audio.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                            ?.let { audio.setCommunicationDevice(it) }
-                    } else {
-                        @Suppress("DEPRECATION")
-                        audio.isSpeakerphoneOn = true
-                    }
-                }
-                invoke.resolve()
-            } catch (error: Exception) {
-                releaseAudio()
-                invoke.reject("无法启动语音服务：${error.message}")
+    fun bindVoiceLifecycle(invoke: Invoke) {
+        try {
+            val args = invoke.getArgs()
+            if (args.length() != 1 || !args.has("channel")) throw IllegalArgumentException()
+            val wire = args.opt("channel") as? String ?: throw IllegalArgumentException()
+            if (wire.length !in 13..22 || !wire.matches(Regex("__CHANNEL__:[0-9]{1,10}")) ||
+                wire.substring(12).toLongOrNull()?.let { it > 0xffff_ffffL } != false) {
+                throw IllegalArgumentException()
             }
-        }
+            val channel = invoke.parseArgs(VoiceLifecycleBinding::class.java).channel
+                ?: throw IllegalArgumentException()
+            voice.bind(host, channel, invoke)
+        } catch (_: Exception) { invoke.reject("voice_invalid_args", "voice_invalid_args") }
     }
 
-    private fun releaseAudio() {
-        if (Build.VERSION.SDK_INT >= 26) focus?.let { audio.abandonAudioFocusRequest(it) }
-        else {
-            @Suppress("DEPRECATION")
-            audio.abandonAudioFocus(legacyFocus)
-        }
-        focus = null
-        if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice()
-        else {
-            @Suppress("DEPRECATION")
-            audio.isSpeakerphoneOn = false
-        }
-        audio.mode = AudioManager.MODE_NORMAL
-        host.stopService(Intent(host, LanVoxAudioService::class.java))
+    private fun voiceOperation(invoke: Invoke): VoiceOperation? {
+        return try {
+            val args = invoke.getArgs()
+            if (args.length() != 2) null
+            else VoiceOperation.parse(args.opt("generation"), args.opt("operation"))
+        } catch (_: Exception) { null }
     }
 
     @Command
-    fun stopVoice(invoke: Invoke) {
-        host.runOnUiThread {
-            releaseAudio()
-            invoke.resolve()
+    fun prepareVoice(invoke: Invoke) {
+        val id = voiceOperation(invoke)
+        if (id == null) {
+            invoke.reject("voice_invalid_args", "voice_invalid_args")
+            return
         }
+        voice.prepare(host, id, invoke) {
+            requestPermissionForAlias("microphone", invoke, "microphoneResult")
+        }
+    }
+
+    @PermissionCallback
+    fun microphoneResult(invoke: Invoke) { voice.permissionResult(invoke) }
+
+    @Command
+    fun stopVoice(invoke: Invoke) {
+        val id = voiceOperation(invoke)
+        if (id == null) {
+            invoke.reject("voice_invalid_args", "voice_invalid_args")
+            return
+        }
+        voice.stop(id, invoke)
+    }
+
+    override fun onDestroy(activity: AppCompatActivity) {
+        voice.activityDestroyed(host)
+        webView = null
+        super.onDestroy(activity)
+    }
+
+    override fun onResume(activity: AppCompatActivity) {
+        voice.activityResumed(host)
+        super.onResume(activity)
     }
 }
