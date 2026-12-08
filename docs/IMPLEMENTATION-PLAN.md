@@ -191,7 +191,7 @@ Windows 已接入当前用户的 Credential Manager，Android 已接入 Keystore
 
 交叉审查发现地址草稿仍会经普通 profile 明文写入，现统一净化启动清理、普通保存和配置替换的磁盘表示；另补齐删除失败后登录也失败的残留提示，以及迟到刷新错误的会话门禁。原生首次构建的类型推断与测试闭包问题已修复；Kotlin 启动参数与 SDK 环境错误日志均保留。Tauri 请求来源限制依赖锁定运行时的真实来源检查，窗口 URL 只是附加约束；旧 WebView 缺少该能力时拒绝 vault，未通过局部 AppManifest 改变全部应用命令权限。
 
-本阶段不移除 JS 内存 bearer，现有 SSE query token 仍需后续网络代理改造；不声称可防同系统用户恶意代码，也不把 Android 编译当作实机加密与恢复验收。
+阶段 8 不移除 JS 内存 bearer；当时遗留的 SSE query token 已在阶段 10 改为 header。完整原生网络代理尚未实施，不声称可防同系统用户恶意代码，也不把 Android 编译当作实机加密与恢复验收。
 
 ## 阶段 9：真实发送压力接入共享编码
 
@@ -209,6 +209,22 @@ Windows 已接入当前用户的 Credential Manager，Android 已接入 Keystore
 
 本阶段为本机回环及合成媒体门槛，真实 Windows↔Android、跨运营商 IPv6、弱网、硬件编码及长时间性能仍待验收。
 
+## 阶段 10：事件流 header 鉴权与断线恢复同步
+
+已移除客户端 EventSource query token，使用 fetch streaming 与 Bearer header，服务端事件路由拒绝全部 query；保留反代 base path，拒绝事件请求重定向。补齐有界字节解析、单连接取消与退避、无 reader 时的鉴权轮询及准确侧栏状态。每次 connected 与全局失效都通过纯 GET 同步房间及当前房间公告、IPv6 helper，避免重连意外撤销本机节点。契约、升级要求与限制见 [SERVER-EVENTS.md](SERVER-EVENTS.md)。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 服务端 | 完整 23 项库测试与 35 项真实 HTTP 集成通过，含双 Bearer 顺序事件、query/重复头拒绝、注销、真实 TTL 过期、CORS 实际流；`sse-server-targeted.log` |
+| 前端 | TypeScript/Vite 生产构建及完整 Playwright 56 项通过，2 workers；原有 40 项保留，新增 parser 4、生产 store 5、真实 Node HTTP stream 7；`sse-frontend-final.log`。真实网络流和受控 I/O 状态测试分别记录，不混称实际 WebView 验收 |
+| 恢复与取消 | 500 次事件合并单飞/trailing、旧订阅/旧 401/同房间 ID 代次隔离；实际挂 JSON body 退出关闭、新登录立即同步，以及总超时释放后补同步；包含于上述前端全量 |
+| 静态及复用 | 根工作区严格 all-targets Clippy、两个 fmt 与 diff-check 通过；`sse-clippy.log`。Tauri Rust、Kotlin、Go 未改，沿用阶段 9/8 及既有证据；未安装或操作手机 |
+| 归档 | `.packaging/archives/20261208-sse-header/` 留存源码、补丁、SHA256、审查、成功和失败日志及普通推送核对记录；仅推送源码/测试/清单/文档 |
+
+交叉审查修复旧 JSON 请求响应头后清掉 timeout、跨订阅 running 槽被永久占用的问题：现超时覆盖 body，关闭订阅会 abort 三类 GET，每次订阅拥有独立同步槽并在提交前复核订阅/账户/房间代次。服务端 401/403 在读取错误 body 前按状态处理。第一次前端全量暴露 Node 模拟原生环境被其它 spec 的浏览器 API 模块缓存污染，现独立 Playwright project 隔离 worker 模块缓存，保留全部断言后全量通过；真实重定向测试先错误地要求 OPTIONS 带鉴权，已仅对实际 GET 检查。失败日志保留。
+
+本阶段不移除 JS 内存 bearer，不清理外部历史代理日志；真实 Windows WebView2、Android release streaming/后台、跨运营商网络及设备生命周期仍待验收。同步短响应仍没有新增大小上限，完整原生 HTTP 代理与进一步 HTTP 资源治理留待独立阶段。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
@@ -216,4 +232,4 @@ Windows 已接入当前用户的 Credential Manager，Android 已接入 Keystore
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。
 4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。
 5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
-6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移；继续移除 SSE query token，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。
+6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移，阶段 10 已移除 SSE URL token；继续完善原生网络凭据所有权及 HTTP 资源边界，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。

@@ -19,6 +19,6 @@ Android 的加密认证数据绑定版本和服务器 URL，解密后再次验�
 
 三个 vault 命令只接受主窗口。Tauri 2.13 在自定义命令分发前检查实际请求来源，应用还检查主窗口当前页面来源；独立观看窗口不能读取或修改凭据。Android 旧 WebView 的 IPC 回退缺少真实发送 frame 来源，因此 vault 在这种环境下拒绝访问。不能将额外的窗口 URL 检查单独描述为请求来源认证。
 
-本阶段提供存储保护。现有 HTTP 请求仍在前端使用 bearer，JS 内存仍可访问它；SSE 仍使用现有 EventSource query token，URL／代理日志暴露问题需要后续改为原生网络请求或独立短期事件凭据。持有当前系统用户权限的恶意代码、旧有效密文回滚、远端共享房票的个体撤权，都不由本阶段解决。普通配置导出继续使用显式白名单，不包含登录凭据或房票。
+现有 HTTP 请求仍在前端使用 bearer，JS 内存仍可访问它。阶段 10 已将 SSE 改为 fetch streaming 与 Authorization header，服务端拒绝事件 URL 的 query；重连和降级语义见 [SERVER-EVENTS.md](SERVER-EVENTS.md)。完整原生网络代理、历史外部日志清理、持有当前系统用户权限的恶意代码、旧有效密文回滚及远端共享房票的个体撤权仍不由此解决。普通配置导出继续使用显式白名单，不包含登录凭据或房票。
 
 Windows 验证使用随机 `LanVoxVerification` 目标并清理，仅处理合成记录，不读取或覆盖实际应用槽。Android Rust／Kotlin 编译不等于 Keystore 的实机加解密、篡改、恢复、密钥失效或后台生命周期验收；这些结果须分别记录。

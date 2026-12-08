@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { credentialServerUrl, type StoredDockerCredential } from "./credentialCache";
+import { subscribeDockerEventStream, type DockerEventsHandlers } from "./dockerEvents";
+export type { DockerEventsHandlers, DockerEventsState } from "./dockerEvents";
 
 export type NetworkMode = "easytier" | "tailscale" | "docker";
 export type NoiseSuppressionMode = "Off" | "RnNoise" | "DeepFilterNet3";
@@ -566,6 +568,7 @@ async function dockerFetch<T>(
     token?: string | null;
     body?: unknown;
     timeoutMs?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<T> {
   const baseUrl = normalizeServerBaseUrl(serverUrl);
@@ -573,56 +576,60 @@ async function dockerFetch<T>(
     throw new DockerApiError("请填写自建 Docker 服务器地址。", { code: "invalid_url" });
   }
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) abort();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 5000);
   const headers: Record<string, string> = {};
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   if (options.token) headers["Authorization"] = `Bearer ${options.token}`;
 
-  let response: Response;
   try {
-    response = await fetch(`${baseUrl}${path}`, {
+    const response = await fetch(`${baseUrl}${path}`, {
       method: options.method ?? "GET",
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
     });
+    if (response.status === 401 || response.status === 403) {
+      // Authentication is established by status, not an arbitrarily delayed
+      // error body. Cancel it without reflecting server-provided credentials.
+      controller.abort();
+      void response.body?.cancel().catch(() => {});
+      throw new DockerApiError("账户授权无效或访问被拒绝，请重新登录或检查权限。", {
+        status: response.status, code: `http_${response.status}`,
+      });
+    }
+    if (response.status === 204) return undefined as T;
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text) {
+      try { parsed = JSON.parse(text); } catch { parsed = null; }
+    }
+    if (!response.ok) {
+      const errObj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
+      const message =
+        (typeof errObj?.message === "string" && errObj.message) ||
+        (typeof errObj?.error === "string" && errObj.error) ||
+        `服务器返回错误（HTTP ${response.status}）`;
+      const code = (typeof errObj?.code === "string" && errObj.code) || `http_${response.status}`;
+      throw new DockerApiError(message, { status: response.status, code });
+    }
+    return parsed as T;
   } catch (error) {
-    const isAbort = error instanceof DOMException && error.name === "AbortError";
+    if (error instanceof DockerApiError) throw error;
+    const isAbort = controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
+    const canceled = options.signal?.aborted === true;
     throw new DockerApiError(
-      isAbort
+      canceled ? "账户同步已取消。" : isAbort
         ? "连接自建服务器超时，请确认服务已启动且网络可达。"
         : "无法连接到自建服务器，请检查服务是否启动、端口与 CORS 配置。",
-      { code: isAbort ? "timeout" : "network_error", isNetworkError: true },
+      { code: canceled ? "canceled" : isAbort ? "timeout" : "network_error", isNetworkError: !canceled },
     );
   } finally {
     clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", abort);
   }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  const text = await response.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
-  }
-
-  if (!response.ok) {
-    const errObj = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
-    const message =
-      (typeof errObj?.message === "string" && errObj.message) ||
-      (typeof errObj?.error === "string" && errObj.error) ||
-      `服务器返回错误（HTTP ${response.status}）`;
-    const code = (typeof errObj?.code === "string" && errObj.code) || `http_${response.status}`;
-    throw new DockerApiError(message, { status: response.status, code });
-  }
-
-  return parsed as T;
 }
 
 function buildSimulatedDockerSession(cleanUrl: string, username: string, mode: "login" | "register"): DockerServerSession {
@@ -760,10 +767,11 @@ export const lanvoxApi = {
     };
   },
 
-  async listDockerRooms(serverUrl: string, token: string): Promise<DockerLobbyRoom[]> {
+  async listDockerRooms(serverUrl: string, token: string, signal?: AbortSignal): Promise<DockerLobbyRoom[]> {
     return dockerFetch<DockerLobbyRoom[]>(serverUrl, "/api/v1/rooms", {
       method: "GET",
       token,
+      signal,
       timeoutMs: 4500,
     });
   },
@@ -866,6 +874,7 @@ export const lanvoxApi = {
     serverUrl: string,
     token: string,
     roomId: string,
+    signal?: AbortSignal,
   ): Promise<DockerRoomAnnouncements> {
     return dockerFetch<DockerRoomAnnouncements>(
       serverUrl,
@@ -873,6 +882,7 @@ export const lanvoxApi = {
       {
         method: "GET",
         token,
+        signal,
         timeoutMs: 4500,
       },
     );
@@ -901,6 +911,7 @@ export const lanvoxApi = {
     serverUrl: string,
     token: string,
     roomId: string,
+    signal?: AbortSignal,
   ): Promise<DockerRoomIpv6AssistPool> {
     return dockerFetch<DockerRoomIpv6AssistPool>(
       serverUrl,
@@ -908,6 +919,7 @@ export const lanvoxApi = {
       {
         method: "GET",
         token,
+        signal,
         timeoutMs: 4500,
       },
     );
@@ -952,44 +964,9 @@ export const lanvoxApi = {
   subscribeDockerEvents(
     serverUrl: string,
     token: string,
-    onRoomsUpdated: () => void,
-    onAnnouncementsUpdated?: (roomId: string) => void,
-    onIpv6AssistUpdated?: (roomId: string) => void,
+    handlers: DockerEventsHandlers,
   ): () => void {
-    const cleanUrl = normalizeServerBaseUrl(serverUrl);
-    if (!cleanUrl || !token || typeof EventSource === "undefined") {
-      return () => {};
-    }
-    const url = `${cleanUrl}/api/v1/events?token=${encodeURIComponent(token)}`;
-    const es = new EventSource(url);
-    const roomsHandler = () => onRoomsUpdated();
-    const parseRoomId = (event: MessageEvent<string>): string | null => {
-      try {
-        const parsed = JSON.parse(event.data) as { roomId?: unknown };
-        return typeof parsed.roomId === "string" && parsed.roomId ? parsed.roomId : null;
-      } catch {
-        return null;
-      }
-    };
-    const announcementsHandler = (event: MessageEvent<string>) => {
-      if (!onAnnouncementsUpdated) return;
-      const roomId = parseRoomId(event);
-      if (roomId) onAnnouncementsUpdated(roomId);
-    };
-    const ipv6AssistHandler = (event: MessageEvent<string>) => {
-      if (!onIpv6AssistUpdated) return;
-      const roomId = parseRoomId(event);
-      if (roomId) onIpv6AssistUpdated(roomId);
-    };
-    es.addEventListener("rooms_updated", roomsHandler);
-    es.addEventListener("announcements_updated", announcementsHandler as EventListener);
-    es.addEventListener("ipv6_assist_updated", ipv6AssistHandler as EventListener);
-    return () => {
-      es.removeEventListener("rooms_updated", roomsHandler);
-      es.removeEventListener("announcements_updated", announcementsHandler as EventListener);
-      es.removeEventListener("ipv6_assist_updated", ipv6AssistHandler as EventListener);
-      es.close();
-    };
+    return subscribeDockerEventStream(normalizeServerBaseUrl(serverUrl), token, handlers);
   },
 
   createRoom(options: CreateRoomOptions): Promise<RoomSnapshot> {

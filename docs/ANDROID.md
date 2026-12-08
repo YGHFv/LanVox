@@ -191,7 +191,7 @@ Tauri CSP 的 `connect-src` 已保留 `'self'`、`ipc:`、`http://ipc.localhost`
 ### 6.3 当前可用模式与观看边界
 
 - **EasyTier** 是当前 Android 可使用的内嵌组网路径，可与 Docker 的账户、常驻房及辅助服务共存。
-- **纯 Docker 媒体模式当前明确拒绝连接**：服务端的 LVSF 转发包与客户端的 QUIC 房间媒体协议尚未接通。不能将配置了 SFU 地址或 HTTP 登录成功当作媒体连接成功；拒绝切换时保留原来健康的 EasyTier 会话。恢复该模式前必须补齐双方协议、成员认证、端到端媒体保护和双客户端集成测试。
+- **Docker 媒体使用 LVSF v2 认证 packet relay**：阶段 5 已接通客户端间 pinned QUIC，阶段 7 增加双栈 Cookie 探测回退。本机 IPv4/IPv6 双 engine 音视频已验证；必须由已配置 v2 的服务器预置房票，不能把 HTTP 登录或中继端点配置当作已连接媒体。Android ARM64 编译通过，Android 真机、跨运营商及正式容器部署仍待验收；它不是终止媒体加密的 codec SFU。详见 [DOCKER-RELAY.md](DOCKER-RELAY.md)。
 - **Android 尚未集成 Tailscale tsnet helper 的打包与启动**。现有适配器需要真实可达的本地 helper IPC，缺失时返回错误；桌面 sidecar 的实现或回环测试不代表 Android 已具备此模式。
 - **全屏观看依次尝试 native → 浏览器 Fullscreen API → CSS 应用内沉浸布局**。Android WebView 拒绝原生或浏览器全屏时仍可使用 CSS 观看；CSS 沉浸布局不保证隐藏系统栏、启用画中画或绕过系统后台限制。桌面独立置顶窗口也不等于 Android 系统小窗。双击、退出控制、系统返回、屏幕旋转与后台恢复仍须逐设备验证。
 

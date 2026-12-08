@@ -175,6 +175,7 @@ export function Sidebar({
     audioTelemetry,
     displayName,
     dockerServer,
+    dockerEventsState,
     busy,
     initialized,
     joinDockerRoom,
@@ -182,6 +183,11 @@ export function Sidebar({
     setSettingsOpen,
   } = useLanVoxStore();
   const [demoSpeaker, setDemoSpeaker] = useState(0);
+  const eventsLabel = dockerEventsState === "open" ? "实时同步"
+    : dockerEventsState === "polling" ? "定时刷新"
+      : dockerEventsState === "connecting" ? "正在连接更新"
+        : dockerEventsState === "retrying" ? "正在重连更新"
+          : "实时更新不可用";
 
   useEffect(() => {
     if (!isBrowserDemo || !snapshot.connected) return;
@@ -222,7 +228,7 @@ export function Sidebar({
             </strong>
             <small>
               {dockerServer.connected
-                ? `${dockerServer.simulated ? "演示模式" : "SSE 实时同步"} · ${dockerServer.lobbyRooms.length} 个常驻房`
+                ? `${dockerServer.simulated ? "演示模式" : eventsLabel} · ${dockerServer.lobbyRooms.length} 个常驻房`
                 : "零服务器模式 · 点击挂载"}
             </small>
           </span>

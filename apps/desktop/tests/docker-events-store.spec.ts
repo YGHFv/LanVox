@@ -1,0 +1,237 @@
+import { expect, test } from "@playwright/test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import type { DockerEventsHandlers, DockerLobbyRoom, DockerServerSession } from "../src/lib/lanvoxApi";
+
+// Exercise the production Zustand store directly. Only its I/O boundary is
+// controlled; held requests deliberately ignore abort to test commit fences.
+let api: typeof import("../src/lib/lanvoxApi");
+let originalApi: typeof api.lanvoxApi;
+let store: typeof import("../src/store/useLanVoxStore").useLanVoxStore;
+type Kind = "rooms" | "announcements" | "ipv6";
+interface Pending {
+  kind: Kind;
+  token: string;
+  roomId?: string;
+  signal: AbortSignal;
+  settled: boolean;
+  finish: (value?: unknown) => void;
+  fail: (error: unknown) => void;
+}
+let pending: Pending[] = [];
+let subscriptions: { handlers: DockerEventsHandlers; stopped: boolean }[] = [];
+let registered: unknown[][] = [];
+let withdrawals = 0;
+let stopEngine: (() => void) | undefined;
+const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+
+const room = (roomId: string): DockerLobbyRoom => ({ roomId, roomName: roomId, mode: "docker",
+  hostName: "owner", maxMembers: 8, ticketUri: `fixture:${roomId}`, assistedRelay: true,
+  persistent: true, members: [] });
+const helper = (peerId: string) => ({ username: peerId, displayName: peerId, peerId,
+  ipv6Urls: ["[2001:db8::1]:19443"], relayCapable: true, updatedAt: 1 });
+const session = (username: string): DockerServerSession => ({ serverUrl: "https://store.example",
+  token: `token-${username}`, expiresAt: Date.now() + 60_000, simulated: false,
+  account: { userId: username, username, displayName: username, role: "owner", loggedInAt: 1 },
+  assistEasyTierRelay: "", assistTailscaleControlUrl: "", sfuEndpoint: "", relayV2Endpoint: "relay:5000",
+  lobbyRooms: [room("A"), room("B")] });
+
+function hold<T>(kind: Kind, token: string, signal: AbortSignal, roomId?: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const request: Pending = { kind, token, signal, roomId, settled: false,
+      finish: (value) => {
+        if (request.settled) return;
+        request.settled = true;
+        const empty = kind === "rooms" ? [room("A"), room("B")]
+          : kind === "ipv6" ? { roomId, helpers: [] } : { roomId, announcements: [] };
+        resolve((value ?? empty) as T);
+      },
+      fail: (error) => { if (!request.settled) { request.settled = true; reject(error); } },
+    };
+    pending.push(request);
+  });
+}
+const calls = (kind: Kind) => pending.filter(request => request.kind === kind);
+const latest = () => subscriptions[subscriptions.length - 1].handlers;
+const flush = async () => { await nextTurn(); };
+async function login(username = "alice") {
+  expect(await store.getState().connectDockerServer({ serverUrl: "https://store.example", username,
+    password: "fixture-only", mode: "login" })).toBe(true);
+}
+function active(roomId = "A") {
+  store.setState(state => ({ dockerServer: { ...state.dockerServer, activeRoomId: roomId },
+    snapshot: { ...api.emptySnapshot(), connected: true, local_peer_id: "self", ticket_uri: `fixture:${roomId}` } }));
+}
+
+test.beforeAll(async () => {
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { __TAURI_INTERNALS__: {} } });
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+    removeItem: (key: string) => { values.delete(key); },
+  } });
+  api = await import("../src/lib/lanvoxApi");
+  expect(api.isTauri).toBe(true);
+  originalApi = { ...api.lanvoxApi };
+  store = (await import("../src/store/useLanVoxStore")).useLanVoxStore;
+});
+
+test.beforeEach(async () => {
+  pending = []; subscriptions = []; registered = []; withdrawals = 0;
+  Object.assign(api.lanvoxApi, {
+    deleteDockerCredential: async () => {}, saveDockerCredential: async () => {},
+    logoutDockerServer: async () => {},
+    connectDockerServer: async ({ username }: { username: string }) => session(username),
+    subscribeDockerEvents: (_url: string, _token: string, handlers: DockerEventsHandlers) => {
+      const subscription = { handlers, stopped: false }; subscriptions.push(subscription);
+      return () => { subscription.stopped = true; };
+    },
+    listDockerRooms: (_url: string, token: string, signal?: AbortSignal) => signal
+      ? hold<DockerLobbyRoom[]>("rooms", token, signal) : Promise.resolve([room("A"), room("B")]),
+    fetchDockerRoomAnnouncements: (_url: string, token: string, roomId: string, signal?: AbortSignal) => signal
+      ? hold("announcements", token, signal, roomId) : Promise.resolve({ roomId, announcements: [] }),
+    fetchDockerRoomIpv6Helpers: (_url: string, token: string, roomId: string, signal?: AbortSignal) => signal
+      ? hold("ipv6", token, signal, roomId) : Promise.resolve({ roomId, helpers: [] }),
+    registerRemoteVoiceAnnouncements: async (payloads: unknown[]) => { registered.push(payloads); return payloads.length; },
+    withdrawDockerRoomIpv6Helper: async () => { withdrawals++; },
+    getIpv6AssistStatus: async () => api.emptyIpv6AssistStatus(),
+    getLocalVoiceAnnouncement: async () => null,
+    setDockerRoomPresence: async (_url: string, _token: string, roomId: string) => room(roomId),
+    joinRoom: async ({ ticketUri }: { ticketUri: string }) => ({ ...api.emptySnapshot(), connected: true,
+      local_peer_id: "self", room_name: ticketUri.slice(8), ticket_uri: ticketUri }),
+    startRoomVoice: async () => {},
+    getPlatformInfo: async () => null, probeVideoCapabilities: async () => null,
+    probeIpv6Capabilities: async () => api.emptyIpv6Capabilities(),
+    setIpv6AssistEnabled: async () => api.emptyIpv6AssistStatus(),
+    setInputGain: async () => 100, setAudioDspOptions: async () => {}, selectAudioDevices: async () => {},
+    subscribe: async () => () => {}, getRoomSnapshot: async () => store.getState().snapshot,
+    updateAudioState: async () => store.getState().snapshot,
+    getAudioTelemetry: async () => api.emptyAudioTelemetry(), listRemoteVideoPeers: async () => [],
+  });
+  await store.getState().disconnectDockerServer();
+  store.setState({ snapshot: api.emptySnapshot(), busy: null, error: null, pttEnabled: false });
+});
+
+test.afterEach(async () => {
+  stopEngine?.(); stopEngine = undefined;
+  await store.getState().disconnectDockerServer();
+  for (const request of pending) request.finish();
+  await flush();
+});
+test.afterAll(() => {
+  Object.assign(api.lanvoxApi, originalApi);
+  if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow);
+  else Reflect.deleteProperty(globalThis, "window");
+  if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
+  else Reflect.deleteProperty(globalThis, "localStorage");
+});
+
+test("connected/global invalidations are GET-only, single flight with one trailing pass per class", async () => {
+  await login(); active();
+  const events = latest(); events.onConnected();
+  expect(pending.map(request => request.kind)).toEqual(["rooms", "announcements", "ipv6"]);
+  for (let i = 0; i < 500; i++) {
+    events.onRoomsUpdated(); events.onAnnouncementsUpdated("A"); events.onIpv6AssistUpdated("A");
+  }
+  expect(pending).toHaveLength(3);
+  for (const request of pending.slice()) request.finish();
+  await flush();
+  expect(pending).toHaveLength(6);
+  for (const kind of ["rooms", "announcements", "ipv6"] as const) expect(calls(kind)).toHaveLength(2);
+  for (const request of pending) request.finish();
+  await flush();
+  expect(pending).toHaveLength(6);
+  events.onAnnouncementsUpdated("unrelated"); events.onIpv6AssistUpdated("unrelated");
+  await flush();
+  expect(pending).toHaveLength(6);
+  expect(withdrawals).toBe(0);
+});
+
+test("subscription epoch rejects old callbacks and old responses even with unchanged account stamp", async () => {
+  await login(); active();
+  const old = latest(); old.onConnected();
+  const oldRequests = pending.slice();
+  // Real connect() reopens SSE without changing account generation or token.
+  stopEngine = store.getState().connect();
+  expect(subscriptions[0].stopped).toBe(true);
+  expect(oldRequests.every(request => request.signal.aborted)).toBe(true);
+  const current = latest(); current.onConnected();
+  current.onState?.("open");
+  expect(pending).toHaveLength(6); // New slots do not wait for the held old GETs.
+  old.onConnected(); old.onRoomsUpdated(); old.onAnnouncementsUpdated("A");
+  old.onIpv6AssistUpdated("A"); old.onUnauthorized(); old.onState?.("unavailable");
+  expect(pending).toHaveLength(6);
+  oldRequests.find(request => request.kind === "rooms")!.finish([room("obsolete")]);
+  oldRequests.find(request => request.kind === "ipv6")!.finish({ roomId: "A", helpers: [helper("obsolete")] });
+  oldRequests.find(request => request.kind === "announcements")!.finish({ roomId: "A", announcements: [
+    { peerId: "obsolete", payload: { obsolete: true } },
+  ] });
+  await flush();
+  expect(store.getState().dockerServer.connected).toBe(true);
+  expect(store.getState().dockerServer.lobbyRooms.map(item => item.roomId)).toEqual(["A", "B"]);
+  expect(store.getState().roomIpv6Helpers).toEqual([]);
+  expect(store.getState().dockerEventsState).toBe("open");
+  expect(registered).toEqual([]);
+});
+
+test("old account 401 and unauthorized callback cannot revoke a newer login or block its resync", async () => {
+  await login(); active();
+  const old = latest(); old.onConnected();
+  const oldRequests = pending.slice();
+  await login("bob"); active();
+  latest().onConnected();
+  expect(pending).toHaveLength(6);
+  expect(oldRequests.every(request => request.signal.aborted)).toBe(true);
+  for (const request of oldRequests) request.fail(new api.DockerApiError("expired", { status: 401 }));
+  old.onUnauthorized();
+  await flush();
+  expect(store.getState().dockerServer.account?.username).toBe("bob");
+  expect(store.getState().dockerServer.token).toBe("token-bob");
+  expect(store.getState().error).toBeNull();
+  expect(pending.filter(request => request.token === "token-bob")).toHaveLength(3);
+  latest().onUnauthorized(); await flush();
+  expect(store.getState().dockerServer.connected).toBe(false);
+  expect(store.getState().dockerServer.token).toBeNull();
+});
+
+test("room switch rejects late pools, announcements and room-scoped 401 while trailing uses the new room", async () => {
+  await login(); active(); latest().onConnected();
+  const old = pending.slice();
+  await store.getState().joinRoom({ ticketUri: "fixture:B", displayName: "Alice" });
+  expect(store.getState().dockerServer.activeRoomId).toBe("B");
+  latest().onRoomsUpdated();
+  old.find(request => request.kind === "rooms")!.finish();
+  old.find(request => request.kind === "ipv6")!.finish({ roomId: "A", helpers: [helper("old-room")] });
+  old.find(request => request.kind === "announcements")!.fail(new api.DockerApiError("old room", { status: 401 }));
+  await flush();
+  expect(store.getState().dockerServer.connected).toBe(true);
+  expect(store.getState().roomIpv6Helpers).toEqual([]);
+  expect(registered).toEqual([]);
+  expect(calls("ipv6")[1].roomId).toBe("B");
+  expect(calls("announcements")[1].roomId).toBe("B");
+  calls("ipv6")[1].finish({ roomId: "B", helpers: [helper("new-room")] });
+  calls("announcements")[1].finish({ roomId: "B", announcements: [
+    { peerId: "remote", payload: { current: true } }, { peerId: "self", payload: { self: true } },
+  ] });
+  await flush();
+  expect(store.getState().roomIpv6Helpers.map(item => item.peerId)).toEqual(["new-room"]);
+  expect(registered).toEqual([[{ current: true }]]);
+});
+
+test("same room ID does not revive a response from before a room action epoch", async () => {
+  await login(); active(); latest().onConnected();
+  const old = pending.slice();
+  // A failed/disconnected join still starts a new room-action epoch. The room
+  // ID remains A, so checking only its string would incorrectly accept these.
+  api.lanvoxApi.joinRoom = async () => api.emptySnapshot();
+  await store.getState().joinRoom({ ticketUri: "fixture:failed", displayName: "Alice" });
+  active("A");
+  old.find(request => request.kind === "ipv6")!.finish({ roomId: "A", helpers: [helper("old-epoch")] });
+  old.find(request => request.kind === "announcements")!.finish({ roomId: "A", announcements: [
+    { peerId: "remote", payload: { obsolete: true } },
+  ] });
+  await flush();
+  expect(store.getState().roomIpv6Helpers).toEqual([]);
+  expect(registered).toEqual([]);
+});

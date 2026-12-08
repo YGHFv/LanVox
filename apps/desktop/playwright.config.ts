@@ -4,6 +4,12 @@ export default defineConfig({
   testDir: "./tests",
   fullyParallel: true,
   workers: 2,
+  // The store harness installs a native environment before loading production
+  // modules. Give it a separate worker cache from browser/pure API specs.
+  projects: [
+    { name: "client", testIgnore: "**/docker-events-store.spec.ts" },
+    { name: "store", testMatch: "**/docker-events-store.spec.ts" },
+  ],
   use: {
     baseURL: "http://127.0.0.1:1421",
     viewport: { width: 1480, height: 940 },

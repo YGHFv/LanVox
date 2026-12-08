@@ -655,20 +655,16 @@ async fn remembered_members_can_leave_and_room_owners_can_kick_durably() {
 }
 
 #[tokio::test]
-async fn events_authenticate_bearer_and_eventsource_clients_and_publish_committed_updates() {
+async fn events_authenticate_two_bearer_clients_and_publish_committed_updates() {
     let directory = tempfile::tempdir().unwrap();
     let server = HttpServer::start(directory.path(), ServerConfig::default()).await;
     let alice = server.register("alice").await;
     let bob = server.register("bob").await;
     let mut bearer =
         EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
-    let mut eventsource = EventStream::open(
-        server
-            .request(Method::GET, "/api/v1/events", None)
-            .query(&[("token", token(&bob))]),
-    )
-    .await;
-    for stream in [&mut bearer, &mut eventsource] {
+    let mut second_bearer =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&bob)))).await;
+    for stream in [&mut bearer, &mut second_bearer] {
         assert_eq!(
             stream.next().await,
             json!({"type": "connected", "revision": 0})
@@ -678,15 +674,15 @@ async fn events_authenticate_bearer_and_eventsource_clients_and_publish_committe
         .create_room(token(&alice), "Live room", "easytier")
         .await;
     let id = room_id(&room);
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_update(1, Some(id)).await;
     }
     server.invite(token(&alice), id, "bob").await;
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_update(2, Some(id)).await;
     }
     server.presence(token(&bob), id, true).await;
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_update(3, Some(id)).await;
     }
     body(
@@ -699,7 +695,7 @@ async fn events_authenticate_bearer_and_eventsource_clients_and_publish_committe
         StatusCode::OK,
     )
     .await;
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_update(4, None).await;
     }
     body(
@@ -715,7 +711,7 @@ async fn events_authenticate_bearer_and_eventsource_clients_and_publish_committe
         StatusCode::OK,
     )
     .await;
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_update(5, Some(id)).await;
     }
     let response = server
@@ -728,11 +724,11 @@ async fn events_authenticate_bearer_and_eventsource_clients_and_publish_committe
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_update(6, Some(id)).await;
     }
     drop(bearer);
-    drop(eventsource);
+    drop(second_bearer);
     server.stop().await;
     let restarted = HttpServer::start(directory.path(), ServerConfig::default()).await;
     let login = restarted.login("alice").await;
@@ -760,6 +756,22 @@ async fn events_reject_missing_invalid_duplicate_and_revoked_credentials() {
         server.request(Method::GET, "/api/v1/events", None),
         server.request(Method::GET, "/api/v1/events?token=", None),
         server.request(Method::GET, "/api/v1/events?token=invalid", None),
+        server
+            .request(Method::GET, "/api/v1/events", None)
+            .query(&[("token", token(&alice))]),
+        server
+            .request(Method::GET, "/api/v1/events", Some(token(&alice)))
+            .query(&[("token", token(&alice))]),
+        server.request(
+            Method::GET,
+            "/api/v1/events?unused=value",
+            Some(token(&alice)),
+        ),
+        server.request(
+            Method::GET,
+            "/api/v1/events?%74oken=invalid",
+            Some(token(&alice)),
+        ),
         server.request(Method::GET, "/api/v1/events", Some(&"f".repeat(64))),
         server
             .request(Method::GET, "/api/v1/events", Some("invalid"))
@@ -776,7 +788,10 @@ async fn events_reject_missing_invalid_duplicate_and_revoked_credentials() {
     ] {
         let response = request.send().await.unwrap();
         assert_eq!(response.headers()["www-authenticate"], "Bearer");
-        body(response, StatusCode::UNAUTHORIZED).await;
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let rejection = body(response, StatusCode::UNAUTHORIZED).await;
+        assert_eq!(rejection["error"], "unauthorized");
+        assert!(!rejection.to_string().contains(token(&alice)));
     }
     let mut stream =
         EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
@@ -802,6 +817,15 @@ async fn events_reject_missing_invalid_duplicate_and_revoked_credentials() {
     drop(stream);
     body(
         server
+            .request(Method::GET, "/api/v1/events", Some(token(&alice)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    body(
+        server
             .request(Method::GET, "/api/v1/events", None)
             .query(&[("token", token(&alice))])
             .send()
@@ -810,6 +834,61 @@ async fn events_reject_missing_invalid_duplicate_and_revoked_credentials() {
         StatusCode::UNAUTHORIZED,
     )
     .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn expired_bearer_cannot_reconnect_or_receive_a_committed_sse_update() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = HttpServer::start(
+        directory.path(),
+        ServerConfig {
+            token_ttl: Duration::from_secs(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let alice = server.register("alice").await;
+    let mut stream =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
+    assert_eq!(
+        stream.next().await,
+        json!({"type":"connected", "revision":0})
+    );
+    // Real production expiry, bounded by the configured one-second TTL. A
+    // later committed event wakes the stream without a 15-second idle wait.
+    let expires_at = alice["expiresAt"].as_u64().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    tokio::time::sleep(Duration::from_millis(
+        expires_at.saturating_sub(now).saturating_add(5),
+    ))
+    .await;
+    for path in ["/api/v1/events", "/api/v1/auth/me"] {
+        let response = server
+            .request(Method::GET, path, Some(token(&alice)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        let rejection = body(response, StatusCode::UNAUTHORIZED).await;
+        assert!(!rejection.to_string().contains(token(&alice)));
+    }
+    let bob = server.register("bob").await;
+    server
+        .create_room(token(&bob), "Expiry wakeup", "easytier")
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), stream.response.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none(),
+        "An expired SSE stream must end before forwarding the next committed update"
+    );
+    drop(stream);
     server.stop().await;
 }
 
@@ -1380,13 +1459,9 @@ async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered
     assert_eq!(server.ipv6_assist(token(&bob), id).await, empty);
     let mut bearer =
         EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&alice)))).await;
-    let mut eventsource = EventStream::open(
-        server
-            .request(Method::GET, "/api/v1/events", None)
-            .query(&[("token", token(&bob))]),
-    )
-    .await;
-    for stream in [&mut bearer, &mut eventsource] {
+    let mut second_bearer =
+        EventStream::open(server.request(Method::GET, "/api/v1/events", Some(token(&bob)))).await;
+    for stream in [&mut bearer, &mut second_bearer] {
         assert_eq!(
             stream.next().await,
             json!({"type": "connected", "revision": 2})
@@ -1440,7 +1515,7 @@ async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered
     let typed: lanvox_server::models::RoomIpv6AssistPool =
         serde_json::from_value(published.clone()).unwrap();
     assert_eq!(serde_json::to_value(typed).unwrap(), published);
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_ipv6_assist(3, id).await;
     }
     let both = server
@@ -1450,7 +1525,7 @@ async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered
     assert_eq!(both["helpers"][0], published["helpers"][0]);
     assert_eq!(both["helpers"][1]["username"], "bob");
     assert_eq!(both["helpers"][1]["relayCapable"], true);
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_ipv6_assist(4, id).await;
     }
     // Upserts are keyed by authenticated username, not peer ID or session token.
@@ -1483,7 +1558,7 @@ async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered
         replaced["helpers"][1]["updatedAt"].as_u64().unwrap()
             >= both["helpers"][1]["updatedAt"].as_u64().unwrap()
     );
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_ipv6_assist(5, id).await;
     }
     assert_eq!(server.ipv6_assist(token(&alice), id).await, replaced);
@@ -1492,7 +1567,7 @@ async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered
         server.withdraw_ipv6_assist(token(&alice), id).await,
         bob_only
     );
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_ipv6_assist(6, id).await;
     }
     assert_eq!(
@@ -1500,7 +1575,7 @@ async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered
         bob_only
     );
     assert_eq!(server.withdraw_ipv6_assist(token(&bob), id).await, empty);
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         stream.expect_ipv6_assist(7, id).await;
     }
     assert_eq!(server.withdraw_ipv6_assist(token(&bob), id).await, empty);
@@ -1513,12 +1588,12 @@ async fn offline_members_upsert_canonical_ipv6_helpers_and_withdraw_with_ordered
         )
         .await;
     assert_eq!(republished["helpers"].as_array().unwrap().len(), 1);
-    for stream in [&mut bearer, &mut eventsource] {
+    for stream in [&mut bearer, &mut second_bearer] {
         // Idempotent DELETEs neither emit events nor consume revisions.
         stream.expect_ipv6_assist(8, id).await;
     }
     drop(bearer);
-    drop(eventsource);
+    drop(second_bearer);
     server.stop().await;
 }
 
@@ -2514,6 +2589,92 @@ async fn cors_supports_tauri_loopback_and_configured_origins_without_cookies() {
         .headers()
         .get("access-control-allow-origin")
         .is_none());
+    let alice = server.register("sse-cors").await;
+    for origin in ["tauri://localhost", "https://guild-ui.example"] {
+        let preflight = server
+            .request(Method::OPTIONS, "/api/v1/events", None)
+            .header("origin", origin)
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "authorization")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::OK);
+        assert_eq!(preflight.headers()["access-control-allow-origin"], origin);
+        assert!(preflight.headers()["access-control-allow-methods"]
+            .to_str()
+            .unwrap()
+            .split(',')
+            .any(|method| method.trim() == "GET"));
+        assert!(preflight.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .contains("authorization"));
+        assert!(preflight
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none());
+        let mut stream = EventStream::open(
+            server
+                .request(Method::GET, "/api/v1/events", Some(token(&alice)))
+                .header("origin", origin),
+        )
+        .await;
+        assert_eq!(
+            stream.response.headers()["access-control-allow-origin"],
+            origin
+        );
+        assert!(stream
+            .response
+            .headers()
+            .get("access-control-allow-credentials")
+            .is_none());
+        assert_eq!(
+            stream.next().await,
+            json!({"type":"connected", "revision":0})
+        );
+        drop(stream);
+        for request in [
+            server.request(Method::GET, "/api/v1/events", None),
+            server.request(
+                Method::GET,
+                "/api/v1/events?unused=value",
+                Some(token(&alice)),
+            ),
+        ] {
+            let response = request.header("origin", origin).send().await.unwrap();
+            assert_eq!(response.headers()["access-control-allow-origin"], origin);
+            assert_eq!(response.headers()["www-authenticate"], "Bearer");
+            assert!(response
+                .headers()
+                .get("access-control-allow-credentials")
+                .is_none());
+            body(response, StatusCode::UNAUTHORIZED).await;
+        }
+    }
+    let denied = server
+        .request(Method::OPTIONS, "/api/v1/events", None)
+        .header("origin", "https://untrusted.example")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "authorization")
+        .send()
+        .await
+        .unwrap();
+    assert!(denied
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    let denied = server
+        .request(Method::GET, "/api/v1/events", None)
+        .header("origin", "https://untrusted.example")
+        .send()
+        .await
+        .unwrap();
+    assert!(denied
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    body(denied, StatusCode::UNAUTHORIZED).await;
     server.stop().await;
 }
 
