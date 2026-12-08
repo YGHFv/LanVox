@@ -23,12 +23,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_BUILD_JOBS: 2
 
 jobs:
   windows:
     name: Windows quality checks
     runs-on: windows-2022
-    timeout-minutes: 75
+    timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
@@ -80,6 +81,73 @@ jobs:
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Build frontend
         run: pnpm --dir apps/desktop build
+      - name: Build Windows installers
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.release_tag
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.release_tag
+        with:
+          name: lanvox-windows-x64-${{ github.sha }}
+          path: dist/releases/windows/*
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Signed Android ARM64 APK and AAB
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.release_tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Install Android tools
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake ninja-build pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: android-ci
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-ci-${{ runner.os }}-${{ hashFiles('apps/desktop/pnpm-lock.yaml', 'scripts/prepare-android.mjs') }}
+          restore-keys: gradle-ci-${{ runner.os }}-
+      - run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Build and verify signed APK and AAB
+        shell: pwsh
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./scripts/build-android.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanvox-android-arm64-${{ github.sha }}
+          path: dist/releases/android/*
+          if-no-files-found: error
+          retention-days: 14
 
   docker:
     name: Docker server smoke test
@@ -101,13 +169,38 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm lanvox-server:ci --version
-          docker run --rm lanvox-server:ci invite --name CI --mode docker
-          docker run -d --name lanvox-ci -e LANVOX_BIND_ADDR=127.0.0.1:19443 lanvox-server:ci
+          docker run --rm lanvox-server:ci invite --name CI --mode easytier
+          if docker run --rm lanvox-server:ci invite --name CI --mode docker; then
+            echo 'Unprovisioned Docker invite must be rejected' >&2
+            exit 1
+          fi
+          docker run -d --name lanvox-ci -p 127.0.0.1:19443:19443 \
+            -e LANVOX_RELAY_V2_BIND=0.0.0.0:5001 \
+            -e LANVOX_RELAY_V2_ENDPOINT=127.0.0.1:5001 lanvox-server:ci
           trap 'docker logs lanvox-ci; docker rm -f lanvox-ci' EXIT
           for attempt in {1..30}; do
             if docker exec lanvox-ci lanvox-server healthcheck; then
+              python3 scripts/smoke-server.py http://127.0.0.1:19443
               exit 0
             fi
             sleep 1
           done
           exit 1
+      - name: Export verified Docker image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.release_tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/releases/docker
+          docker tag lanvox-server:ci lanvox-server:local
+          docker save lanvox-server:local | gzip > dist/releases/docker/lanvox-server-linux-amd64.tar.gz
+          cp deploy/docker-compose.yml deploy/docker-compose.relay.yml dist/releases/docker/
+          cd dist/releases/docker
+          sha256sum *.tar.gz > SHA256SUMS-docker.txt
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.release_tag
+        with:
+          name: lanvox-docker-linux-amd64-${{ github.sha }}
+          path: dist/releases/docker/*
+          if-no-files-found: error
+          retention-days: 14

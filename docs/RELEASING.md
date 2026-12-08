@@ -4,11 +4,23 @@
 
 ## 自动化流程
 
-- `.github/workflows/ci.yml`：main 提交、PR、手动运行时，执行两个 Rust 工作区的格式检查、测试和严格 Clippy，前端生产构建、打包脚本契约测试，以及 Docker 构建与容器内 HTTP 健康检查。
+- `.github/workflows/ci.yml`：main 提交、PR、手动运行时，执行两个 Rust 工作区的格式检查、测试和严格 Clippy，前端生产构建、打包脚本契约测试，以及 Docker 构建与实际 HTTP 预置房间检查。main 提交与 main 上手动运行还生成 Windows NSIS/MSI、使用现有正式签名 secrets 的 Android ARM64 APK/AAB，以及可导入的 Docker 镜像。三个平台独立运行，成功后各自上传 artifacts；PR 不接触签名 secrets 或生成分发包。
 - `.github/workflows/release.yml`：推送 `v*` 标签后先执行相同质量检查，再构建 Windows 和 Android 包，校验 SHA-256，推送 GHCR 镜像并创建 GitHub Release **草稿**。草稿可审核后正式发布。
 - 手动运行 Release 工作流需要输入与清单一致的版本标签；默认只上传 Actions artifacts。选中 `publish` 后才推送镜像和创建草稿。已有标签必须指向本次运行的提交，工作流拒绝覆盖正式发布的 Release。
 
 打包 artifacts 保留 14 天。GitHub Release 草稿中附带安装包和两个平台各自的 `SHA256SUMS-*.txt`。Docker 地址为 `ghcr.io/yghfv/lanvox/server:<version>`；正式版本还生成主次版本标签。当前工作流只支持数字形式的 `major.minor.patch`，以兼容 Android 与 MSI 版本规则。
+
+### 下载 main 自动构建
+
+进入仓库 **Actions → CI → 对应提交的运行 → Artifacts**，按平台下载：
+
+- `lanvox-windows-x64-<commit>`：EXE、MSI 和 SHA-256。
+- `lanvox-android-arm64-<commit>`：APK、AAB 和 SHA-256，复用仓库中原有四项 Android 签名 secrets。不会创建或替换签名密钥；本地与 CI 正式包应使用同一密钥。可升级还要求 Android versionCode 满足系统规则，同版本提交不会自动递增产品版本。
+- `lanvox-docker-linux-amd64-<commit>`：gzip 镜像、Compose 文件和 SHA-256。解压 artifacts ZIP 后执行 `docker load -i lanvox-server-linux-amd64.tar.gz`，导入标签为 `lanvox-server:local`；同目录运行 `docker compose -f docker-compose.yml up -d --no-build`。启用媒体中继需设置真实 `LANVOX_RELAY_V2_ENDPOINT` 并叠加 `docker-compose.relay.yml`。
+
+main 自动构建不创建 Release、标签或推送 GHCR。正式镜像发布使用上述 Release 工作流；Docker 镜像任务通过质量检查后即可构建，不再等待 Windows/Android 安装包。下载区域只显示已经成功上传的平台；仍在运行或失败的平台需要查看相应 job 日志。
+
+手动 Release 的 `publish=false` 同样导出 `lanvox-docker-linux-amd64` artifact，导入后使用镜像内的 `ghcr.io/yghfv/lanvox/server:<version>` 标签；Compose 用户需把 `image` 改为该标签。main CI 的下载包仍使用上文的 `lanvox-server:local` 标签。
 
 ## 固定依赖与版本
 

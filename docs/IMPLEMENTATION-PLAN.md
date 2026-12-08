@@ -227,6 +227,14 @@ Windows 已接入当前用户的 Credential Manager，Android 已接入 Keystore
 
 ## 后续实施队列（未完成）
 
+### GitHub 自动构建修复（阶段 10 后插入）
+
+用户反馈缺少 Windows、Android、Docker 下载及 CI 报错。已核查运行 `47970918810` 和 `47977565044`：Docker 镜像本身构建成功，失败在旧 smoke 仍要求随机 Docker 邀请码成功；LVSF v2 已改为 HTTP 预置，这个拒绝属于正确行为。现 smoke 保留离线 Docker 邀请拒绝，另验证实际 HTTP 健康、Bearer 注册、服务器预置 Docker 房票、列表一致及注销后拒绝。
+
+main 推送和 main 上手动运行新增 Windows NSIS/MSI、Android ARM64 APK/AAB、Docker 导出镜像三个独立 artifacts；Android 统一复用用户既有四项仓库签名 secrets，不生成替代密钥。PR 不生成包或读取签名；复用 CI 的发布门槛不重复打包。Release 的 Docker 构建不再依赖 Windows/Android 成功，正式草稿仍等待所有正式包。下载、导入及正式发布差异见 [RELEASING.md](RELEASING.md)。
+
+本地 actionlint 1.7.12、版本检查、四项 Android 准备脚本回归、实际生产服务 HTTP smoke、diff-check 通过；主机无 Docker，容器与完整远端安装包必须以新 Actions 的 job/artifacts 为准。没有推送二进制、创建标签、发布 Release 或修改签名材料；该源码修复不包含仍在实施的 Android 生命周期补丁。
+
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。

@@ -25,6 +25,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_BUILD_JOBS: 2
 
 jobs:
   version:
@@ -172,7 +173,7 @@ jobs:
 
   docker:
     name: Docker GHCR image
-    needs: [version, checks, windows, android]
+    needs: [version, checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -201,12 +202,29 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/amd64
           push: ${{ needs.version.outputs.publish == 'true' }}
+          outputs: ${{ needs.version.outputs.publish == 'true' && '' || 'type=docker,dest=/tmp/lanvox-server.tar' }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha,scope=server-amd64
           cache-to: type=gha,mode=max,scope=server-amd64
-          provenance: mode=max
-          sbom: true
+          provenance: ${{ needs.version.outputs.publish == 'true' && 'mode=max' || 'false' }}
+          sbom: ${{ needs.version.outputs.publish == 'true' }}
+      - name: Export Docker download for a non-publishing build
+        if: needs.version.outputs.publish != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/releases/docker
+          gzip -c /tmp/lanvox-server.tar > dist/releases/docker/lanvox-server-linux-amd64.tar.gz
+          cd dist/releases/docker
+          sha256sum *.tar.gz > SHA256SUMS-docker.txt
+      - uses: actions/upload-artifact@v4
+        if: needs.version.outputs.publish != 'true'
+        with:
+          name: lanvox-docker-linux-amd64
+          path: dist/releases/docker/*
+          if-no-files-found: error
+          retention-days: 14
 
   draft:
     name: Assemble GitHub draft release
