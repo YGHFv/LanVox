@@ -1,0 +1,3 @@
+# The native shim hashes are recorded in the SpeexDSP source pin.
+*.c -text
+*.h -text

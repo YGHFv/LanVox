@@ -4,6 +4,10 @@
 //! session. Windows process-loopback supplies an independently authorized stereo
 //! track; AEC and native Opus DTX are not implemented.
 
+// Actual C backend qualification only. No runtime adapter/availability API is
+// exposed until the native reference/capture bridge is implemented and tested.
+#[cfg(all(test, feature = "aec-speex"))]
+mod aec_backend;
 mod clock;
 pub mod codec;
 pub mod device;

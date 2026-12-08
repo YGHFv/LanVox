@@ -1,0 +1,186 @@
+{
+  "release": "1.2.1",
+  "tag": "SpeexDSP-1.2.1",
+  "tag_object": "e762196693c487249d7061081915c8eaf7511f4f",
+  "commit": "1b28a0f61bc31162979e1f26f3981fc3637095c8",
+  "url": "https://downloads.xiph.org/releases/speex/speexdsp-1.2.1.tar.gz",
+  "bytes": 922584,
+  "sha256": "8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d",
+  "sha512": "41b5f37b48db5cb8c5a0f6437a4a8266d2627a5b7c1088de8549fe0bf0bb3105b7df8024fe207eef194096e0726ea73e2b53e0a4293d8db8e133baa0f8a3bad3",
+  "secondary_sha512_match": "vcpkg-speexdsp-port.cmake",
+  "tag_verification": "GitHub API valid; no local GPG verification",
+  "archive_signature": "downloaded .asc; not locally GPG verified",
+  "selected_c": [
+    "libspeexdsp/mdf.c",
+    "libspeexdsp/fftwrap.c",
+    "libspeexdsp/smallft.c",
+    "libspeexdsp/resample.c"
+  ],
+  "defines": {
+    "FLOATING_POINT": "1",
+    "USE_SMALLFT": "1",
+    "EXPORT": "",
+    "DISABLE_WARNINGS": "1",
+    "DISABLE_NOTIFICATIONS": "1",
+    "RELEASE": "1",
+    "OS_SUPPORT_CUSTOM": "1"
+  },
+  "not_defined": [
+    "HAVE_CONFIG_H",
+    "FIXED_POINT",
+    "USE_GPL_FFTW3",
+    "USE_SSE",
+    "USE_SSE2",
+    "USE_NEON",
+    "VAR_ARRAYS",
+    "DUMP_ECHO_CANCEL_DATA",
+    "OUTSIDE_SPEEX"
+  ],
+  "selected_files": [
+    {
+      "path": "COPYING",
+      "bytes": 1773,
+      "sha256": "2654a4264b2bfe298dedc508748d140111840c315cc8eb646a3a68c13fa75b01",
+      "git_blob_sha1": "7d6dc4aabd38f6e184028ff871744ac6b71b63ae",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/mdf.c",
+      "bytes": 43679,
+      "sha256": "a096297873dfd0a07509028d2cdd02d12edf8f1d03319fcecedda003d18d22a8",
+      "git_blob_sha1": "7b367f9a8803a8273fa98963e93e12721ee15405",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/fftwrap.c",
+      "bytes": 10696,
+      "sha256": "a59ec583e5660207da9cf3c1ddd6a7ff1ed91382eb40df2a4e77d5cddfe14c52",
+      "git_blob_sha1": "4573479d006ce63be67f50e8cfc474380b257388",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/smallft.c",
+      "bytes": 22259,
+      "sha256": "25bcc6e38baeca23e828bfcbbb1cc0a0d3f6f898d9e02c95cbb4b4c0fb4b3df7",
+      "git_blob_sha1": "82c3b0a4a11decb72f36a52ed2b1ebc7ace975c1",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/resample.c",
+      "bytes": 44175,
+      "sha256": "c28fabfc082d0e7634eb678e2e3a2bc091148bbb8324e3d06669c9a9faf6793a",
+      "git_blob_sha1": "2bfbc1c020d358bb1f6bbbfedc5cd08bfbc62247",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/arch.h",
+      "bytes": 6682,
+      "sha256": "102f6a14a95f8ae0bcfc69270f3a9e3fbba08b63bba688ca524f71e3faa48c23",
+      "git_blob_sha1": "1cac3d9c89f3c6321e2c7fd26a659023eea65572",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/fftwrap.h",
+      "bytes": 2247,
+      "sha256": "fd289dcc47b9ddb2b33039c1990c4644bb279c9413ede6e74fdb2742c3888ee5",
+      "git_blob_sha1": "2c0742559c11f9ab686654a2dc6cacf54bb58dc1",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/smallft.h",
+      "bytes": 1490,
+      "sha256": "715352e7efe55cb671f37fa341610ce7df893016625506e22175d9f1b1b817e9",
+      "git_blob_sha1": "446e2f65b198462122fa39085f64a4ebf93af90b",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/pseudofloat.h",
+      "bytes": 8549,
+      "sha256": "0bd544dbed0096e02da2fd800d673bafb19bd97f56e268b98402ad641726daae",
+      "git_blob_sha1": "ed5ab14b05f44050b755d94dcee31d24a941f221",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/math_approx.h",
+      "bytes": 7587,
+      "sha256": "a024693b0d29dc4e904021a1b442908c1fa726b18f5d31b0935e38646f2701ff",
+      "git_blob_sha1": "596dfdc1b7a51722d379fe74342daf7da704be61",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "libspeexdsp/os_support.h",
+      "bytes": 5305,
+      "sha256": "5ab9c979e8ac1f72c7441d24e39e7840828dd9356aac49a31eabeddb808bf1d3",
+      "git_blob_sha1": "0db31a61df1b497de71585f7ff3df80f6926c841",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "include/speex/speex_echo.h",
+      "bytes": 6445,
+      "sha256": "ab18db97564a241c9e06d723351c2155bf04a23ac30e0c27a3d86dcc04de3426",
+      "git_blob_sha1": "4c1aa5a5f2a43e5aa0eee7148b7bff21cb79d14c",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "include/speex/speex_resampler.h",
+      "bytes": 14714,
+      "sha256": "7e439ec0dd30c32216b3ced17135f8992e5aaf53389d3f5996a7d900c453e65f",
+      "git_blob_sha1": "901de37b3dabb38f114e04859bfc2103bfba8189",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "include/speex/speexdsp_types.h",
+      "bytes": 3591,
+      "sha256": "4f97187c057fd8493c787f2526752859cf57007d50fef8d2e03c9b79b2fed490",
+      "git_blob_sha1": "4b4a76a474af7f6fdd2f175815529edf951abe74",
+      "tag_tree_equal": true
+    },
+    {
+      "path": "include/speex/speexdsp_config_types.h.in",
+      "bytes": 204,
+      "sha256": "52e5b3ba5f00b4f2729f04ab6ef8ad3d26dbe16a65e998e231de6b1e316e92e1",
+      "git_blob_sha1": "5ea7b556126afa05590304f598a6a8dffb87d4aa",
+      "tag_tree_equal": true
+    }
+  ],
+  "project_shim": [
+    {
+      "path": "src/aec_backend/lanvox_aec_shim.c",
+      "sha256": "591d2387a006317a420486c8595a174c3548e6704be3051aacc684d76ccd9f4e"
+    },
+    {
+      "path": "src/aec_backend/lanvox_aec_shim.h",
+      "sha256": "bcd9a5d3b3d92c6a66e326dfbb6bdac45c2ded54616b866c78e3e757dbec1573"
+    },
+    {
+      "path": "src/aec_backend/os_support_custom.h",
+      "sha256": "7f616e9e43ef2a51d6b73d01903e339c22de5a68121016311e3144bbf1ddd404"
+    }
+  ],
+  "build_dependency": {
+    "name": "cc",
+    "version": "1.13.0",
+    "checksum": "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e",
+    "optional": true
+  },
+  "configuration": {
+    "feature": "aec-speex",
+    "default_enabled": false,
+    "rust_mount": "cfg(all(test, feature=\"aec-speex\"))",
+    "runtime_adapter_connected": false,
+    "microphone_channels": 1,
+    "render_channels": [
+      1,
+      2
+    ],
+    "sample_rate": 48000,
+    "frame_samples": 480,
+    "filter_samples": 9600,
+    "allocator": "project C hooks: calloc/realloc failure aborts; no recoverable OOM claim",
+    "unsafe_owner": "Rust worker-only NonNull owner; no Clone/Send/Sync; one Drop",
+    "epoch_retirement": "destroy/reinit, never wrapper state_reset",
+    "upstream_internal_recovery": "upstream can reset within same epoch",
+    "symbol_namespace": "Original upstream static symbols retained; do not link a second SpeexDSP",
+    "distribution_notice": "THIRD-PARTY-NOTICES.txt plus unchanged original per-file license headers and COPYING"
+  }
+}

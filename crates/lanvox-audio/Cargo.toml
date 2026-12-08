@@ -9,6 +9,11 @@ default = []
 # Bundled static libopus; CMake and the platform C/C++ toolchain are required.
 opus-voice = ["dep:opus", "dep:opusic-sys"]
 opus-game-audio = ["dep:opus", "dep:opusic-sys"]
+# Offline backend qualification only; native runtime remains unconnected.
+aec-speex = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "=1.13.0", optional = true }
 
 [dependencies]
 # No ASIO SDK or bindgen is required. Opus uses pre-generated native bindings.

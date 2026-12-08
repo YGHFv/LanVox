@@ -61,3 +61,17 @@ if ($goCache) {
         $env:GOCACHE = $previousGoCache
     }
 }
+
+# Android's generated application intermediates survive Cargo clean. Use its
+# own offline clean task, bounded to this checkout, without stopping daemons
+# belonging to other projects or touching downloaded SDKs/signing material.
+$androidOutput = Resolve-WorkspaceCache 'apps/desktop/src-tauri/gen/android/app/build'
+if ($androidOutput) {
+    $androidProject = Resolve-WorkspaceCache 'apps/desktop/src-tauri/gen/android'
+    $androidWrapperName = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'gradlew.bat' } else { 'gradlew' }
+    $androidWrapper = Resolve-WorkspaceCache "apps/desktop/src-tauri/gen/android/$androidWrapperName"
+    if (-not $androidWrapper) { throw 'Android output exists but the workspace Gradle wrapper is missing.' }
+    Write-Host "Cleaning generated Android application output: $androidOutput"
+    & $androidWrapper -p $androidProject --offline --no-daemon --max-workers=2 :app:clean
+    if ($LASTEXITCODE -ne 0) { throw 'Android application clean failed; generated output was retained.' }
+}

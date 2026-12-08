@@ -1,0 +1,5 @@
+# Preserve audited upstream bytes and the source-pin hashes across checkouts.
+* -text
+# These two unchanged upstream files contain an audited blank line at EOF.
+include/speex/speexdsp_config_types.h.in whitespace=-blank-at-eof
+libspeexdsp/os_support.h whitespace=-blank-at-eof

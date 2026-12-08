@@ -466,3 +466,17 @@ Core 非序列化绑定固定原 engine、room generation、实际 voice Arc 和
 日志为 `stage21-workspace-retry.log`、`stage21-workspace-clippy.log`、`stage21-core-first.log`、`stage21-tauri-final.log`、`stage21-tauri-clippy-final.log`、`stage21-owned-hud.log`、`stage21-frontend-{build,all}.log`、`stage21-{legacy,voice-only,game-only}.log`、`stage21-android-rust.log`。首次 workspace 固定18 tick采样的既有语音 RMS 用例失败，提取既有实际进度 helper：保持原0.04声学容差，要求至少8个新接收包及3个连续匹配 PCM 块，3秒超时，不改生产音频。首次 Tauri cast 解析与严格 lint 失败也保留原日志及最终重跑证据。
 
 源码范围20文件，包含旧桌面文档的禁用入口说明及架构中绝对游戏兼容/风险保证的修正；本地 ignored 归档 `.packaging/archives/20261209-native-readonly-hud/`。普通推送和精确 SHA CI 结果另行记录，不借用 Stage20 成功。实际 AEC、DeepFilterNet3、GPU 媒体、其它平台客户端及真实设备/网络/游戏矩阵仍未完成。
+
+## 2026-12-09 阶段 22A：真实软件回声后端离线门槛（本地门槛通过）
+
+引入15个逐 SHA-256／Git blob 核验的 SpeexDSP 1.2.1 上游文件、固定可选 cc 构建、项目 checked C shim、私有唯一 Rust owner 与真实 C 测试，合同与限制见 [ECHO-CANCELLATION.md](ECHO-CANCELLATION.md)。default features 仍为空；Rust adapter 仅在 test＋aec-speex 挂载，普通生产 processor／设备／UI 尚未接入 AEC。此切片是后端离线资格，最终输出参考、原采集上下文、worker 和真实设备配对仍未完成。
+
+首次真实 C 后端 **9 pass**；固定16秒 fixture 未改窗口或阈值，Mono ERLE **28.933 dB**、gain0.9998／corr0.9993；Stereo ERLE **10.058 dB**、gain1.0004／corr0.9230。Stereo 仅超过原10 dB门槛约0.058 dB，不能外推为广泛鲁棒性或真实声学效果。全特性 Audio **121 pass/3 ignored** 与 all-target strict Clippy通过；无特性 Audio **92 pass/3 ignored** 与 strict Clippy通过。定向9项已包含于121，不重复累计。日志 `stage22-a-backend-first.log`、`stage22-a-audio-all.log`、`stage22-a-clippy-first.log`、`stage22-a-audio-off.log`、`stage22-a-clippy-off.log`。
+
+feature-off 额外用同版 rustc 直接编译实际 build.rs，不带 feature cfg 或 --extern cc，再在子进程中将 CC/CXX/AR 置为不存在工具、使用新空 OUT_DIR实际运行：exit0、stdout/stderr为空、无生成文件；证据 `stage22-a-off-probe.log` 与 `stage22-a-off-probe/result.json`，避免仅凭缓存日志断言未编译C。未挂载的内部 feature-off adapter 草稿测试未执行、不计数。
+
+Android NDK 28.2.13676358 实际编译 feature-on 音频及 C 静态库，并将 create/process/destroy 三条 shim ABI 通过导出函数真实链接入 ARM64 cdylib；llvm-readelf确认AArch64、导出符号及每个LOAD段0x4000对齐。日志 `stage22-a-android-build.log`、`stage22-a-android-link.log`、`stage22-a-android-elf.log` 和 `stage22-a-android-link/result.json`。没有在手机执行；NDK保留上游unused-parameter/sign-compare编译警告，没有改vendor或假称C零警告。两种Rust严格lint均通过不等于C源码无警告。
+
+CI新增Windows可选后端全特性音频测试／严格Clippy门槛；本地actionlint、workspace fmt与diff检查通过。Stage21前端157项结果仍只属其源码版本，当前没有前端修改，未重复运行或冒充Stage22新增验收。上游OOM使用明确进程abort政策，未做OOM注入、sanitizer／fuzz或任意长期运行验证；同epoch内部reset和约248天counter继承边界保持记录。
+
+清理规则另纳入本项目Android `:app:clean --offline --no-daemon --max-workers=2`，先验证解析路径在本checkout且无重解析点，只清app生成输出，不操作其它项目daemon、SDK或签名。Stage21实际Gradle clean成功，额外清理307,721,413 bytes（约293.47 MiB）；此前Cargo清理14,884文件／约5.5 GiB，先前百余GiB清理不重复计入。本阶段归档与普通推送结果另行记录，不把全部文档路线图标为完成。

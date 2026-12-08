@@ -82,6 +82,11 @@ jobs:
           cargo test -p lanvox-core --no-default-features --locked -- --test-threads=1
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Qualify optional software echo backend
+        run: |
+          cargo test -p lanvox-audio --all-features --locked -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy -p lanvox-audio --all-targets --all-features --locked -- -D warnings
       - name: Test Tauri application
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
       - name: Lint Tauri application
