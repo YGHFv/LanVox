@@ -13,7 +13,7 @@ use bytes::Bytes;
 use lanvox_net::{AsyncDatagramSocket, NetError};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
 pub(crate) const UDP_MTU: usize = 1200;
@@ -27,6 +27,7 @@ struct Datagram {
 
 #[derive(Default)]
 struct Queues {
+    closed: bool,
     outgoing: VecDeque<Datagram>,
     incoming: VecDeque<Datagram>,
     read_waker: Option<Waker>,
@@ -36,6 +37,9 @@ struct Queues {
 
 impl Queues {
     fn check(&self) -> io::Result<()> {
+        if self.closed {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         match &self.error {
             Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
             None => Ok(()),
@@ -64,11 +68,34 @@ impl Queues {
     }
 }
 
+// Only the two pump futures own this guard, including before their first poll.
+// Quinn/held pollers can retain DatagramIo after shutdown without retaining the
+// backend. Publish the durable acknowledgment strictly after dropping our last
+// backend reference; requesting task cancellation is not that acknowledgment.
+struct PumpBackend {
+    socket: Option<Arc<dyn AsyncDatagramSocket>>,
+    released: watch::Sender<bool>,
+}
+
+impl PumpBackend {
+    fn socket(&self) -> &dyn AsyncDatagramSocket {
+        self.socket.as_deref().expect("live pump owns its backend")
+    }
+}
+
+impl Drop for PumpBackend {
+    fn drop(&mut self) {
+        drop(self.socket.take());
+        self.released.send_replace(true);
+    }
+}
+
 pub(crate) struct DatagramIo {
     local: SocketAddr,
     queues: Arc<Mutex<Queues>>,
     send_ready: Arc<Notify>,
     tasks: Vec<JoinHandle<()>>,
+    released: watch::Receiver<bool>,
 }
 
 impl fmt::Debug for DatagramIo {
@@ -84,18 +111,26 @@ impl DatagramIo {
         let local = socket.local_addr().map_err(net_io)?;
         let queues = Arc::new(Mutex::new(Queues::default()));
         let send_ready = Arc::new(Notify::new());
+        let (released_tx, released) = watch::channel(false);
+        let backend = Arc::new(PumpBackend {
+            socket: Some(socket),
+            released: released_tx,
+        });
         let recv_task = {
-            let socket = socket.clone();
+            let backend = backend.clone();
             let queues = queues.clone();
             tokio::spawn(async move {
                 // Oversized input must not be truncated into a valid QUIC packet.
                 let mut buf = vec![0u8; 65536];
                 let mut burst = 0;
                 loop {
-                    match socket.recv_from(&mut buf).await {
+                    match backend.socket().recv_from(&mut buf).await {
                         Ok((n, address)) if n <= UDP_MTU => {
                             {
                                 let mut queues = queues.lock().unwrap();
+                                if queues.closed {
+                                    return;
+                                }
                                 if queues.incoming.len() < CAPACITY {
                                     queues.incoming.push_back(Datagram {
                                         data: Bytes::copy_from_slice(&buf[..n]),
@@ -142,6 +177,9 @@ impl DatagramIo {
                     loop {
                         let packet = {
                             let mut queues = queues.lock().unwrap();
+                            if queues.closed {
+                                return;
+                            }
                             let packet = queues.outgoing.pop_front();
                             if packet.is_some() {
                                 queues.wake_writers();
@@ -151,7 +189,7 @@ impl DatagramIo {
                         let Some(packet) = packet else {
                             break;
                         };
-                        match socket.send_to(&packet.data, packet.address).await {
+                        match backend.socket().send_to(&packet.data, packet.address).await {
                             Ok(n) if n == packet.data.len() => {
                                 burst += 1;
                                 if burst == 16 {
@@ -192,15 +230,39 @@ impl DatagramIo {
             queues,
             send_ready,
             tasks: vec![recv_task, send_task],
+            released,
         }))
+    }
+
+    pub(crate) fn close(&self) {
+        {
+            let mut queues = self.queues.lock().unwrap();
+            if !queues.closed {
+                queues.closed = true;
+                queues.outgoing.clear();
+                queues.incoming.clear();
+                queues.fail(io::ErrorKind::NotConnected.into());
+            }
+        }
+        // Never hold a queue/poller lock while canceling or awaiting workers.
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.close();
+        let mut released = self.released.clone();
+        released
+            .wait_for(|released| *released)
+            .await
+            .expect("pump guard publishes release before dropping its sender");
     }
 }
 
 impl Drop for DatagramIo {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+        self.close();
     }
 }
 
@@ -505,11 +567,179 @@ mod tests {
         assert_eq!(&incoming[..meta[0].len], b"reply");
         drop(first);
         drop(second);
+        let mut released = io.released.clone();
         drop(io);
-        tokio::task::yield_now().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            released.wait_for(|released| *released),
+        )
+        .await
+        .expect("Drop cancels the pumps within the test deadline")
+        .expect("pump guard acknowledges actual backend release");
         assert!(
             weak.upgrade().is_none(),
             "dropping I/O cancels both pumps and releases the backend"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_first_pump_poll_wakes_waiters_and_releases_held_io() {
+        let backend = Arc::new(
+            StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+        );
+        let addr = backend.local_addr().unwrap();
+        let weak = Arc::downgrade(&backend);
+        let io = DatagramIo::new(backend).unwrap();
+        let transmit = Transmit {
+            destination: addr,
+            ecn: None,
+            contents: b"queued",
+            segment_size: None,
+            src_ip: None,
+        };
+        // This current-thread test has not yielded since spawning the pumps.
+        // Both guards must already be captured even if neither future is polled.
+        for _ in 0..CAPACITY {
+            io.try_send(&transmit).unwrap();
+        }
+        let writes = Arc::new(WakeCount::default());
+        let reads = Arc::new(WakeCount::default());
+        let write_waker = Waker::from(writes.clone());
+        let read_waker = Waker::from(reads.clone());
+        let mut write_cx = Context::from_waker(&write_waker);
+        let mut read_cx = Context::from_waker(&read_waker);
+        let mut poller = io.clone().create_io_poller();
+        assert!(poller.as_mut().poll_writable(&mut write_cx).is_pending());
+        let mut buffer = [0; 32];
+        let mut buffers = [IoSliceMut::new(&mut buffer)];
+        let mut metas = [RecvMeta::default()];
+        assert!(io
+            .poll_recv(&mut read_cx, &mut buffers, &mut metas)
+            .is_pending());
+        io.close();
+        io.close();
+        assert_eq!(writes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(reads.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            io.try_send(&transmit).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(matches!(
+            poller.as_mut().poll_writable(&mut write_cx),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::NotConnected
+        ));
+        assert!(matches!(
+            io.poll_recv(&mut read_cx, &mut buffers, &mut metas),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::NotConnected
+        ));
+        assert!(io.queues.lock().unwrap().outgoing.is_empty());
+        assert!(weak.upgrade().is_some(), "abort is not actual release yet");
+        tokio::time::timeout(std::time::Duration::from_secs(2), io.shutdown())
+            .await
+            .expect("unpolled futures still drop their captured backend guards");
+        assert!(weak.upgrade().is_none());
+        // Retaining both DatagramIo and its poller must not retain the backend.
+        let _rebound = StdUdpDatagramSocket::bind(addr).await.unwrap();
+        io.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn canceled_shutdown_still_drops_pending_backend_and_can_be_reawaited() {
+        struct PendingBackend {
+            inner: StdUdpDatagramSocket,
+            entered: Arc<AtomicUsize>,
+            started: Arc<Notify>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for PendingBackend {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for PendingBackend {
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                self.inner.local_addr()
+            }
+            async fn send_to(&self, _: &[u8], _: SocketAddr) -> Result<usize, NetError> {
+                self.entered.fetch_add(1, Ordering::Relaxed);
+                self.started.notify_one();
+                std::future::pending().await
+            }
+            async fn recv_from(&self, _: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+                self.entered.fetch_add(1, Ordering::Relaxed);
+                self.started.notify_one();
+                std::future::pending().await
+            }
+        }
+        let entered = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let backend = Arc::new(PendingBackend {
+            inner: StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+            entered: entered.clone(),
+            started: started.clone(),
+            drops: drops.clone(),
+        });
+        let addr = backend.local_addr().unwrap();
+        let weak = Arc::downgrade(&backend);
+        let io = DatagramIo::new(backend).unwrap();
+        io.try_send(&Transmit {
+            destination: addr,
+            ecn: None,
+            contents: b"inflight",
+            segment_size: None,
+            src_ip: None,
+        })
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while entered.load(Ordering::Relaxed) != 2 {
+                started.notified().await;
+            }
+        })
+        .await
+        .expect("both pumps entered actual pending backend I/O");
+        let mut shutdown = Box::pin(io.shutdown());
+        let waker = Waker::from(Arc::new(WakeCount::default()));
+        let mut cx = Context::from_waker(&waker);
+        assert!(std::future::Future::poll(shutdown.as_mut(), &mut cx).is_pending());
+        drop(shutdown);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        // The canceled waiter did not own the acknowledgment or undo abort.
+        tokio::time::timeout(std::time::Duration::from_secs(2), io.shutdown())
+            .await
+            .expect("a repeat shutdown waits for the same actual release");
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(weak.upgrade().is_none());
+        let _rebound = StdUdpDatagramSocket::bind(addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_transport_ownership_but_not_callers_socket_reference() {
+        let backend = Arc::new(
+            StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+        );
+        let addr = backend.local_addr().unwrap();
+        let weak = Arc::downgrade(&backend);
+        let io = DatagramIo::new(backend.clone()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), io.shutdown())
+            .await
+            .unwrap();
+        assert_eq!(
+            Arc::strong_count(&backend),
+            1,
+            "only the caller owns it now"
+        );
+        assert!(weak.upgrade().is_some());
+        drop(backend);
+        assert!(weak.upgrade().is_none());
+        let _rebound = StdUdpDatagramSocket::bind(addr).await.unwrap();
     }
 }

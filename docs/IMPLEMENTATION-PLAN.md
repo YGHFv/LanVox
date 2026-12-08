@@ -270,11 +270,57 @@ main 推送和 main 上手动运行新增 Windows NSIS/MSI、Android ARM64 APK/A
 
 后续仍需单独实施接收端 Opus FEC、Windows 全局 PTT、AEC/真实 DeepFilterNet3、硬件媒体、SuperNode/SFU、Android 屏幕共享/helper 及真实双设备和跨运营商验收；不能把本阶段编译或回环测试写成这些能力已完成。
 
+## 阶段 13：按连接协商的 Opus 丢包恢复
+
+Hello 新增可选 `opus_voice_fec_v1`，必须同时协商 Opus；能力绑定到已认证连接，不能由迟到消息或替换连接继承。发送端启用 libopus in-band FEC，使用固定 10% 丢包提示；这不是实测链路丢包率。接收端仅尝试用已入队的下一包恢复缺失的前一帧，下一包继续保留用于正常解码，不额外等待网络到包。每个入队包保存当时的 FEC 资格及连接来源，旧包不能因后续协商而获得恢复资格。
+
+libopus 的 `decode_fec=true` 在没有冗余时可能返回成功的 PLC，因此先通过官方 `opus_packet_has_lbrr` 检查真实冗余；没有 LBRR 时只执行一次 PLC。界面和 telemetry 分别统计 `fec_recovered` 与 `jitter.concealed`，不把 PLC 当作 FEC 成功。真实编解码测试覆盖有冗余恢复、无冗余回退、下一包正常解码及来源隔离。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 根工作区 | 完整 399 项通过、2 项忽略：audio 52、core 100、net 66、proto 12、server 23、HTTP 35、transport 20、video 91；各项原始计数见 `stage14-workspace.log` |
+| 无 Opus 兼容路径 | audio 41、core 97 项通过；`stage13-audio-legacy-final.log`、`stage13-core-legacy-final.log` |
+| 原生与静态 | Tauri 57 项及两个 Rust 工作区严格 all-targets Clippy 通过；`stage14-tauri-final.log`、`stage14-clippy-workspace.log`、`stage14-clippy-tauri.log` |
+
+集中审查修复“原生返回成功等于含冗余”的误判。已有 QUIC talkspurt 恢复测试改为在原有有界时限内等待真实播放进展，仍要求实际 RMS 变化；无 Opus 测试按构建能力验证协商结果。以上均为本地门槛，真实弱网、双设备听感、延迟及资源成本仍待验收。
+
+最终复审另将合法无 LBRR 明确区分为 `NoRedundancy`：只记录一次 concealment，不增加 `decode_errors`；真正的报文或原生解码错误仍增加错误计数。原有真实无冗余回归保留逐样本 PLC 一致性，并确认后续正常包解码后的错误计数仍为零。
+
+## 阶段 14：Docker 组网部署与安全自动登录
+
+服务器模式新增默认关闭的“记住账号密码并自动登录”。Windows Credential Manager 与 Android Keystore 兼容原 token-only schema 1，选择记忆时写入 schema 2；密码保持原值，普通缓存及配置导出不保存账号密码或 token。启动先验证有效 token，过期或 401 后执行 `login → /me → 更新系统凭据`。运行中 401 先同步撤销旧账户和事件流，再尝试恢复；自动尝试至少间隔 60 秒，失败后不循环，不重放业务 POST。退出、切服及迟到结果均受会话代数约束。精确限制与 Android 旧密文的实机验收边界见 [SECURE-CACHE.md](SECURE-CACHE.md)。
+
+Docker 增加独立 IPv6 UDP 发布 overlay，以及固定官方镜像摘要的 EasyTier 2.0.3 no-TUN sidecar。两条数据面保持独立：Docker 房间使用 LVSF v2 认证 packet relay，EasyTier 房间可使用显式配置的 bootstrap URI；当前没有两者之间的自动回退。EasyTier 使用非 root、只读根、无额外 capability、独立 cluster secret 文件及真实 RPC 健康检查。上游会输出完整启动配置，包装器校验 secret 后抑制 core 输出并保留退出码。部署、权限预检与日志取舍见 [DOCKER-EASYTIER.md](DOCKER-EASYTIER.md)。
+
+新增生产协议验证器 `relay_smoke`：通过 HTTP 注册合成账户、预置房间，建立两个真实认证 UDP 成员，验证双向 payload 和路由，最后离开、删除房间及注销。服务端没有删除账户 API，因此合成账户会保留。CI 将该验证器用于实际 Docker 容器，并增加固定 EasyTier 镜像的启动和 RPC 门槛；这部分容器结果须以新提交的 Actions 为准。本机生产进程的 IPv4 与 IPv6 两轮均已通过，不能据此声称容器或跨运营商验收完成。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 前端 | TypeScript/Vite 生产构建及完整 Playwright 92 项通过，2 workers；`stage14-frontend-final.log`。覆盖有效／过期／被拒 token、密码拒绝、网络失败、迟到 load/login/me/save、退出及切服、60 秒自动登录间隔与公开缓存脱敏 |
+| Android | ARM64 Rust check、`:app:compileArm64DebugKotlin` 通过；`stage14-android-rust-final.log`、`stage14-android-kotlin.log`。未安装或操作手机 |
+| 生产中继 | IPv4 与 IPv6 本机生产进程均通过实际 HTTP 预置及两个认证 UDP 成员双向路由；`stage14-relay-AF_INET.log`、`stage14-relay-AF_INET6.log` |
+| 配置与脚本 | 官方 Compose 5.8.1 解析 IPv6 和 LVSF+EasyTier 合并配置通过；两个工作流 actionlint、两工作区 fmt、release contract、Android 准备脚本 4 项及 diff-check 通过；`stage14-compose-*.json`、`stage14-actionlint.log`、`stage14-fmt-*.log` |
+| EasyTier 包装器 | 12 项合成文件／退出码／输出抑制检查通过；`easytier-wrapper/results.json`。本机无 Docker Engine，未据此记录容器成功 |
+
+首次前端全量为 91 通过、1 超时：401 处理会主动取消响应体，而 Edge 拦截响应的 `Response.finished()` 不能提供完成屏障。用例改为观察真实 fetch 返回 401 及生产 AbortController 的取消信号，保留旧凭据不能重新登录或保存的全部断言，随后全量 92 项通过。Android 初次命令缺少 NDK 编译器路径，使用进程内显式 NDK 工具变量后重新检查通过；失败日志保留。
+
+Windows、Android、Docker 下载继续由 main 的 CI artifacts 提供，Android 沿用用户原有四项签名 secrets。仅推送源码，不创建标签或发布 Release。公网可达、强制经 EasyTier 转发、真实 IPv6 Docker、Windows↔Android、Keystore 升级及后台生命周期仍需对应环境证据。
+
+## 本轮收口：Windows 停止后的端口释放与用户停止要求
+
+核查 Stage12 提交 `24a4aad` 对应的 Actions [48003305351](https://github.com/YGHFv/LanVox/actions/runs/48003305351)：Android 与 Docker 构建和 artifacts 成功；Windows 在真实 QUIC 语音测试中，Bob 停止后立即重绑 UDP 端口报 Windows 10048，因而没有生成该 SHA 的 Windows 包。`wait_idle` 仅等待 Quinn 连接清空，丢弃 endpoint 后一次 yield 不能证明后台 driver 和两个 datagram pump 已释放 socket。
+
+现增加同步 `close_io` 和等待实际释放确认的 `shutdown_io`。两个 pump 在 spawn 前共同持有 backend guard，最后一个 guard 先丢弃实际 backend 引用，再发布持久 watch 确认；保留 endpoint 或旧 connector 不再保留 transport 的 socket 引用。`VoiceSession::stop` 等待实际确认，并保留未完成的 join handle 与 endpoint，使取消后的再次停止仍可继续等待。原立即重绑断言保留，新增保留双 connector 的真实 QUIC、首次 poll 前关闭、pending I/O 取消／重等及调用方额外 socket 引用边界回归。调用方自行持有的额外引用仍由调用方释放。
+
+最终集中门槛：根工作区 **404 项通过、2 项忽略**（core 102、transport 23，其余计数同前）；无 Opus audio 41／core 99；Tauri 57；两个工作区严格 all-targets Clippy；Android ARM64 Rust check；两个 fmt 与工作流 actionlint 均通过。对应日志为 `stage14-workspace-closeout.log`、`stage14-audio-{opus,legacy}-closeout.log`、`stage14-core-legacy-closeout.log`、`stage14-tauri-closeout.log`、`stage14-clippy-*-closeout.log`、`stage14-android-rust-closeout.log`。前端与 Kotlin 在最后两项原生修正中未变，保留上文 92 项生产前端及 Kotlin 编译通过证据。源码、完整补丁、SHA-256 清单、复审与成功／失败日志本地归档至 `.packaging/archives/20261208-fec-relay-login-closeout/`，仅提交源码、测试和文档。
+
+用户要求完成当前修复后停止所有任务和保活；因此本轮不启动全局 PTT 或其他后续阶段，删除既有恢复心跳，停止全部子任务。本次源码提交使用 `[skip ci]`，避免推送后再触发自动构建；该新提交的 Windows／Android／Docker 远端构建均保留未验收状态，不能沿用旧 SHA 的结果。后续完整文档路线图仍未完成，等待用户明确恢复。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。
-4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。
+4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器，PTT 仍限窗口内。AEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 继续分段实施，未实现开关保持待接入。
 5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
 6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移，阶段 10 已移除 SSE URL token；继续完善原生网络凭据所有权及 HTTP 资源边界，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。

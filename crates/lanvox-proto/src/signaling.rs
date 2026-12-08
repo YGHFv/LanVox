@@ -51,9 +51,13 @@ pub enum SignalingMessage {
         protocol_version: u8,
         #[serde(default, skip_serializing_if = "is_false")]
         member_state_v2: bool,
-        /// Supports the bounded mono/48 kHz/20 ms Opus profile; no FEC or DTX.
+        /// Supports the bounded mono/48 kHz/20 ms Opus profile; FEC is separate.
         #[serde(default, skip_serializing_if = "is_false")]
         opus_voice_v1: bool,
+        /// Advertises that this sender is configured to emit Opus in-band FEC.
+        /// This capability is valid only when `opus_voice_v1` is also true.
+        #[serde(default, skip_serializing_if = "is_false")]
+        opus_voice_fec_v1: bool,
     },
     MemberStateUpdate(PeerMemberState),
     /// Authenticated member-state envelope. Send only after this connection's
@@ -121,6 +125,7 @@ mod tests {
             protocol_version: 1,
             member_state_v2: true,
             opus_voice_v1: true,
+            opus_voice_fec_v1: true,
         };
         let decoded: LegacySignalingMessage =
             ciborium::from_reader(encode(&hello).as_slice()).unwrap();
@@ -132,19 +137,28 @@ mod tests {
             protocol_version: 1,
             member_state_v2: false,
             opus_voice_v1: false,
+            opus_voice_fec_v1: false,
         };
         let decoded: SignalingMessage = ciborium::from_reader(encode(&legacy).as_slice()).unwrap();
         assert_eq!(decoded, without_capability);
         assert_eq!(encode(&without_capability), encode(&legacy));
 
         // Each capability is independent and survives a real wire round trip.
-        for (member_state_v2, opus_voice_v1) in [(false, true), (true, false), (true, true)] {
+        for (member_state_v2, opus_voice_v1, opus_voice_fec_v1) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            assert!(!opus_voice_fec_v1 || opus_voice_v1);
             let hello = SignalingMessage::Hello {
                 peer_id: "peer".into(),
                 display_name: "member".into(),
                 protocol_version: 1,
                 member_state_v2,
                 opus_voice_v1,
+                opus_voice_fec_v1,
             };
             let decoded: SignalingMessage =
                 ciborium::from_reader(encode(&hello).as_slice()).unwrap();

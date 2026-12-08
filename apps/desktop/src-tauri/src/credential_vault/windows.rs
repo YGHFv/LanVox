@@ -118,14 +118,18 @@ mod tests {
         ));
         assert!(read(&slot.0).unwrap().is_none());
         let mut record = StoredDockerCredential {
-            schema: 1,
+            schema: 2,
             server_url: "https://[2001:db8::1]:8443/api".into(),
             token: "synthetic-verification-bearer".into(),
             expires_at: 4_102_444_800_000,
+            username: Some("verification-user".into()),
+            password: Some("verification-password".into()),
         };
         write(&slot.0, &record).unwrap();
         let restored = read(&slot.0).unwrap().unwrap();
         assert!(restored.token == record.token && restored.server_url == record.server_url);
+        assert!(restored.schema == 2);
+        assert!(restored.username == record.username && restored.password == record.password);
         record.token = "synthetic-replacement".into();
         write(&slot.0, &record).unwrap();
         assert!(read(&slot.0).unwrap().unwrap().token == record.token);

@@ -1,5 +1,8 @@
 # Opt-in overlay: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.relay.yml up -d --build
-# LANVOX_RELAY_V2_ENDPOINT must be the publicly reachable host:published-UDP-port.
+# Starts the integrated authenticated LVSF v2 listener in lanvox-server and publishes
+# UDP only. LANVOX_RELAY_V2_ENDPOINT must be the client-reachable host:published-port;
+# open that UDP port in the host/cloud firewall as well. HTTP /healthz remains a
+# control-plane check and does not validate public UDP reachability.
 services:
   lanvox-node:
     ports:

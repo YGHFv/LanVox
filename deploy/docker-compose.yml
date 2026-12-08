@@ -1,5 +1,7 @@
 # Run from the repository root: docker compose -f deploy/docker-compose.yml up -d --build
-# This service is the HTTP control plane only. Run EasyTier relays and SFUs separately.
+# Base profile: HTTP control plane only. Add docker-compose.relay.yml to start the
+# integrated authenticated LVSF v2 UDP relay. This image does not run EasyTier overlay
+# nodes or the legacy v1 SFU; those are separate services when explicitly needed.
 # Put TLS at a reverse proxy; disable proxy buffering for /api/v1/events (SSE).
 services:
   lanvox-node:
@@ -17,8 +19,9 @@ services:
       LANVOX_DATA_DIR: "/var/lib/lanvox"
       # Public HTTP(S) API URL advertised to clients, including a custom published port.
       LANVOX_SERVER_URL: "${LANVOX_SERVER_URL:-http://localhost:19443}"
-      # Empty endpoints disable assistance. These settings advertise external services;
-      # they do not start a relay, Headscale, or a media forwarder inside this image.
+      # These endpoints advertise external services; they do not start EasyTier,
+      # Headscale, or the legacy v1 media forwarder inside this image. Docker rooms
+      # use the separate authenticated v2 listener in docker-compose.relay.yml.
       LANVOX_ASSIST_EASYTIER_RELAY: "${LANVOX_ASSIST_EASYTIER_RELAY:-}"
       LANVOX_ASSIST_TAILSCALE_CONTROL_URL: "${LANVOX_ASSIST_TAILSCALE_CONTROL_URL:-}"
       LANVOX_SFU_ENDPOINT: "${LANVOX_SFU_ENDPOINT:-}"
@@ -32,7 +35,8 @@ services:
     volumes:
       - ./data:/var/lib/lanvox
     healthcheck:
-      # Executes GET /healthz over loopback using LANVOX_BIND_ADDR's port.
+      # Checks only the HTTP control plane over loopback. It does not probe the
+      # UDP relay endpoint or prove that a client can reach it through the firewall.
       test: ["CMD", "/usr/local/bin/lanvox-server", "healthcheck"]
       interval: 30s
       timeout: 5s

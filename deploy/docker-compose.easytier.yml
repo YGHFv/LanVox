@@ -1,0 +1,65 @@
+# Optional private EasyTier bootstrap/relay for EasyTier-mode rooms.
+# See ../docs/DOCKER-EASYTIER.md before publishing it to the Internet.
+# It can run standalone, or alongside docker-compose.yml (and the LVSF v2 overlay).
+services:
+  lanvox-easytier:
+    # Official v2.0.3 multi-platform index (linux/amd64 and linux/arm64).
+    image: easytier/easytier:v2.0.3@sha256:6896cf43c9028bd9358cd198b1f9bf31b9492b9353b97fb5b777ce86eb2fc8c5
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    entrypoint: ["/bin/sh", "/opt/lanvox/easytier-start.sh"]
+    volumes:
+      - type: bind
+        source: ./easytier-start.sh
+        target: /opt/lanvox/easytier-start.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - source: easytier_cluster_secret
+        target: easytier_cluster_secret
+    command:
+      - --no-tun
+      # This separate identity is not a LanVox room. The wrapper injects its
+      # independent cluster secret from /run/secrets, never a room credential.
+      # Omitting --ipv4/--dhcp leaves this node without a virtual host interface.
+      - --network-name
+      - lanvox-bootstrap
+      - --hostname
+      - lanvox-bootstrap
+      - --listeners
+      - tcp://0.0.0.0:11010
+      - udp://0.0.0.0:11010
+      - tcp://[::]:11010
+      - --ipv6-listener
+      - udp://[::]:11010
+      - --rpc-portal
+      - 127.0.0.1:15888
+      - --relay-network-whitelist
+      - "${LANVOX_EASYTIER_NETWORK_WHITELIST:-lanvox-*}"
+    ports:
+      - "${LANVOX_EASYTIER_PORT:-11010}:11010/tcp"
+      - "${LANVOX_EASYTIER_PORT:-11010}:11010/udp"
+    healthcheck:
+      # Queries the real local RPC service, not --version or a process-name check.
+      # It does not prove public TCP/UDP reachability or remote media delivery.
+      test: ["CMD", "easytier-cli", "--rpc-portal", "127.0.0.1:15888", "node"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+secrets:
+  easytier_cluster_secret:
+    file: "${LANVOX_EASYTIER_CLUSTER_SECRET_FILE:?Set the path to a local 32-512 byte printable ASCII cluster secret file}"

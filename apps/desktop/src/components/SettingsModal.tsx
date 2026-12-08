@@ -45,7 +45,7 @@ function SwitchRow({
         <strong>{label}</strong>
         <small>{hint}</small>
       </span>
-      <input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+      <input type="checkbox" role="switch" aria-label={label} checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span className="switch-ui" aria-hidden="true" />
     </label>
   );
@@ -455,6 +455,7 @@ function DockerTab() {
   const [serverUrl, setServerUrl] = usePreference("serverUrlDraft");
   const [username, setUsername] = usePreference("serverUsername");
   const [password, setPassword] = useState("");
+  const [rememberCredentials, setRememberCredentials] = useState(false);
   const [validation, setValidation] = useState("");
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -467,10 +468,14 @@ function DockerTab() {
     const ok = await connectDockerServer({
       serverUrl: serverUrl.trim(),
       username: username.trim(),
-      password: password.trim(),
+      password,
       mode: authMode,
+      rememberCredentials: authMode === "login" && rememberCredentials && isTauri,
     });
-    if (ok) setPassword("");
+    if (ok) {
+      setPassword("");
+      setRememberCredentials(false);
+    }
   }
 
   return (
@@ -522,7 +527,7 @@ function DockerTab() {
               <button
                 type="button"
                 className={authMode === "register" ? "is-active" : ""}
-                onClick={() => setAuthMode("register")}
+                onClick={() => { setAuthMode("register"); setRememberCredentials(false); }}
               >
                 注册
               </button>
@@ -547,6 +552,15 @@ function DockerTab() {
               <span>密码</span>
               <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             </label>
+            {authMode === "login" && (
+              <SwitchRow
+                label="记住账号密码并自动登录"
+                hint={isTauri ? "未勾选仍安全保存会话令牌；勾选后可在凭据过期或服务重启后自动重新登录。" : "浏览器环境仅保留本次会话，不能安全保存账号密码。"}
+                checked={rememberCredentials}
+                disabled={!isTauri}
+                onChange={setRememberCredentials}
+              />
+            )}
             {validation && <p className="field-error">{validation}</p>}
             <div>
               <button type="submit" className="btn btn-primary btn-sm" disabled={dockerBusy}>

@@ -43,6 +43,8 @@ export interface DockerServerConnectOptions {
   username: string;
   password: string;
   mode: "login" | "register";
+  /** Opt in to storing login credentials in the native system vault. */
+  rememberCredentials?: boolean;
   displayName?: string;
 }
 
@@ -195,6 +197,8 @@ export interface JitterStatsTelemetry {
 
 export interface PeerAudioTelemetry {
   jitter: JitterStatsTelemetry;
+  /** Successful native in-band FEC decodes; independent of jitter PLC concealment. */
+  fec_recovered: number;
   loss_ratio: number;
   volume_percent: number;
   decode_errors: number;
@@ -475,6 +479,25 @@ export function emptyAudioTelemetry(): AudioTelemetry {
     running: false,
     last_device_error: null,
   };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Normalize the additive recovery counter for old backends without inferring
+ * codec capability. Older DTOs report zero recovered frames. */
+export function normalizeAudioTelemetry(value: unknown): AudioTelemetry {
+  const raw = isRecord(value) ? value : {};
+  const rawPeers = isRecord(raw.peers) ? raw.peers : {};
+  const peers: Record<string, PeerAudioTelemetry> = {};
+  for (const [peerId, candidate] of Object.entries(rawPeers)) {
+    if (!isRecord(candidate)) continue;
+    const count = candidate.fec_recovered;
+    const fecRecovered = typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : 0;
+    peers[peerId] = { ...candidate, fec_recovered: fecRecovered } as PeerAudioTelemetry;
+  }
+  return { ...emptyAudioTelemetry(), ...raw, peers } as AudioTelemetry;
 }
 
 export function emptyIpv6Capabilities(): Ipv6Capabilities {
@@ -1109,7 +1132,7 @@ export const lanvoxApi = {
 
   async getAudioTelemetry(): Promise<AudioTelemetry> {
     if (!isTauri) return emptyAudioTelemetry();
-    return invoke<AudioTelemetry>("get_audio_telemetry", {});
+    return normalizeAudioTelemetry(await invoke<unknown>("get_audio_telemetry", {}));
   },
 
   async setAudioDspOptions(agcEnabled: boolean, dtxEnabled: boolean): Promise<void> {

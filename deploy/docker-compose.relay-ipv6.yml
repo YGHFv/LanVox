@@ -1,0 +1,21 @@
+# Opt-in IPv6-published LVSF v2 UDP overlay. HTTP retains the base listener.
+# Use with the base file, not the IPv4 relay overlay. Requires an IPv6-capable
+# Docker Engine and an unused /64 for its bridge.
+services:
+  lanvox-node:
+    ports:
+      - "${LANVOX_HTTP_PORT:-19443}:19443/tcp"
+      - "[::]:${LANVOX_RELAY_PORT:-5001}:5001/udp"
+    environment:
+      LANVOX_RELAY_V2_BIND: "[::]:5001"
+      LANVOX_RELAY_V2_ENDPOINT: "${LANVOX_RELAY_V2_ENDPOINT:?Set the public IPv6 relay [address]:port}"
+    networks:
+      - lanvox-ipv6
+
+networks:
+  lanvox-ipv6:
+    driver: bridge
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: "${LANVOX_DOCKER_IPV6_SUBNET:?Set an unused IPv6 /64 for the Docker bridge}"

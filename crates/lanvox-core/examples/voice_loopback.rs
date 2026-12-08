@@ -254,6 +254,7 @@ async fn main() -> Result<()> {
                 protocol_version: 1,
                 member_state_v2: false,
                 opus_voice_v1: false,
+                opus_voice_fec_v1: false,
             })
             .await?;
             tokio::time::timeout(Duration::from_secs(3), async {

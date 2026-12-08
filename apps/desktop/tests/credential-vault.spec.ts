@@ -1,9 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 import { emptySnapshot, emptyAudioTelemetry, emptyVideoTelemetry, emptyIpv6Capabilities, emptyIpv6AssistStatus } from "../src/lib/lanvoxApi";
-import type { StoredDockerCredential } from "../src/lib/credentialCache";
+import { validDockerCredential, type StoredDockerCredential } from "../src/lib/credentialCache";
 
 const credential = (token = "old-native-token", serverUrl = "https://vault.example"): StoredDockerCredential => ({
   schema: 1, serverUrl, token, expiresAt: Date.now() + 3_600_000,
+});
+const rememberedCredential = (expiresAt = Date.now() + 3_600_000): StoredDockerCredential => ({
+  ...credential(), schema: 2, username: "alice", password: "remembered-login-value", expiresAt,
 });
 const account = (username = "alice") => ({ userId: username, username, displayName: username, role: "owner", loggedInAt: 1 });
 const privateRoom = { roomId: "private-room", roomName: "私有旧房", mode: "easytier", hostName: "alice", maxMembers: 8,
@@ -11,13 +14,36 @@ const privateRoom = { roomId: "private-room", roomName: "私有旧房", mode: "e
 const session = (username = "alice") => ({ account: account(username), token: `login-${username}-token`, expiresAt: Date.now() + 3_600_000,
   assistEasyTierRelay: "", assistTailscaleControlUrl: "", sfuEndpoint: "", lobbyRooms: [privateRoom], simulated: false });
 
-async function fixture(page: Page, options: { slot?: StoredDockerCredential | null; legacy?: boolean; native?: boolean; corrupt?: boolean; failSave?: boolean; failDelete?: boolean; denyCleanup?: boolean; failLogin?: boolean; failRooms?: boolean; profileDraft?: string; hold?: string } = {}) {
+async function fixture(page: Page, options: { slot?: StoredDockerCredential | null; legacy?: boolean; native?: boolean; corrupt?: boolean; failSave?: boolean; failDelete?: boolean; denyCleanup?: boolean; failLogin?: boolean; loginStatus?: number; rejectOldToken?: boolean; observeMeAbort?: boolean; failRooms?: boolean; profileDraft?: string; hold?: string } = {}) {
   const nativeCalls: string[] = [];
   const httpCalls: string[] = [];
   const meAuthorization: (string | undefined)[] = [];
+  const loginBodies: { username: string; password: string }[] = [];
+  let rejectedBearer: string | null = null;
   let slot = options.slot ?? null;
   let release: (() => void) | undefined;
   const pending = options.hold ? new Promise<void>(resolve => { release = resolve; }) : Promise.resolve();
+  if (options.observeMeAbort) await page.addInitScript(() => {
+    const fetch = window.fetch.bind(window);
+    const observed = { fetchSettled: false, status: 0, abortedAfter401: false };
+    Object.assign(window, { __fixtureMeFetch: observed });
+    window.fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      const url = input instanceof Request ? input.url : String(input);
+      if (new URL(url, location.href).pathname === "/api/v1/auth/me") {
+        observed.fetchSettled = true;
+        observed.status = response.status;
+        // Observe the real dockerFetch controller, without consuming or
+        // replacing the response body or changing request cancellation.
+        if (response.status === 401) {
+          const signal = init?.signal ?? (input instanceof Request ? input.signal : null);
+          signal?.addEventListener("abort", () => { observed.abortedAfter401 = true; }, { once: true });
+          if (signal?.aborted) observed.abortedAfter401 = true;
+        }
+      }
+      return response;
+    };
+  });
   await page.exposeFunction("__fixtureVault", async (command: string, args: { credential?: StoredDockerCredential }) => {
     nativeCalls.push(command);
     const read = slot && { ...slot };
@@ -40,9 +66,14 @@ async function fixture(page: Page, options: { slot?: StoredDockerCredential | nu
     httpCalls.push(path);
     if (path.endsWith("/auth/me")) meAuthorization.push(route.request().headers()["authorization"]);
     if (path === options.hold) await pending;
-    if (path.endsWith("/auth/login")) {
-      const body = route.request().postDataJSON() as { username: string };
-      await route.fulfill(options.failLogin ? { status: 503, json: { message: "fixture login unavailable" } } : { json: session(body.username) });
+    if (rejectedBearer && route.request().headers()["authorization"] === `Bearer ${rejectedBearer}` && ["/api/v1/rooms", "/api/v1/events"].includes(path)) {
+      await route.fulfill({ status: 401, json: { message: "server session restarted" } });
+    } else if (path.endsWith("/auth/login") || path.endsWith("/auth/register")) {
+      const body = route.request().postDataJSON() as { username: string; password: string };
+      loginBodies.push(body);
+      await route.fulfill(options.failLogin ? { status: options.loginStatus ?? 503, json: { message: "fixture login unavailable" } } : { json: session(body.username) });
+    } else if (path.endsWith("/auth/me") && options.rejectOldToken && route.request().headers()["authorization"] === `Bearer ${credential().token}`) {
+      await route.fulfill({ status: 401, json: { message: "expired bearer" } });
     } else if (path.endsWith("/auth/me") || path.endsWith("/auth/profile")) {
       await route.fulfill({ json: session() });
     } else if (path === "/api/v1/rooms") {
@@ -100,19 +131,26 @@ async function fixture(page: Page, options: { slot?: StoredDockerCredential | nu
   await page.goto("/");
   await page.locator(".server-status-row").click();
   const dialog = page.getByRole("dialog");
-  return { dialog, nativeCalls, httpCalls, meAuthorization, release: () => release?.(), slot: () => slot };
+  return { dialog, nativeCalls, httpCalls, meAuthorization, loginBodies, release: () => release?.(), slot: () => slot,
+    expireBearer: () => { rejectedBearer = slot?.token ?? null; } };
 }
-async function login(page: Page, username = "bob", serverUrl = "https://vault.example") {
+async function login(page: Page, username = "bob", serverUrl = "https://vault.example", remember = false, password = "test-login-value") {
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("服务器地址", { exact: true }).fill(serverUrl);
   await dialog.getByLabel("用户名", { exact: true }).fill(username);
-  await dialog.getByLabel("密码", { exact: true }).fill("test-login-value");
+  await dialog.getByLabel("密码", { exact: true }).fill(password);
+  if (remember) {
+    const control = dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true });
+    await control.focus();
+    await control.press("Space");
+    await expect(control).toBeChecked();
+  }
   await dialog.getByRole("button", { name: "登录并挂载", exact: true }).click();
 }
 async function expectNoStoredSecrets(page: Page) {
   const cache = await page.evaluate(() => Object.fromEntries(Object.keys(localStorage).map(key => [key, localStorage.getItem(key)])));
   const text = JSON.stringify(cache);
-  for (const secret of ["old-native-token", "legacy-private-token", "login-bob-token", "REAL-PRIVATE-TICKET", "REAL-LEGACY-TICKET", "cached-private-account"]) expect(text).not.toContain(secret);
+  for (const secret of ["old-native-token", "legacy-private-token", "login-bob-token", "login-alice-token", "test-login-value", "remembered-login-value", "REAL-PRIVATE-TICKET", "REAL-LEGACY-TICKET", "cached-private-account"]) expect(text).not.toContain(secret);
   expect(cache["lanvox:docker-rooms:v1"]).toBeUndefined();
 }
 
@@ -317,4 +355,207 @@ test("legitimate reverse proxy paths remain usable in memory and in the native s
   expect(backend.httpCalls).toContain("/reverse-proxy/api/v1/auth/login");
   expect(backend.slot()?.serverUrl).toBe("https://vault.example/reverse-proxy");
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lanvox:preferences:v1")!).preferences.serverUrlDraft)).toBe("https://vault.example");
+});
+
+test("remember is opt-in while the default continues saving only a session token", async ({ page }) => {
+  const backend = await fixture(page);
+  await expect(backend.dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true })).not.toBeChecked();
+  await login(page);
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
+  expect(backend.slot()?.schema).toBe(1);
+  expect(backend.slot()).not.toHaveProperty("password");
+  expect(backend.slot()).not.toHaveProperty("username");
+  await expect(backend.dialog.getByLabel("凭据存储状态", { exact: true })).toContainText("未保存密码");
+  await expectNoStoredSecrets(page);
+});
+
+test("explicit remembering saves exact credentials only in the native vault and never in configuration exports", async ({ page }) => {
+  const backend = await fixture(page);
+  await login(page, "bob", "https://vault.example", true, " test-login-value ");
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
+  expect(backend.slot()).toMatchObject({ schema: 2, username: "bob", password: " test-login-value ", token: "login-bob-token" });
+  expect(backend.loginBodies).toEqual([{ username: "bob", password: " test-login-value " }]);
+  await expect(backend.dialog.getByLabel("凭据存储状态", { exact: true })).toContainText("账号密码已保存");
+  await expectNoStoredSecrets(page);
+  await backend.dialog.getByRole("button", { name: "配置与缓存", exact: true }).click();
+  const exported = await backend.dialog.getByRole("textbox", { name: "可导出的配置 JSON", exact: true }).inputValue();
+  expect(exported).not.toContain("test-login-value");
+  expect(exported).not.toContain("login-bob-token");
+});
+
+test("registration clears the remember selection and saves a token without the registration password", async ({ page }) => {
+  const backend = await fixture(page);
+  const control = backend.dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true });
+  await control.focus();
+  await control.press("Space");
+  await backend.dialog.getByRole("button", { name: "注册", exact: true }).click();
+  await expect(control).toHaveCount(0);
+  await backend.dialog.getByLabel("服务器地址", { exact: true }).fill("https://vault.example");
+  await backend.dialog.getByLabel("用户名", { exact: true }).fill("bob");
+  await backend.dialog.getByLabel("密码", { exact: true }).fill("test-login-value");
+  await backend.dialog.getByRole("button", { name: "注册并挂载", exact: true }).click();
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
+  expect(backend.httpCalls).toContain("/api/v1/auth/register");
+  expect(backend.slot()?.schema).toBe(1);
+  expect(backend.slot()).not.toHaveProperty("password");
+  await expectNoStoredSecrets(page);
+});
+
+for (const reason of ["expired", "rejected"] as const) {
+  test(`remembered ${reason} bearer logs in once, validates the replacement with me, and refreshes the vault`, async ({ page }) => {
+    const backend = await fixture(page, { slot: rememberedCredential(reason === "expired" ? 1 : undefined), rejectOldToken: reason === "rejected" });
+    await expect(backend.dialog.locator(".connected-box")).toContainText("@alice");
+    expect(backend.loginBodies).toEqual([{ username: "alice", password: "remembered-login-value" }]);
+    expect(backend.meAuthorization).toEqual(reason === "expired" ? ["Bearer login-alice-token"] : ["Bearer old-native-token", "Bearer login-alice-token"]);
+    expect(backend.slot()).toMatchObject({ schema: 2, token: "login-alice-token", password: "remembered-login-value" });
+    expect(backend.nativeCalls.filter(command => command === "save_docker_credential")).toHaveLength(1);
+    await expectNoStoredSecrets(page);
+  });
+}
+
+test("a valid remembered token is verified without unnecessarily sending the stored password", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential() });
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@alice");
+  expect(backend.meAuthorization).toEqual(["Bearer old-native-token"]);
+  expect(backend.loginBodies).toEqual([]);
+  expect(backend.nativeCalls).not.toContain("save_docker_credential");
+});
+
+test("a running server restart restores the remembered account after a new login and me verification", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential() });
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@alice");
+  backend.expireBearer();
+  await backend.dialog.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(backend.dialog.getByLabel("凭据存储状态", { exact: true })).toContainText("自动登录已更新");
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@alice");
+  expect(backend.loginBodies).toEqual([{ username: "alice", password: "remembered-login-value" }]);
+  expect(backend.meAuthorization).toEqual(["Bearer old-native-token", "Bearer login-alice-token"]);
+  expect(backend.slot()).toMatchObject({ schema: 2, token: "login-alice-token" });
+  expect(backend.nativeCalls).not.toContain("delete_docker_credential");
+  await expectNoStoredSecrets(page);
+});
+
+for (const status of [401, 503]) {
+  test(`running automatic login failure ${status} disconnects without a loop and ${status === 401 ? "deletes" : "retains"} saved credentials`, async ({ page }) => {
+    const backend = await fixture(page, { slot: rememberedCredential(), failLogin: true, loginStatus: status });
+    await expect(backend.dialog.locator(".connected-box")).toContainText("@alice");
+    backend.expireBearer();
+    await backend.dialog.getByRole("button", { name: "刷新", exact: true }).click();
+    await expect(backend.dialog.getByLabel("凭据存储状态", { exact: true })).toContainText("本次不会重复尝试");
+    await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+    expect(backend.loginBodies).toHaveLength(1);
+    if (status === 401) await expect.poll(() => backend.slot()).toBeNull();
+    else expect(backend.slot()?.schema).toBe(2);
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lanvox:docker:v1")!).restoreAllowed)).toBe(status !== 401);
+  });
+}
+
+test("a running schema1 authorization failure retains the existing manual-login behavior", async ({ page }) => {
+  const backend = await fixture(page, { slot: credential() });
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@alice");
+  backend.expireBearer();
+  await backend.dialog.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect.poll(() => backend.slot()).toBeNull();
+  await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+  expect(backend.loginBodies).toEqual([]);
+});
+
+test("automatic login cannot activate before me verification or revive after logout", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential(1), hold: "/api/v1/auth/me" });
+  await expect.poll(() => backend.meAuthorization).toEqual(["Bearer login-alice-token"]);
+  await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+  await backend.dialog.getByRole("button", { name: "清除保存凭据", exact: true }).click();
+  await expect.poll(() => backend.slot()).toBeNull();
+  const late = page.waitForResponse("https://vault.example/api/v1/auth/me");
+  backend.release();
+  await (await late).finished();
+  await expect.poll(() => backend.httpCalls).toContain("/api/v1/auth/logout");
+  expect(backend.nativeCalls).not.toContain("save_docker_credential");
+  await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+});
+
+test("logout before an old bearer rejection prevents even starting remembered login", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential(), rejectOldToken: true, observeMeAbort: true, hold: "/api/v1/auth/me" });
+  await expect.poll(() => backend.meAuthorization).toEqual(["Bearer old-native-token"]);
+  await backend.dialog.getByRole("button", { name: "清除保存凭据", exact: true }).click();
+  await expect.poll(() => backend.slot()).toBeNull();
+  const late = page.waitForResponse("https://vault.example/api/v1/auth/me");
+  backend.release();
+  expect((await late).status()).toBe(401);
+  // 401 deliberately aborts the body at headers. Edge may never report this
+  // intercepted response as finished; wait for the actual fetch/abort path.
+  await expect.poll(() => page.evaluate(() => (window as unknown as {
+    __fixtureMeFetch: { fetchSettled: boolean; status: number; abortedAfter401: boolean };
+  }).__fixtureMeFetch)).toEqual({ fetchSettled: true, status: 401, abortedAfter401: true });
+  expect(backend.loginBodies).toEqual([]);
+  expect(backend.nativeCalls).not.toContain("save_docker_credential");
+  expect(backend.slot()).toBeNull();
+  await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+});
+
+test("logout while remembered login is pending rejects its late token and never verifies or saves it", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential(1), hold: "/api/v1/auth/login" });
+  await expect.poll(() => backend.httpCalls).toContain("/api/v1/auth/login");
+  await backend.dialog.getByRole("button", { name: "清除保存凭据", exact: true }).click();
+  await expect.poll(() => backend.slot()).toBeNull();
+  backend.release();
+  await expect.poll(() => backend.httpCalls).toContain("/api/v1/auth/logout");
+  expect(backend.meAuthorization).toEqual([]);
+  expect(backend.nativeCalls).not.toContain("save_docker_credential");
+  await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+});
+
+test("rejected remembered password revokes and deletes the saved credential without a login loop", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential(1), failLogin: true, loginStatus: 401 });
+  await expect.poll(() => backend.slot()).toBeNull();
+  await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+  expect(backend.loginBodies).toHaveLength(1);
+  expect(backend.meAuthorization).toEqual([]);
+  expect(backend.nativeCalls).not.toContain("save_docker_credential");
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lanvox:docker:v1")!).restoreAllowed)).toBe(false);
+});
+
+test("temporary automatic login failure does not activate an account or enter a retry loop", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential(1), failLogin: true });
+  await expect(backend.dialog.getByLabel("凭据存储状态", { exact: true })).toContainText("尚未连接");
+  await expect(backend.dialog.locator(".connected-box")).toHaveCount(0);
+  expect(backend.loginBodies).toHaveLength(1);
+  expect(backend.meAuthorization).toEqual([]);
+  expect(backend.nativeCalls).not.toContain("save_docker_credential");
+  expect(backend.slot()?.schema).toBe(2);
+});
+
+test("failed renewed credential save removes the old slot and keeps only the verified in-memory session", async ({ page }) => {
+  const backend = await fixture(page, { slot: rememberedCredential(1), failSave: true });
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@alice");
+  await expect.poll(() => backend.slot()).toBeNull();
+  await expect(backend.dialog.getByLabel("凭据存储状态", { exact: true })).toContainText("仅本次");
+  expect(backend.meAuthorization).toEqual(["Bearer login-alice-token"]);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("lanvox:docker:v1")!).restoreAllowed)).toBe(false);
+});
+
+test("browser exposes remembering as unavailable and persists no credentials", async ({ page }) => {
+  const backend = await fixture(page, { native: false });
+  await expect(backend.dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true })).toBeDisabled();
+  await login(page);
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
+  expect(backend.nativeCalls).toEqual([]);
+  await expectNoStoredSecrets(page);
+});
+
+test("credential record validator enforces UTF-8 size, control characters, exact schema and secret pairing", () => {
+  const saved = rememberedCredential();
+  expect(validDockerCredential(saved)?.schema).toBe(2);
+  expect(validDockerCredential(credential())?.schema).toBe(1);
+  for (const invalid of [
+    { ...saved, username: "a".repeat(33) }, { ...saved, username: "用户" },
+    { ...saved, password: "a\nbc" }, { ...saved, password: "abc\u0085" }, { ...saved, password: "abc" },
+    { ...saved, password: "密".repeat(342) }, { ...saved, password: undefined },
+    { ...saved, schema: 1 }, { ...saved, schema: 3 }, { ...saved, additional: true },
+  ]) expect(validDockerCredential(invalid)).toBeNull();
+  const bounded = { ...saved, password: "" };
+  const overhead = new TextEncoder().encode(JSON.stringify(bounded)).length;
+  bounded.password = "a".repeat(1024 - overhead);
+  expect(validDockerCredential(bounded)?.schema).toBe(2);
+  expect(validDockerCredential({ ...bounded, password: `${bounded.password}a` })).toBeNull();
 });

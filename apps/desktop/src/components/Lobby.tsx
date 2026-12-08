@@ -16,7 +16,7 @@ import {
   Waypoints,
   X,
 } from "lucide-react";
-import { type DockerLobbyRoom, type NetworkMode } from "../lib/lanvoxApi";
+import { isTauri, type DockerLobbyRoom, type NetworkMode } from "../lib/lanvoxApi";
 import { useLanVoxStore, usePreference } from "../store/useLanVoxStore";
 import { IconButton, Select, Spinner, Tag, modeLabels } from "./ui";
 
@@ -199,6 +199,7 @@ function DockerServerBar() {
   const [serverUrl, setServerUrl] = usePreference("serverUrlDraft");
   const [username, setUsername] = usePreference("serverUsername");
   const [password, setPassword] = useState("");
+  const [rememberCredentials, setRememberCredentials] = useState(false);
   const [validation, setValidation] = useState("");
 
   const [newRoomOpen, setNewRoomOpen] = useState(false);
@@ -224,11 +225,13 @@ function DockerServerBar() {
     const ok = await connectDockerServer({
       serverUrl: serverUrl.trim(),
       username: username.trim(),
-      password: password.trim(),
+      password,
       mode: authMode,
+      rememberCredentials: authMode === "login" && rememberCredentials && isTauri,
     });
     if (ok) {
       setPassword("");
+      setRememberCredentials(false);
       setOpen(false);
     }
   }
@@ -367,7 +370,7 @@ function DockerServerBar() {
               role="tab"
               aria-selected={authMode === "register"}
               className={authMode === "register" ? "is-active" : ""}
-              onClick={() => setAuthMode("register")}
+              onClick={() => { setAuthMode("register"); setRememberCredentials(false); }}
             >
               注册
             </button>
@@ -404,6 +407,23 @@ function DockerServerBar() {
               />
             </label>
           </div>
+          {authMode === "login" && (
+            <label className="switch-row">
+              <span>
+                <strong>记住账号密码并自动登录</strong>
+                <small>{isTauri ? "未勾选仍安全保存会话令牌；勾选后可在凭据过期或服务重启后自动重新登录。" : "浏览器环境仅保留本次会话，不能安全保存账号密码。"}</small>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label="记住账号密码并自动登录"
+                checked={rememberCredentials}
+                disabled={!isTauri}
+                onChange={(event) => setRememberCredentials(event.target.checked)}
+              />
+              <span className="switch-ui" aria-hidden="true" />
+            </label>
+          )}
           {validation && <p className="field-error">{validation}</p>}
           <div className="server-auth-foot">
             <span className="muted">挂载后不影响下方继续使用 EasyTier 或 Tailscale 直连</span>

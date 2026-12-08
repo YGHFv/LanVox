@@ -74,6 +74,9 @@ pub struct PeerAudioTelemetry {
     pub loss_ratio: f32,
     pub volume_percent: u16,
     pub decode_errors: u64,
+    /// Successful native Opus in-band FEC decodes, independent of PLC count.
+    #[serde(default)]
+    pub fec_recovered: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -238,6 +241,7 @@ struct RemoteFrame {
     frame: EncodedAudioFrame,
     arrival: Instant,
     source: Option<AudioReceiveSource>,
+    fec_eligible: bool,
 }
 
 enum Incoming {
@@ -313,7 +317,7 @@ impl AudioChannels {
     }
 
     pub fn push_remote(&self, peer_id: &str, frame: EncodedAudioFrame, arrival: Instant) -> bool {
-        self.push_remote_inner(peer_id, frame, arrival, None)
+        self.push_remote_inner(peer_id, frame, arrival, None, false)
     }
 
     pub fn push_remote_from(
@@ -323,7 +327,24 @@ impl AudioChannels {
         arrival: Instant,
         source: &AudioReceiveSource,
     ) -> bool {
-        self.push_remote_inner(peer_id, frame, arrival, Some(source.clone()))
+        self.push_remote_inner(peer_id, frame, arrival, Some(source.clone()), false)
+    }
+
+    /// Admit this Opus packet as FEC lookahead only after the caller has
+    /// verified the remote connection's authenticated Opus+FEC capability.
+    /// Eligibility is per packet, so already queued packets cannot gain FEC
+    /// authority when Hello arrives later.
+    pub fn push_remote_fec_from(
+        &self,
+        peer_id: &str,
+        frame: EncodedAudioFrame,
+        arrival: Instant,
+        source: &AudioReceiveSource,
+    ) -> bool {
+        if frame.codec != CodecKind::Opus {
+            return false;
+        }
+        self.push_remote_inner(peer_id, frame, arrival, Some(source.clone()), true)
     }
 
     fn push_remote_inner(
@@ -332,6 +353,7 @@ impl AudioChannels {
         frame: EncodedAudioFrame,
         arrival: Instant,
         source: Option<AudioReceiveSource>,
+        fec_eligible: bool,
     ) -> bool {
         if !self.controls.media_permitted()
             || frame.codec.validate_payload(&frame.payload).is_err()
@@ -347,6 +369,7 @@ impl AudioChannels {
                 frame,
                 arrival,
                 source,
+                fec_eligible,
             }))
             .is_ok()
     }
@@ -377,6 +400,7 @@ struct PeerDecoder {
     last_played: Option<CodecKind>,
     source: Option<AudioReceiveSource>,
     errors: u64,
+    fec_recovered: u64,
 }
 
 pub struct AudioProcessor {
@@ -402,8 +426,9 @@ impl AudioProcessor {
             return Err(AudioError::UnsupportedConfiguration);
         }
         #[cfg(feature = "opus-voice")]
-        let opus_encoder: Option<Box<dyn VoiceCodec>> =
-            Some(Box::new(crate::OpusCodec::new(config.voice_bitrate_kbps)?));
+        let opus_encoder: Option<Box<dyn VoiceCodec>> = Some(Box::new(
+            crate::OpusCodec::new_with_fec(config.voice_bitrate_kbps, config.enable_opus_fec)?,
+        ));
         #[cfg(not(feature = "opus-voice"))]
         let opus_encoder: Option<Box<dyn VoiceCodec>> = None;
         let channels = AudioChannels::new(controls.clone(), opus_encoder.is_some());
@@ -570,8 +595,10 @@ impl AudioProcessor {
                             last_played: None,
                             source: remote.source,
                             errors: 0,
+                            fec_recovered: 0,
                         });
-                    peer.jitter.push(remote.frame, remote.arrival);
+                    peer.jitter
+                        .push_with_fec(remote.frame, remote.arrival, remote.fec_eligible);
                 }
             }
         }
@@ -624,6 +651,27 @@ impl AudioProcessor {
                         }
                     }
                 }
+                JitterOutput::Recover { following } => {
+                    let codec = peer
+                        .codecs
+                        .get_mut(&(CodecKind::Opus as u8))
+                        .expect("FEC lookahead follows a decoded Opus packet");
+                    match codec.decode_fec(&following.payload) {
+                        Ok(frame) => {
+                            peer.fec_recovered = peer.fec_recovered.saturating_add(1);
+                            frame
+                        }
+                        Err(AudioError::NoRedundancy) => {
+                            peer.jitter.record_concealed();
+                            codec.plc()
+                        }
+                        Err(_) => {
+                            peer.errors = peer.errors.saturating_add(1);
+                            peer.jitter.record_concealed();
+                            codec.plc()
+                        }
+                    }
+                }
                 JitterOutput::Conceal => peer
                     .last_played
                     .and_then(|kind| peer.codecs.get_mut(&(kind as u8)))
@@ -646,6 +694,7 @@ impl AudioProcessor {
                     jitter,
                     volume_percent: volume,
                     decode_errors: peer.errors,
+                    fec_recovered: peer.fec_recovered,
                 },
             );
         }

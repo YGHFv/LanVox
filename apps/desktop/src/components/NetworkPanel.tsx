@@ -250,7 +250,8 @@ function AudioTelemetryCard() {
               <span className="path-name">{peerName(peerId)}</span>
               <span>JB {stats.jitter.current_depth_ms}ms</span>
               <span>丢包 {(stats.loss_ratio * 100).toFixed(1)}%</span>
-              {stats.jitter.concealed > 0 && <span className="text-amber">PLC {stats.jitter.concealed}</span>}
+              <span>FEC 恢复 {stats.fec_recovered ?? 0}</span>
+              <span className={stats.jitter.concealed > 0 ? "text-amber" : ""}>PLC {stats.jitter.concealed}</span>
             </div>
           ))}
         </div>

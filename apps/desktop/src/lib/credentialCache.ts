@@ -1,11 +1,23 @@
 /** Only public connection drafts belong in WebView storage. Native credentials
  * have a single app-owned slot; tickets and account responses stay in memory. */
-export interface StoredDockerCredential {
+export interface StoredDockerCredentialV1 {
   schema: 1;
   serverUrl: string;
   token: string;
   expiresAt: number;
 }
+
+export interface StoredDockerCredentialV2 {
+  schema: 2;
+  serverUrl: string;
+  username: string;
+  password: string;
+  token: string;
+  expiresAt: number;
+}
+
+/** Native vault records remain backward compatible with the token-only v1 slot. */
+export type StoredDockerCredential = StoredDockerCredentialV1 | StoredDockerCredentialV2;
 
 export function credentialServerUrl(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -21,10 +33,22 @@ export function validDockerCredential(value: unknown): StoredDockerCredential | 
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const serverUrl = credentialServerUrl(record.serverUrl);
-  if (Object.keys(record).some(key => !["schema", "serverUrl", "token", "expiresAt"].includes(key)) || record.schema !== 1 || !serverUrl || typeof record.token !== "string" || !/^[\x21-\x7e]{1,512}$/.test(record.token)
+  const schema = record.schema;
+  const v1 = schema === 1 && Object.keys(record).every(key => ["schema", "serverUrl", "token", "expiresAt"].includes(key));
+  const v2 = schema === 2 && Object.keys(record).every(key => ["schema", "serverUrl", "username", "password", "token", "expiresAt"].includes(key))
+    && typeof record.username === "string" && /^[A-Za-z0-9_.-]{1,32}$/.test(record.username)
+    && typeof record.password === "string" && !/[\u0000-\u001f\u007f-\u009f]/.test(record.password)
+    && new TextEncoder().encode(record.password).length >= 4 && new TextEncoder().encode(record.password).length <= 1024;
+  if ((!v1 && !v2) || !serverUrl || typeof record.token !== "string" || !/^[\x21-\x7e]{1,512}$/.test(record.token)
     || typeof record.expiresAt !== "number" || !Number.isSafeInteger(record.expiresAt) || record.expiresAt <= 0) return null;
-  const result: StoredDockerCredential = { schema: 1, serverUrl, token: record.token, expiresAt: record.expiresAt };
+  const result: StoredDockerCredential = v2
+    ? { schema: 2, serverUrl, username: record.username as string, password: record.password as string, token: record.token, expiresAt: record.expiresAt }
+    : { schema: 1, serverUrl, token: record.token, expiresAt: record.expiresAt };
   return new TextEncoder().encode(JSON.stringify(result)).length <= 1024 ? result : null;
+}
+
+export function isRememberedDockerCredential(value: StoredDockerCredential | null): value is StoredDockerCredentialV2 {
+  return value?.schema === 2;
 }
 
 export interface DockerPublicCache {

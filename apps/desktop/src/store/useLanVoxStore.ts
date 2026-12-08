@@ -33,7 +33,8 @@ import { selectedMediaPath } from "../lib/mediaPath";
 import type { DockerEventsState } from "../lib/dockerEvents";
 import {
   captureDockerCache, publicDockerCache, serializeCredentialOperation,
-  validDockerCredential, vaultErrorMessage,
+  isRememberedDockerCredential, validDockerCredential, vaultErrorMessage,
+  type StoredDockerCredentialV2,
 } from "../lib/credentialCache";
 
 import {
@@ -351,15 +352,22 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   let restoreAllowed = capturedDocker.publicCache.restoreAllowed;
   let restoreStarted = false;
   let vaultSupported: boolean | null = null;
+  // Login secrets belong to this closure, never the public Zustand state or
+  // preference export. Only a verified native read or successful save sets it.
+  let rememberedCredential: StoredDockerCredentialV2 | null = null;
+  let lastAutomaticLoginAt: number | null = null;
   const stamp = () => ({ generation: dockerGeneration, token: get().dockerServer.token, serverUrl: get().dockerServer.serverUrl });
   type Stamp = ReturnType<typeof stamp>;
   const isDockerCurrent = (expected: Stamp) => expected.generation === dockerGeneration
     && expected.token === get().dockerServer.token && expected.serverUrl === get().dockerServer.serverUrl;
   const staleResult = { ok: false, message: "账户会话已改变，请重试。" };
-  const clearAuthorization = () => {
+  const clearAuthorization = (preserveRemembered = false) => {
     ++dockerGeneration;
     ++roomSyncGeneration;
-    restoreAllowed = false;
+    if (!preserveRemembered) {
+      restoreAllowed = false;
+      rememberedCredential = null;
+    }
     closeDockerEvents();
     if (profileSyncTimer) clearTimeout(profileSyncTimer);
     const previous = get().dockerServer;
@@ -381,6 +389,98 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     } });
     persistDocker();
     if (!session.simulated && token) openDockerEvents();
+  };
+  const restoreWithPassword = async (saved: StoredDockerCredentialV2, expected: Stamp) => {
+    lastAutomaticLoginAt = Date.now();
+    const login = await lanvoxApi.connectDockerServer({
+      serverUrl: saved.serverUrl,
+      username: saved.username,
+      password: saved.password,
+      mode: "login",
+    });
+    const revokeLogin = () => {
+      if (typeof login.token === "string" && login.token && !login.simulated) {
+        void lanvoxApi.logoutDockerServer(saved.serverUrl, login.token).catch(() => {});
+      }
+    };
+    if (!isDockerCurrent(expected)) {
+      revokeLogin();
+      return;
+    }
+    if (login.simulated || !login.token || !login.expiresAt || login.expiresAt <= Date.now()) {
+      revokeLogin();
+      throw new Error("remembered_login_invalid");
+    }
+    const refreshedCredential = validDockerCredential({
+      schema: 2,
+      serverUrl: saved.serverUrl,
+      username: saved.username,
+      password: saved.password,
+      token: login.token,
+      expiresAt: login.expiresAt,
+    });
+    if (!refreshedCredential || refreshedCredential.schema !== 2) {
+      revokeLogin();
+      throw new Error("remembered_login_invalid");
+    }
+    let verified: Awaited<ReturnType<typeof lanvoxApi.fetchDockerMe>>;
+    try {
+      verified = await lanvoxApi.fetchDockerMe(saved.serverUrl, login.token);
+    } catch (error) {
+      // POST /login already allocated a bearer. Failed validation must not
+      // leave that otherwise-live session unowned until the server TTL.
+      revokeLogin();
+      throw error;
+    }
+    if (!isDockerCurrent(expected)) {
+      revokeLogin();
+      return;
+    }
+    if (login.expiresAt <= Date.now()) {
+      revokeLogin();
+      throw new Error("remembered_login_expired");
+    }
+    try {
+      await serializeCredentialOperation(() => lanvoxApi.saveDockerCredential(refreshedCredential));
+      if (!isDockerCurrent(expected)) {
+        revokeLogin();
+        return;
+      }
+      restoreAllowed = true;
+      rememberedCredential = refreshedCredential;
+      activate(verified, login.token, login.expiresAt);
+      set({ dockerStorageStatus: "已使用系统安全存储中的账号凭据登录并校验，自动登录已更新。" });
+    } catch (error) {
+      if (!isDockerCurrent(expected)) {
+        revokeLogin();
+        return;
+      }
+      // Do not leave the expired bearer silently recoverable. A failed
+      // delete is fenced from restart restoration by restoreAllowed=false.
+      restoreAllowed = false;
+      rememberedCredential = null;
+      persistDocker();
+      let residue = "";
+      try { await deleteCredential(); }
+      catch { residue = "旧系统凭据删除失败；已阻止自动恢复，请重试清除保存凭据。"; }
+      if (!isDockerCurrent(expected)) {
+        revokeLogin();
+        return;
+      }
+      activate(verified, login.token, login.expiresAt);
+      set({ dockerStorageStatus: `${vaultErrorMessage(error)} ${residue}`.trim() });
+    }
+  };
+  const reportRestoreFailure = async (error: unknown, expected: Stamp, status: string) => {
+    if (!isDockerCurrent(expected)) return;
+    set({ dockerStorageStatus: status });
+    if (error instanceof DockerApiError && error.status === 401) {
+      restoreAllowed = false;
+      rememberedCredential = null;
+      persistDocker();
+      try { await deleteCredential(); }
+      catch { if (isDockerCurrent(expected)) set({ dockerStorageStatus: "已撤销本次授权，但无法删除系统凭据，请重试断开账户。" }); }
+    }
   };
   const restoreCredential = async () => {
     if (restoreStarted) return;
@@ -412,12 +512,27 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       legacy = null;
       if (!credential) { set({ dockerStorageStatus: "系统安全存储已就绪；尚无已保存会话。" }); return; }
       if (credential.expiresAt <= Date.now()) {
+        if (isRememberedDockerCredential(credential)) {
+          verifying = true;
+          await restoreWithPassword(credential, expected);
+          return;
+        }
         await deleteCredential();
-        if (isDockerCurrent(expected)) set({ dockerStorageStatus: "已清理过期凭据，请重新登录。" });
+        if (isDockerCurrent(expected)) set({ dockerStorageStatus: "旧版会话已过期；请重新登录。" });
         return;
       }
       verifying = true;
-      const verified = await lanvoxApi.fetchDockerMe(credential.serverUrl, credential.token);
+      let verified: Awaited<ReturnType<typeof lanvoxApi.fetchDockerMe>>;
+      try {
+        verified = await lanvoxApi.fetchDockerMe(credential.serverUrl, credential.token);
+      } catch (error) {
+        if (!isDockerCurrent(expected)) return;
+        if (error instanceof DockerApiError && error.status === 401 && isRememberedDockerCredential(credential)) {
+          await restoreWithPassword(credential, expected);
+          return;
+        }
+        throw error;
+      }
       if (!isDockerCurrent(expected)) {
         void lanvoxApi.logoutDockerServer(credential.serverUrl, credential.token).catch(() => {});
         return;
@@ -429,17 +544,13 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
         if (isDockerCurrent(expected)) set({ dockerStorageStatus: "校验期间凭据已过期，请重新登录。" });
         return;
       }
+      rememberedCredential = isRememberedDockerCredential(credential) ? credential : null;
       activate(verified, credential.token, credential.expiresAt);
-      set({ dockerStorageStatus: "登录凭据保存在系统安全存储中。" });
+      set({ dockerStorageStatus: isRememberedDockerCredential(credential)
+        ? "账号密码保存在系统安全存储中；凭据过期时将尝试自动重新登录。"
+        : "会话令牌保存在系统安全存储中；未保存密码，凭据过期后需手动登录。" });
     } catch (error) {
-      if (!isDockerCurrent(expected)) return;
-      set({ dockerStorageStatus: verifying ? "保存凭据未能通过服务器校验，账户尚未连接，请重新登录。" : vaultErrorMessage(error) });
-      if (error instanceof DockerApiError && error.status === 401) {
-        restoreAllowed = false;
-        persistDocker();
-        try { await deleteCredential(); }
-        catch { if (isDockerCurrent(expected)) set({ dockerStorageStatus: "已撤销本次授权，但无法删除系统凭据，请重试断开账户。" }); }
-      }
+      await reportRestoreFailure(error, expected, verifying ? "保存凭据未能通过服务器校验，账户尚未连接，请重新登录。" : vaultErrorMessage(error));
     }
   };
   const isLiveDocker = (ds: DockerAssistState): ds is DockerAssistState & { token: string } =>
@@ -625,6 +736,28 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
   const handleDockerAuthFailure = (error: unknown, expected: Stamp): boolean => {
     if (!isDockerCurrent(expected)) return true;
     if (error instanceof DockerApiError && error.status === 401) {
+      const saved = rememberedCredential;
+      if (saved && restoreAllowed && saved.serverUrl === expected.serverUrl && saved.token === expected.token) {
+        // Revocation is synchronous: competing old 401s become stale before
+        // the first async login begins. No failed POST or room join is replayed.
+        clearAuthorization(true);
+        const recovering = stamp();
+        if (lastAutomaticLoginAt !== null && Date.now() - lastAutomaticLoginAt < 60_000) {
+          set({ dockerStorageStatus: "60 秒内已尝试过自动登录；保存凭据仍在，本次不会继续重试，请手动登录。", error: "账户授权短时间内再次失效，请手动登录。" });
+          return true;
+        }
+        set({ dockerBusy: true, error: null, dockerStorageStatus: "账户授权已失效，正在使用系统保存凭据重新登录。" });
+        void (async () => {
+          try { await restoreWithPassword(saved, recovering); }
+          catch (failure) {
+            if (isDockerCurrent(recovering)) set({ error: "自动重新登录失败，请手动登录。" });
+            await reportRestoreFailure(failure, recovering, "自动重新登录失败，账户尚未连接；本次不会重复尝试，请手动登录。");
+          } finally {
+            if (dockerGeneration === recovering.generation) set({ dockerBusy: false });
+          }
+        })();
+        return true;
+      }
       clearAuthorization();
       const revoked = stamp();
       set({ error: "自建服务器登录凭证已过期，请重新登录。" });
@@ -875,6 +1008,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
     connectDockerServer: async (options) => {
       const previous = clearAuthorization();
+      lastAutomaticLoginAt = null;
       const expected = stamp();
       // Queue deletion before login can save, including an older in-flight save.
       const clearing = deleteCredential();
@@ -892,21 +1026,44 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           if (session.token && !session.simulated) void lanvoxApi.logoutDockerServer(session.serverUrl, session.token).catch(() => {});
           return false;
         }
-        const credential = validDockerCredential({ schema: 1, serverUrl: session.serverUrl, token: session.token, expiresAt: session.expiresAt });
-        let storageStatus = session.simulated ? "演示会话仅保留在内存中。" : "登录仅本次会话有效。";
+        const shouldRemember = options.mode === "login" && options.rememberCredentials === true;
+        const credential = validDockerCredential({
+          schema: shouldRemember ? 2 : 1,
+          serverUrl: session.serverUrl,
+          ...(shouldRemember ? { username: options.username.trim(), password: options.password } : {}),
+          token: session.token,
+          expiresAt: session.expiresAt,
+        });
+        let storageStatus = session.simulated ? "演示会话仅保留在内存中。"
+          : "登录仅本次会话有效。";
+        if (shouldRemember && !credential) storageStatus = "账号或密码超出系统安全存储限制；登录仅本次会话有效。";
+        let saved = false;
         if (!session.simulated && isTauri && credential && credential.expiresAt > Date.now()) {
           try {
             await serializeCredentialOperation(() => lanvoxApi.saveDockerCredential(credential));
-            storageStatus = "登录凭据保存在系统安全存储中。";
+            saved = true;
+            storageStatus = shouldRemember ? "账号密码已保存在系统安全存储中；凭据过期时将尝试自动重新登录。"
+              : "会话令牌保存在系统安全存储中；未保存密码，凭据过期后需手动登录。";
             vaultSupported = true;
-            if (isDockerCurrent(expected)) restoreAllowed = true;
-          } catch (error) { storageStatus = vaultErrorMessage(error); }
+            if (isDockerCurrent(expected)) {
+              restoreAllowed = true;
+              rememberedCredential = isRememberedDockerCredential(credential) ? credential : null;
+            }
+          } catch (error) {
+            if (isDockerCurrent(expected)) {
+              storageStatus = vaultErrorMessage(error);
+              // A native write may have partially succeeded before reporting
+              // failure. Queue cleanup now, before any later account mutation.
+              try { await deleteCredential(); deletionFailed = false; }
+              catch { deletionFailed = true; }
+            }
+          }
           if (!isDockerCurrent(expected)) {
             if (session.token) void lanvoxApi.logoutDockerServer(session.serverUrl, session.token).catch(() => {});
             return false;
           }
         }
-        if (deletionFailed && !storageStatus.startsWith("登录凭据保存在")) storageStatus += " 旧系统凭据删除失败，请重试断开账户。";
+        if (deletionFailed && !saved) storageStatus += " 旧系统凭据删除失败，请重试断开账户。";
         activate(session, session.token ?? null, session.expiresAt ?? null);
         get().setPreferences({ serverUsername: session.account.username, serverUrlDraft: session.serverUrl });
         set({ dockerStorageStatus: storageStatus, notice: session.simulated

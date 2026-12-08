@@ -248,6 +248,7 @@ struct InboundVideo {
 #[derive(Clone)]
 struct PeerMedia {
     channels: AudioChannels,
+    opus_fec_enabled: bool,
     video: Arc<Mutex<RemoteVideoRegistry>>,
     video_tx: mpsc::Sender<InboundVideo>,
     keyframe_requested: Arc<AtomicBool>,
@@ -414,11 +415,13 @@ impl VoiceSession {
             trusted.values().copied().collect(),
         )?);
         let local_addr = endpoint.local_addr()?;
+        let configured_opus_fec = config.audio.enable_opus_fec;
         let mut runtime = AudioRuntime::start(&config.audio, controls.clone())?;
         if let Some(selection) = config.devices {
             runtime.rebind_devices(Some(selection))?;
         }
         let channels = runtime.channels();
+        let local_opus_fec = configured_opus_fec && channels.opus_available();
         let trusted = Arc::new(trusted);
         let connections: Connections = Arc::new(Mutex::new(BTreeMap::new()));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -430,6 +433,7 @@ impl VoiceSession {
         let (video_tx, mut video_rx) = mpsc::channel::<InboundVideo>(VIDEO_RECEIVE_QUEUE_CAPACITY);
         let media = PeerMedia {
             channels: channels.clone(),
+            opus_fec_enabled: local_opus_fec,
             video: remote_video.clone(),
             video_tx,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
@@ -910,7 +914,7 @@ impl VoiceSession {
         self.media.take();
         self.remote_video.lock().unwrap().clear_decoders();
         if let Some(endpoint) = &self.endpoint {
-            endpoint.close();
+            endpoint.close_io();
         }
         // The runtime stops device callbacks before its processing thread.
         self.runtime.take();
@@ -918,16 +922,19 @@ impl VoiceSession {
 
     pub async fn stop(&mut self) {
         self.close();
-        for task in self.tasks.drain(..) {
+        // Keep join handles until each wait completes so canceling stop does
+        // not detach the remaining worker joins from a later stop call.
+        while let Some(task) = self.tasks.last_mut() {
             let _ = task.await;
+            self.tasks.pop();
         }
-        if let Some(endpoint) = self.endpoint.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
-            // Closing QUIC alone keeps its UDP/userspace socket bound. Release
-            // the endpoint too, even if the stopped VoiceSession stays alive.
-            drop(endpoint);
-            tokio::task::yield_now().await;
+        if let Some(endpoint) = &self.endpoint {
+            // wait_idle only covers Quinn connections, not driver/socket drop.
+            // Retain the endpoint across cancellation so repeat stop can still
+            // await the actual pump/backend release acknowledgment.
+            endpoint.shutdown_io().await;
         }
+        self.endpoint.take();
     }
 }
 
@@ -974,6 +981,7 @@ fn register_peer(
     let source = AudioReceiveSource::new(finished.clone());
     let codec = Arc::new(AtomicU8::new(VoiceCodecNegotiation::Pending as u8));
     let local_opus = media.channels.opus_available();
+    let local_opus_fec = local_opus && media.opus_fec_enabled;
     let (capability_tx, capability_rx) = watch::channel(false);
     let member_sender = spawn_member_sender(
         transport.clone(),
@@ -981,6 +989,7 @@ fn register_peer(
         media.member_sync.clone(),
         capability_rx,
         local_opus,
+        local_opus_fec,
     );
     let sender_abort = member_sender.abort_handle();
     let receiver = {
@@ -988,6 +997,8 @@ fn register_peer(
         let finished = finished.clone();
         let source = source.clone();
         let codec = codec.clone();
+        let remote_opus_fec = Arc::new(AtomicBool::new(false));
+        let receiver_opus_fec = remote_opus_fec.clone();
         let media = media.clone();
         let id = peer_id.clone();
         let connections = Arc::downgrade(connections);
@@ -1000,7 +1011,11 @@ fn register_peer(
                             if finished.load(Ordering::Acquire) { break; }
                             if let Some(frame) = parse_voice_packet(&header, &payload) {
                                 if frame.codec != CodecKind::Opus || VoiceCodecNegotiation::load(&codec) == VoiceCodecNegotiation::OpusV1 {
-                                    media.channels.push_remote_from(&id, frame, Instant::now(), &source);
+                                    if frame.codec == CodecKind::Opus && receiver_opus_fec.load(Ordering::Acquire) {
+                                        media.channels.push_remote_fec_from(&id, frame, Instant::now(), &source);
+                                    } else {
+                                        media.channels.push_remote_from(&id, frame, Instant::now(), &source);
+                                    }
                                 }
                             } else if header.packet_type == MediaPacketType::Video
                                 && header.stream_id == VIDEO_MEDIA_STREAM_ID as u8
@@ -1023,17 +1038,22 @@ fn register_peer(
                     },
                     control = transport.recv_control() => match control {
                         // Pin bindings, not a self-asserted Hello, are identity.
-                        Ok(SignalingMessage::Hello { peer_id, protocol_version, member_state_v2, opus_voice_v1, .. }) => {
+                        Ok(SignalingMessage::Hello { peer_id, protocol_version, member_state_v2, opus_voice_v1, opus_voice_fec_v1, .. }) => {
                             if peer_id != id || protocol_version != 1
-                                || advertised_capability.is_some_and(|previous| previous != (member_state_v2, opus_voice_v1))
+                                || (opus_voice_fec_v1 && !opus_voice_v1)
+                                || advertised_capability.is_some_and(|previous| previous != (member_state_v2, opus_voice_v1, opus_voice_fec_v1))
                             { break; }
-                            advertised_capability = Some((member_state_v2, opus_voice_v1));
+                            advertised_capability = Some((member_state_v2, opus_voice_v1, opus_voice_fec_v1));
                             let selected = if local_opus && opus_voice_v1 { VoiceCodecNegotiation::OpusV1 } else { VoiceCodecNegotiation::Legacy };
                             codec.store(selected as u8, Ordering::Release);
+                            receiver_opus_fec.store(
+                                local_opus && opus_voice_v1 && opus_voice_fec_v1,
+                                Ordering::Release,
+                            );
                             capability_tx.send_replace(member_state_v2);
                         },
                         Ok(SignalingMessage::MemberStateUpdateV2(packet)) => {
-                            if !advertised_capability.is_some_and(|(member, _)| member) || packet.len() > MEMBER_PACKET_LIMIT { continue; }
+                            if !advertised_capability.is_some_and(|(member, _, _)| member) || packet.len() > MEMBER_PACKET_LIMIT { continue; }
                             if let (Some(bridge), Some(fingerprint)) = (&media.member_sync, transport.peer_fingerprint()) {
                                 if !finished.load(Ordering::Acquire) {
                                     let _ = bridge.incoming.try_send(AuthenticatedMemberUpdate {
@@ -1093,6 +1113,7 @@ fn spawn_member_sender(
     bridge: Option<MemberSyncBridge>,
     mut capability: watch::Receiver<bool>,
     opus_voice_v1: bool,
+    opus_voice_fec_v1: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let hello = SignalingMessage::Hello {
@@ -1101,6 +1122,7 @@ fn spawn_member_sender(
             protocol_version: 1,
             member_state_v2: bridge.is_some(),
             opus_voice_v1,
+            opus_voice_fec_v1: opus_voice_v1 && opus_voice_fec_v1,
         };
         if !matches!(
             tokio::time::timeout(MEMBER_CONTROL_TIMEOUT, transport.send_control(hello)).await,

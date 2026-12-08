@@ -164,6 +164,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - name: Build deployed UDP relay verifier
+        run: cargo build -p lanvox-server --example relay_smoke --locked
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
@@ -183,18 +186,42 @@ jobs:
             echo 'Unprovisioned Docker invite must be rejected' >&2
             exit 1
           fi
-          docker run -d --name lanvox-ci -p 127.0.0.1:19443:19443 \
+          docker run -d --name lanvox-ci -p 127.0.0.1:19443:19443 -p 127.0.0.1:5001:5001/udp \
             -e LANVOX_RELAY_V2_BIND=0.0.0.0:5001 \
             -e LANVOX_RELAY_V2_ENDPOINT=127.0.0.1:5001 lanvox-server:ci
           trap 'docker logs lanvox-ci; docker rm -f lanvox-ci' EXIT
           for attempt in {1..30}; do
             if docker exec lanvox-ci lanvox-server healthcheck; then
               python3 scripts/smoke-server.py http://127.0.0.1:19443
+              ./target/debug/examples/relay_smoke http://127.0.0.1:19443
               exit 0
             fi
             sleep 1
           done
           exit 1
+      - name: Validate deployment profiles and run pinned EasyTier relay
+        shell: bash
+        env:
+          LANVOX_RELAY_V2_ENDPOINT: '[2001:db8::10]:5001'
+          LANVOX_DOCKER_IPV6_SUBNET: 'fd42:1234:5678:1::/64'
+        run: |
+          set -euo pipefail
+          umask 077
+          secret_dir=$(mktemp -d)
+          export LANVOX_EASYTIER_CLUSTER_SECRET_FILE="$secret_dir/cluster-secret"
+          trap 'docker compose -f deploy/docker-compose.easytier.yml down || true; rm -f "$LANVOX_EASYTIER_CLUSTER_SECRET_FILE"; rmdir "$secret_dir"' EXIT
+          python3 -c 'import os, secrets; open(os.environ["LANVOX_EASYTIER_CLUSTER_SECRET_FILE"], "w").write(secrets.token_hex(32))'
+          chmod 0444 "$LANVOX_EASYTIER_CLUSTER_SECRET_FILE"
+          docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.relay-ipv6.yml config --quiet
+          docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.relay.yml -f deploy/docker-compose.easytier.yml config --quiet
+          docker compose -f deploy/docker-compose.easytier.yml pull
+          image=$(docker compose -f deploy/docker-compose.easytier.yml config --images)
+          docker run --rm "$image" --version
+          docker run --rm "$image" --help > /tmp/lanvox-easytier-help.txt
+          grep -- '--no-tun' /tmp/lanvox-easytier-help.txt
+          grep -- '--relay-network-whitelist' /tmp/lanvox-easytier-help.txt
+          docker compose -f deploy/docker-compose.easytier.yml up -d --wait --wait-timeout 60
+          docker compose -f deploy/docker-compose.easytier.yml exec -T lanvox-easytier easytier-cli --rpc-portal 127.0.0.1:15888 node
       - name: Export verified Docker image
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.release_tag
         shell: bash
@@ -203,7 +230,7 @@ jobs:
           mkdir -p dist/releases/docker
           docker tag lanvox-server:ci lanvox-server:local
           docker save lanvox-server:local | gzip > dist/releases/docker/lanvox-server-linux-amd64.tar.gz
-          cp deploy/docker-compose.yml deploy/docker-compose.relay.yml dist/releases/docker/
+          cp deploy/docker-compose*.yml deploy/easytier-start.sh dist/releases/docker/
           cd dist/releases/docker
           sha256sum *.tar.gz > SHA256SUMS-docker.txt
       - uses: actions/upload-artifact@v4

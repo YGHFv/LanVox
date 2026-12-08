@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { DockerEventsHandlers, DockerLobbyRoom, DockerServerSession } from "../src/lib/lanvoxApi";
+import type { StoredDockerCredential } from "../src/lib/credentialCache";
 
 // Exercise the production Zustand store directly. Only its I/O boundary is
 // controlled; held requests deliberately ignore abort to test commit fences.
@@ -22,6 +23,7 @@ let subscriptions: { handlers: DockerEventsHandlers; stopped: boolean }[] = [];
 let registered: unknown[][] = [];
 let withdrawals = 0;
 let stopEngine: (() => void) | undefined;
+let finishAutomaticLogin: (() => void) | undefined;
 const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 
@@ -83,6 +85,7 @@ test.beforeEach(async () => {
     deleteDockerCredential: async () => {}, saveDockerCredential: async () => {},
     logoutDockerServer: async () => {},
     connectDockerServer: async ({ username }: { username: string }) => session(username),
+    fetchDockerMe: async (_url: string, token: string) => ({ ...session("alice"), token }),
     subscribeDockerEvents: (_url: string, _token: string, handlers: DockerEventsHandlers) => {
       const subscription = { handlers, stopped: false }; subscriptions.push(subscription);
       return () => { subscription.stopped = true; };
@@ -116,6 +119,7 @@ test.beforeEach(async () => {
 test.afterEach(async () => {
   stopEngine?.(); stopEngine = undefined;
   await store.getState().disconnectDockerServer();
+  finishAutomaticLogin?.(); finishAutomaticLogin = undefined;
   for (const request of pending) request.finish();
   await flush();
 });
@@ -235,3 +239,140 @@ test("same room ID does not revive a response from before a room action epoch", 
   expect(store.getState().roomIpv6Helpers).toEqual([]);
   expect(registered).toEqual([]);
 });
+
+async function heldRememberedRecovery() {
+  expect(await store.getState().connectDockerServer({ serverUrl: "https://store.example", username: "alice",
+    password: "fixture-remembered-value", mode: "login", rememberCredentials: true })).toBe(true);
+  active();
+  const events = latest();
+  events.onConnected();
+  const oldRequests = pending.slice();
+  const verified = { ...session("alice"), token: "renewed-alice" };
+  let resolve!: (value: DockerServerSession) => void;
+  const waiting = new Promise<DockerServerSession>(done => { resolve = done; });
+  finishAutomaticLogin = () => resolve(verified);
+  const activity = { attempts: 0, saves: [] as StoredDockerCredential[], deletes: 0, verified: 0,
+    logouts: [] as string[], joins: 0, presenceWrites: 0 };
+  api.lanvoxApi.connectDockerServer = async ({ serverUrl, username }) => {
+    if (serverUrl !== "https://store.example") return { ...session(username), serverUrl };
+    activity.attempts++;
+    return waiting;
+  };
+  api.lanvoxApi.fetchDockerMe = async () => { activity.verified++; return verified; };
+  api.lanvoxApi.saveDockerCredential = async value => { activity.saves.push(value); };
+  api.lanvoxApi.deleteDockerCredential = async () => { activity.deletes++; };
+  api.lanvoxApi.logoutDockerServer = async (_url, token) => { activity.logouts.push(token); };
+  api.lanvoxApi.joinRoom = async () => { activity.joins++; return api.emptySnapshot(); };
+  api.lanvoxApi.setDockerRoomPresence = async (_url, _token, roomId) => { activity.presenceWrites++; return room(roomId); };
+  return { events, oldRequests, activity, release: () => resolve(verified) };
+}
+
+test("concurrent authenticated 401s revoke once, recover once, and never replay room or presence mutations", async () => {
+  const recovery = await heldRememberedRecovery();
+  for (const request of recovery.oldRequests) request.fail(new api.DockerApiError("restart", { status: 401 }));
+  recovery.events.onUnauthorized();
+  recovery.events.onUnauthorized();
+  await flush();
+  expect(recovery.activity.attempts).toBe(1);
+  expect(subscriptions[0].stopped).toBe(true);
+  expect(recovery.oldRequests.every(request => request.signal.aborted)).toBe(true);
+  expect(store.getState().dockerServer.account).toBeNull();
+  expect(store.getState().dockerServer.token).toBeNull();
+  expect(recovery.activity.deletes).toBe(0);
+  recovery.release(); await flush();
+  expect(store.getState().dockerServer.token).toBe("renewed-alice");
+  expect(store.getState().dockerServer.activeRoomId).toBeNull();
+  expect(recovery.activity.verified).toBe(1);
+  expect(recovery.activity.saves).toHaveLength(1);
+  expect(recovery.activity.saves[0].schema).toBe(2);
+  expect(recovery.activity.joins).toBe(0);
+  expect(recovery.activity.presenceWrites).toBe(0);
+  expect(withdrawals).toBe(0);
+  latest().onConnected(); await flush();
+  expect(pending.filter(request => request.token === "renewed-alice").map(request => request.kind)).toEqual(["rooms"]);
+  // A broken/restarting service that also rejects the replacement token must
+  // not create an unbounded login -> SSE 401 -> login cycle.
+  latest().onUnauthorized(); await flush();
+  expect(recovery.activity.attempts).toBe(1);
+  expect(recovery.activity.deletes).toBe(0);
+  expect(store.getState().dockerServer.connected).toBe(false);
+});
+
+test("logout during running recovery rejects the late token without me verification or vault resurrection", async () => {
+  const recovery = await heldRememberedRecovery();
+  recovery.events.onUnauthorized(); await flush();
+  expect(recovery.activity.attempts).toBe(1);
+  await store.getState().disconnectDockerServer();
+  recovery.release(); await flush();
+  expect(store.getState().dockerServer.connected).toBe(false);
+  expect(recovery.activity.verified).toBe(0);
+  expect(recovery.activity.saves).toHaveLength(0);
+  expect(recovery.activity.deletes).toBe(1);
+  expect(recovery.activity.logouts).toContain("renewed-alice");
+});
+
+test("changing server during running recovery fences the old login and preserves the new server session", async () => {
+  const recovery = await heldRememberedRecovery();
+  recovery.events.onUnauthorized(); await flush();
+  expect(await store.getState().connectDockerServer({ serverUrl: "https://different.example", username: "bob",
+    password: "fixture-bob-value", mode: "login" })).toBe(true);
+  recovery.release(); await flush();
+  expect(store.getState().dockerServer.serverUrl).toBe("https://different.example");
+  expect(store.getState().dockerServer.account?.username).toBe("bob");
+  expect(store.getState().dockerServer.token).toBe("token-bob");
+  expect(recovery.activity.verified).toBe(0);
+  expect(recovery.activity.saves).toHaveLength(1);
+  expect(recovery.activity.saves[0]).toMatchObject({ schema: 1, serverUrl: "https://different.example", token: "token-bob" });
+  expect(recovery.activity.logouts).toContain("renewed-alice");
+});
+
+test("a later normal TTL can recover again after sixty seconds while an immediate replacement rejection cannot loop", async () => {
+  const actualNow = Date.now;
+  let now = actualNow();
+  Date.now = () => now;
+  try {
+    const recovery = await heldRememberedRecovery();
+    recovery.events.onUnauthorized(); await flush();
+    recovery.release(); await flush();
+    expect(store.getState().dockerServer.token).toBe("renewed-alice");
+    expect(recovery.activity.attempts).toBe(1);
+    // Only the wall clock advances. No sleep, background retry or user login
+    // drives this second recovery: a new current 401 triggers it.
+    now += 60_001;
+    const secondSession = { ...session("alice"), token: "second-renewed-alice" };
+    api.lanvoxApi.connectDockerServer = async () => { recovery.activity.attempts++; return secondSession; };
+    api.lanvoxApi.fetchDockerMe = async () => { recovery.activity.verified++; return secondSession; };
+    latest().onUnauthorized(); await flush();
+    expect(store.getState().dockerServer.token).toBe("second-renewed-alice");
+    expect(recovery.activity.attempts).toBe(2);
+    expect(recovery.activity.verified).toBe(2);
+    expect(recovery.activity.saves.map(value => value.token)).toEqual(["renewed-alice", "second-renewed-alice"]);
+    latest().onUnauthorized(); await flush();
+    expect(recovery.activity.attempts).toBe(2);
+    expect(store.getState().dockerServer.connected).toBe(false);
+    expect(recovery.activity.deletes).toBe(0);
+    expect(store.getState().dockerStorageStatus).toContain("60 秒内");
+  } finally {
+    Date.now = actualNow;
+  }
+});
+
+for (const status of [0, 401]) {
+  test(`a successful automatic login followed by me ${status === 401 ? "401" : "network failure"} revokes its new token`, async () => {
+    const recovery = await heldRememberedRecovery();
+    api.lanvoxApi.fetchDockerMe = async () => {
+      recovery.activity.verified++;
+      throw new api.DockerApiError("verification failed", { status, isNetworkError: status === 0 });
+    };
+    recovery.events.onUnauthorized(); await flush();
+    recovery.release(); await flush();
+    expect(recovery.activity.attempts).toBe(1);
+    expect(recovery.activity.verified).toBe(1);
+    expect(recovery.activity.logouts).toEqual(["renewed-alice"]);
+    expect(recovery.activity.saves).toHaveLength(0);
+    expect(recovery.activity.deletes).toBe(status === 401 ? 1 : 0);
+    expect(store.getState().dockerServer.connected).toBe(false);
+    recovery.events.onUnauthorized(); await flush();
+    expect(recovery.activity.attempts).toBe(1);
+  });
+}

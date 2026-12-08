@@ -56,6 +56,7 @@ fn quic_error(error: impl std::fmt::Display) -> TransportError {
 /// Construct inside a Tokio runtime. Dropping the endpoint closes its sessions.
 pub struct QuicMediaEndpoint {
     endpoint: quinn::Endpoint,
+    io: Arc<DatagramIo>,
 }
 
 impl QuicMediaEndpoint {
@@ -83,14 +84,15 @@ impl QuicMediaEndpoint {
         config
             .max_udp_payload_size(UDP_MTU as u16)
             .map_err(quic_error)?;
+        let io = DatagramIo::new(socket)?;
         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
             config,
             Some(server),
-            DatagramIo::new(socket)?,
+            io.clone(),
             Arc::new(quinn::TokioRuntime),
         )?;
         endpoint.set_default_client_config(client);
-        Ok(Self { endpoint })
+        Ok(Self { endpoint, io })
     }
 
     /// Direct Docker/LAN UDP uses exactly the same abstract socket and QUIC code.
@@ -153,11 +155,27 @@ impl QuicMediaEndpoint {
     pub async fn wait_idle(&self) {
         self.endpoint.wait_idle().await;
     }
+
+    /// Revoke this endpoint's I/O synchronously, including held dial handles.
+    /// Unlike QUIC close/wait_idle, this cancels the actual datagram pumps.
+    pub fn close_io(&self) {
+        self.close();
+        self.io.close();
+    }
+
+    /// Wait until the pumps have dropped every backend reference they own.
+    /// External owners of a caller-supplied socket remain the caller's concern.
+    /// Canceling this wait does not undo close; a later call waits on the same
+    /// durable acknowledgment, independently of Quinn's driver lifetime.
+    pub async fn shutdown_io(&self) {
+        self.close_io();
+        self.io.shutdown().await;
+    }
 }
 
 impl Drop for QuicMediaEndpoint {
     fn drop(&mut self) {
-        self.close();
+        self.close_io();
     }
 }
 
@@ -1254,6 +1272,7 @@ mod tests {
             protocol_version: 1,
             member_state_v2: false,
             opus_voice_v1: false,
+            opus_voice_fec_v1: false,
         };
         outgoing.send_control(hello.clone()).await.unwrap();
         assert_eq!(incoming.recv_control().await.unwrap(), hello);
@@ -1263,6 +1282,7 @@ mod tests {
             protocol_version: 1,
             member_state_v2: false,
             opus_voice_v1: false,
+            opus_voice_fec_v1: false,
         };
         incoming.send_control(reply.clone()).await.unwrap();
         assert_eq!(outgoing.recv_control().await.unwrap(), reply);

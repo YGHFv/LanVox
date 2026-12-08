@@ -42,12 +42,22 @@ impl JitterStats {
 #[derive(Debug)]
 pub enum JitterOutput {
     Packet(EncodedAudioFrame),
+    /// The expected packet is missing. The following packet is retained in
+    /// the jitter map for its normal decode on the next playout tick.
+    Recover {
+        following: EncodedAudioFrame,
+    },
     Conceal,
     Waiting,
 }
 
+struct BufferedPacket {
+    frame: EncodedAudioFrame,
+    fec_eligible: bool,
+}
+
 pub struct JitterBuffer {
-    packets: BTreeMap<u16, EncodedAudioFrame>,
+    packets: BTreeMap<u16, BufferedPacket>,
     expected: Option<u16>,
     highest: Option<u16>,
     first_arrival: Option<Instant>,
@@ -57,6 +67,7 @@ pub struct JitterBuffer {
     stable_packets: u16,
     empty_losses: u8,
     timing: Option<(u16, u32, Instant)>,
+    expected_codec: Option<crate::CodecKind>,
     stats: JitterStats,
 }
 
@@ -79,6 +90,7 @@ impl JitterBuffer {
             stable_packets: 0,
             empty_losses: 0,
             timing: None,
+            expected_codec: None,
             stats: JitterStats::default(),
         }
     }
@@ -86,6 +98,18 @@ impl JitterBuffer {
     /// Returns false for late/duplicate/out-of-window packets. Memory is bounded
     /// to six packets even for a malicious sequence jump or a paused renderer.
     pub fn push(&mut self, packet: EncodedAudioFrame, arrival: Instant) -> bool {
+        self.push_with_fec(packet, arrival, false)
+    }
+
+    /// FEC eligibility belongs to this admitted packet, never the peer globally.
+    /// A packet received before authenticated capability negotiation therefore
+    /// cannot become eligible retroactively.
+    pub(crate) fn push_with_fec(
+        &mut self,
+        packet: EncodedAudioFrame,
+        arrival: Instant,
+        fec_eligible: bool,
+    ) -> bool {
         let sequence = packet.sequence;
         if let Some(expected) = self.expected {
             let ahead = sequence.wrapping_sub(expected) as i16;
@@ -131,7 +155,13 @@ impl JitterBuffer {
             self.packets.remove(&furthest);
         }
         self.stats.received += 1;
-        self.packets.insert(sequence, packet);
+        self.packets.insert(
+            sequence,
+            BufferedPacket {
+                frame: packet,
+                fec_eligible,
+            },
+        );
         true
     }
 
@@ -195,9 +225,21 @@ impl JitterBuffer {
         self.expected = Some(expected.wrapping_add(1));
         if let Some(packet) = self.packets.remove(&expected) {
             self.empty_losses = 0;
-            return JitterOutput::Packet(packet);
+            self.expected_codec = Some(packet.frame.codec);
+            return JitterOutput::Packet(packet.frame);
         }
         self.stats.lost += 1;
+        let following = expected.wrapping_add(1);
+        if self.expected_codec == Some(crate::CodecKind::Opus) {
+            if let Some(candidate) = self.packets.get(&following) {
+                if candidate.fec_eligible && candidate.frame.codec == crate::CodecKind::Opus {
+                    self.empty_losses = 0;
+                    return JitterOutput::Recover {
+                        following: candidate.frame.clone(),
+                    };
+                }
+            }
+        }
         self.stats.concealed += 1;
         if self.packets.is_empty() {
             self.empty_losses += 1;
@@ -211,9 +253,16 @@ impl JitterBuffer {
                 self.hold_ticks = 0;
                 self.empty_losses = 0;
                 self.timing = None;
+                self.expected_codec = None;
             }
         }
         JitterOutput::Conceal
+    }
+
+    /// A lookahead attempt that did not produce a complete Opus FEC frame
+    /// falls back to PLC; record that only after the native decode fails.
+    pub(crate) fn record_concealed(&mut self) {
+        self.stats.concealed = self.stats.concealed.saturating_add(1);
     }
 
     pub fn stats(&self) -> JitterStats {
@@ -236,6 +285,15 @@ mod tests {
             sequence,
             timestamp,
             codec: CodecKind::ImaAdpcm,
+            payload: vec![],
+        }
+    }
+
+    fn opus_packet(sequence: u16, timestamp: u32) -> EncodedAudioFrame {
+        EncodedAudioFrame {
+            sequence,
+            timestamp,
+            codec: CodecKind::Opus,
             payload: vec![],
         }
     }
@@ -313,5 +371,89 @@ mod tests {
         }
         assert_eq!(buffer.stats().target_depth_ms, 20);
         assert!(buffer.stats().discarded > 0);
+    }
+
+    #[test]
+    fn fec_lookahead_recovers_one_loss_and_retains_following_packet() {
+        let start = Instant::now();
+        let mut buffer = JitterBuffer::new();
+        assert!(buffer.push_with_fec(
+            opus_packet(12, 2_880),
+            start + Duration::from_millis(20),
+            true
+        ));
+        assert!(buffer.push_with_fec(opus_packet(10, 960), start, false));
+
+        assert_eq!(seq(buffer.pop(start + Duration::from_millis(60))), 10);
+        match buffer.pop(start + Duration::from_millis(80)) {
+            JitterOutput::Recover { following } => assert_eq!(following.sequence, 12),
+            other => panic!("expected FEC lookahead, got {other:?}"),
+        }
+        assert_eq!(seq(buffer.pop(start + Duration::from_millis(100))), 12);
+        let stats = buffer.stats();
+        assert_eq!(stats.lost, 1);
+        assert_eq!(stats.concealed, 0, "FEC does not count as PLC");
+        assert_eq!(stats.received, 2, "lookahead is not consumed early");
+        assert_eq!(stats.out_of_order, 1);
+    }
+
+    #[test]
+    fn fec_requires_packet_scoped_capability_exact_sequence_and_opus_continuity() {
+        let start = Instant::now();
+
+        // A duplicate that arrives with FEC permission cannot upgrade the
+        // already-admitted ineligible packet.
+        let mut duplicate = JitterBuffer::new();
+        assert!(duplicate.push_with_fec(opus_packet(10, 960), start, false));
+        assert!(duplicate.push_with_fec(opus_packet(12, 2_880), start, false));
+        assert!(!duplicate.push_with_fec(opus_packet(12, 2_880), start, true));
+        assert_eq!(seq(duplicate.pop(start + Duration::from_millis(40))), 10);
+        assert!(matches!(
+            duplicate.pop(start + Duration::from_millis(60)),
+            JitterOutput::Conceal
+        ));
+        assert_eq!(duplicate.stats().concealed, 1);
+
+        // A non-Opus frame breaks the codec fence even when the next packet is
+        // Opus and marked FEC-eligible.
+        let mut switched = JitterBuffer::new();
+        assert!(switched.push(opus_packet(20, 0), start));
+        assert!(switched.push(packet(22, 1_920), start + Duration::from_millis(40)));
+        assert!(switched.push_with_fec(
+            opus_packet(23, 2_880),
+            start + Duration::from_millis(60),
+            true
+        ));
+        assert_eq!(seq(switched.pop(start + Duration::from_millis(40))), 20);
+        assert!(matches!(
+            switched.pop(start + Duration::from_millis(60)),
+            JitterOutput::Conceal
+        ));
+        assert_eq!(seq(switched.pop(start + Duration::from_millis(80))), 22);
+        assert_eq!(seq(switched.pop(start + Duration::from_millis(100))), 23);
+    }
+
+    #[test]
+    fn fec_recovers_only_the_last_packet_of_a_burst_across_sequence_wrap() {
+        let start = Instant::now();
+        let mut buffer = JitterBuffer::new();
+        assert!(buffer.push_with_fec(opus_packet(u16::MAX - 2, u32::MAX - 1_919), start, false));
+        assert!(buffer.push_with_fec(opus_packet(0, 960), start + Duration::from_millis(60), true));
+        assert_eq!(
+            seq(buffer.pop(start + Duration::from_millis(40))),
+            u16::MAX - 2
+        );
+        assert!(matches!(
+            buffer.pop(start + Duration::from_millis(60)),
+            JitterOutput::Conceal
+        ));
+        match buffer.pop(start + Duration::from_millis(80)) {
+            JitterOutput::Recover { following } => assert_eq!(following.sequence, 0),
+            other => panic!("expected wrapped FEC lookahead, got {other:?}"),
+        }
+        assert_eq!(seq(buffer.pop(start + Duration::from_millis(100))), 0);
+        let stats = buffer.stats();
+        assert_eq!(stats.lost, 2);
+        assert_eq!(stats.concealed, 1);
     }
 }

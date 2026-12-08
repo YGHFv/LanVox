@@ -2,7 +2,7 @@ use super::*;
 
 use crate::voice_auth::{VoicePeerAnnouncement, VOICE_PEER_AUTH_MAX_SKEW_MS};
 use async_trait::async_trait;
-use lanvox_audio::{dsp::rms, AudioFrame, NoiseSuppressionMode};
+use lanvox_audio::{dsp::rms, AudioFrame, NoiseSuppressionMode, OpusCodec, VoiceCodec};
 use lanvox_net::{
     adapters::StdUdpDatagramSocket, LocalEndpoint, NetError, PeerTopologyEvent, TunnelPrivilegeMode,
 };
@@ -789,9 +789,36 @@ async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
     alice
         .controls()
         .set_audio_state(false, false, NoiseSuppressionMode::Off);
+    // Resuming capture is asynchronous across the encoder, QUIC and playout
+    // workers. Keep feeding at the real cadence until rendered audio recovers,
+    // rather than inspecting silence after a fixed, scheduler-sensitive batch.
+    let mut resumed_levels = Vec::with_capacity(3);
+    let resumed = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            a.push_capture(voice_waveform(0.2));
+            while let Some(frame) = b.try_playback() {
+                if resumed_levels.len() == 3 {
+                    resumed_levels.remove(0);
+                }
+                resumed_levels.push(rms(&frame.samples));
+            }
+            if resumed_levels.len() == 3 && last_mean(&resumed_levels) > 0.1 {
+                break;
+            }
+        }
+    })
+    .await;
     assert!(
-        last_mean(&pump(&a, &b, 12, 0.2).await) > 0.1,
-        "talkspurt resumes"
+        resumed.is_ok(),
+        "talkspurt resumes: rendered RMS={resumed_levels:?}, alice codec={:?}, \
+         bob codec={:?}, alice media={:?}, bob media={:?}",
+        alice.voice_codec_status(),
+        bob.voice_codec_status(),
+        alice.telemetry(),
+        bob.telemetry()
     );
     assert!(
         last_mean(&pump(&b, &a, 12, 0.15).await) > 0.1,
@@ -828,6 +855,104 @@ async fn real_quic_voice_roundtrip_controls_and_shutdown_without_soundcard() {
         0,
         "standalone voice does not own overlay lifecycle"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_releases_real_quic_sockets_while_both_dial_connectors_remain_alive() {
+    let alice_id = QuicIdentity::generate().unwrap();
+    let bob_id = QuicIdentity::generate().unwrap();
+    let mut alice = VoiceSession::start(
+        UdpAdapter::new("alice"),
+        "alice".into(),
+        &alice_id,
+        vec![trusted("bob", &bob_id)],
+        config(),
+    )
+    .await
+    .unwrap();
+    let mut bob = VoiceSession::start(
+        UdpAdapter::new("bob"),
+        "bob".into(),
+        &bob_id,
+        vec![trusted("alice", &alice_id)],
+        config(),
+    )
+    .await
+    .unwrap();
+    let alice_addr = alice.local_addr().unwrap();
+    let bob_addr = bob.local_addr().unwrap();
+    let alice_connector = alice.peer_connector().unwrap();
+    let bob_connector = bob.peer_connector().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        alice_connector.connect_peer("bob", bob_addr).await.unwrap();
+        wait_connected(&alice, &bob).await;
+        assert!(last_mean(&pump(&alice.channels(), &bob.channels(), 18, 0.2).await) > 0.1);
+        tokio::join!(alice.stop(), bob.stop());
+        // Both retained connectors still own Arc<QuicMediaEndpoint>. Actual
+        // backend release must therefore be independent of endpoint final Drop.
+        let _alice_rebound = StdUdpDatagramSocket::bind(alice_addr).await.unwrap();
+        let _bob_rebound = StdUdpDatagramSocket::bind(bob_addr).await.unwrap();
+        assert!(matches!(
+            alice_connector.connect_peer("bob", bob_addr).await,
+            Err(VoiceSessionError::Stopped)
+        ));
+        assert!(matches!(
+            bob_connector.connect_peer("alice", alice_addr).await,
+            Err(VoiceSessionError::Stopped)
+        ));
+    })
+    .await;
+    alice.stop().await;
+    bob.stop().await;
+    result.expect("bounded real QUIC shutdown with retained connectors and immediate rebind");
+}
+
+#[tokio::test]
+async fn canceled_voice_stop_retains_join_and_backend_ack_for_repeat_stop() {
+    let identity = QuicIdentity::generate().unwrap();
+    let remote = QuicIdentity::generate().unwrap();
+    let backend = Arc::new(
+        StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap(),
+    );
+    let addr = backend.local_addr().unwrap();
+    let weak = Arc::downgrade(&backend);
+    let mut voice = VoiceSession::from_socket(
+        backend,
+        "cancel-stop".into(),
+        &identity,
+        vec![trusted("remote", &remote)],
+        config(),
+    )
+    .unwrap();
+    let connector = voice.peer_connector().unwrap();
+    // Current-thread runtime: these spawned async workers have not polled yet.
+    // First poll executes close/abort synchronously, then suspends on a join.
+    let mut stopping = Box::pin(voice.stop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(stopping.as_mut(), &mut cx).is_pending());
+    drop(stopping);
+    assert!(voice.stopped.load(Ordering::Acquire));
+    assert!(
+        voice.endpoint.is_some(),
+        "canceled stop retains the release acknowledgment"
+    );
+    assert!(
+        !voice.tasks.is_empty(),
+        "canceled stop retains unfinished joins"
+    );
+    tokio::time::timeout(Duration::from_secs(2), voice.stop())
+        .await
+        .expect("repeat stop completes actual backend release");
+    assert!(voice.endpoint.is_none() && voice.tasks.is_empty());
+    assert!(weak.upgrade().is_none());
+    let _rebound = StdUdpDatagramSocket::bind(addr).await.unwrap();
+    assert!(matches!(
+        connector.connect_peer("remote", addr).await,
+        Err(VoiceSessionError::Stopped)
+    ));
+    voice.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1327,6 +1452,7 @@ fn member_hello(id: &str, capable: bool) -> SignalingMessage {
         protocol_version: 1,
         member_state_v2: capable,
         opus_voice_v1: false,
+        opus_voice_fec_v1: false,
     }
 }
 
@@ -1932,6 +2058,18 @@ fn codec_hello(id: &str, opus_voice_v1: bool) -> SignalingMessage {
         protocol_version: 1,
         member_state_v2: false,
         opus_voice_v1,
+        opus_voice_fec_v1: false,
+    }
+}
+
+fn codec_hello_fec(id: &str, opus_voice_v1: bool, opus_voice_fec_v1: bool) -> SignalingMessage {
+    SignalingMessage::Hello {
+        peer_id: id.into(),
+        display_name: String::new(),
+        protocol_version: 1,
+        member_state_v2: false,
+        opus_voice_v1,
+        opus_voice_fec_v1,
     }
 }
 
@@ -1952,9 +2090,15 @@ async fn raw_voice_peer(
         .await
         .unwrap()
         .unwrap();
+    let local_fec = voice
+        .media
+        .as_ref()
+        .expect("active voice session owns receive media")
+        .opus_fec_enabled;
     assert!(
-        matches!(hello, SignalingMessage::Hello { protocol_version: 1, opus_voice_v1, .. }
-        if opus_voice_v1 == voice.channels().opus_available())
+        matches!(hello, SignalingMessage::Hello { protocol_version: 1, opus_voice_v1, opus_voice_fec_v1, .. }
+        if opus_voice_v1 == voice.channels().opus_available()
+            && opus_voice_fec_v1 == local_fec)
     );
     (endpoint, peer)
 }
@@ -2058,6 +2202,165 @@ async fn codec_pending_and_legacy_are_connection_scoped_and_conflicting_hello_cl
     .expect("bounded real QUIC legacy/contradiction/reconnect negotiation");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_fec_hello_is_independent_immutable_and_requires_opus() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let mut voice = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("b", &bid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        let (endpoint, invalid) = raw_voice_peer(&voice, &aid, &bid).await;
+        invalid
+            .send_control(codec_hello_fec("b", false, true))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !voice.voice_codec_status().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("FEC capability without Opus capability is rejected");
+
+        let no_fec = endpoint.connect(voice.local_addr().unwrap()).await.unwrap();
+        no_fec.recv_control().await.unwrap();
+        no_fec.send_control(codec_hello("b", true)).await.unwrap();
+        let expected_codec = if voice.channels().opus_available() {
+            VoiceCodecNegotiation::OpusV1
+        } else {
+            VoiceCodecNegotiation::Legacy
+        };
+        wait_codec(&voice, "b", expected_codec).await;
+        no_fec
+            .send_control(codec_hello_fec("b", true, true))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !voice.voice_codec_status().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("changing only FEC capability closes this connection");
+        voice.stop().await;
+        endpoint.close();
+    })
+    .await
+    .expect("bounded QUIC FEC capability validation and conflict handling");
+}
+
+#[cfg(feature = "opus-voice")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_local_fec_capability_requires_the_session_setting() {
+    let aid = QuicIdentity::generate().unwrap();
+    let bid = QuicIdentity::generate().unwrap();
+    let mut cfg = config();
+    cfg.audio.enable_opus_fec = false;
+    let mut voice = VoiceSession::start(
+        UdpAdapter::new("a"),
+        "a".into(),
+        &aid,
+        vec![trusted("b", &bid)],
+        cfg,
+    )
+    .await
+    .unwrap();
+    assert!(voice.channels().opus_available());
+    let (endpoint, raw) = raw_voice_peer(&voice, &aid, &bid).await;
+    raw.send_control(codec_hello_fec("b", true, true))
+        .await
+        .unwrap();
+    wait_codec(&voice, "b", VoiceCodecNegotiation::OpusV1).await;
+    voice.stop().await;
+    endpoint.close();
+}
+
+#[cfg(feature = "opus-voice")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codec_quic_fec_recovers_only_for_authenticated_fec_eligible_packets() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let fec_id = QuicIdentity::generate().unwrap();
+        let no_fec_id = QuicIdentity::generate().unwrap();
+        let mut voice = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("fec", &fec_id), trusted("no-fec", &no_fec_id)],
+            config(),
+        )
+        .await
+        .unwrap();
+        assert!(voice.channels().opus_available());
+        let (fec_endpoint, fec_peer) = raw_voice_peer(&voice, &aid, &fec_id).await;
+        let (plain_endpoint, plain_peer) = raw_voice_peer(&voice, &aid, &no_fec_id).await;
+        fec_peer
+            .send_control(codec_hello_fec("fec", true, true))
+            .await
+            .unwrap();
+        plain_peer
+            .send_control(codec_hello("no-fec", true))
+            .await
+            .unwrap();
+        wait_codec(&voice, "fec", VoiceCodecNegotiation::OpusV1).await;
+        wait_codec(&voice, "no-fec", VoiceCodecNegotiation::OpusV1).await;
+
+        // Encode all three consecutive packets with the real FEC-enabled native
+        // encoder, omit packet N=1 on the wire, and use N+1=2 as lookahead.
+        let mut encoder = OpusCodec::new_with_fec(48, true).unwrap();
+        let packets: Vec<_> = (0..3_u16)
+            .map(|sequence| EncodedAudioFrame {
+                sequence,
+                timestamp: u32::from(sequence) * 960,
+                codec: CodecKind::Opus,
+                payload: encoder.encode(&voice_waveform(0.2)).unwrap(),
+            })
+            .collect();
+        for frame in [&packets[0], &packets[2]] {
+            let (header, payload) = voice_wire_frame(frame);
+            fec_peer.enqueue_media(header, payload.clone()).unwrap();
+            plain_peer.enqueue_media(header, payload).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if voice
+                    .telemetry()
+                    .peers
+                    .get("fec")
+                    .is_some_and(|peer| peer.fec_recovered == 1)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("actual authenticated Opus N+1 payload recovers one missing frame");
+        let telemetry = voice.telemetry();
+        let recovered = &telemetry.peers["fec"];
+        assert_eq!(recovered.fec_recovered, 1);
+        assert_eq!(recovered.jitter.concealed, 0);
+        let plain = &telemetry.peers["no-fec"];
+        assert_eq!(plain.fec_recovered, 0);
+        assert!(
+            plain.jitter.concealed >= 1,
+            "no-FEC packets use ordinary PLC"
+        );
+        voice.stop().await;
+        fec_endpoint.close();
+        plain_endpoint.close();
+    })
+    .await
+    .expect("bounded real QUIC Opus FEC recovery and per-packet eligibility");
+}
+
 #[cfg(feature = "opus-voice")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codec_three_real_quic_peers_select_legacy_opus_and_late_hello_independently() {
@@ -2089,7 +2392,7 @@ async fn codec_three_real_quic_peers_select_legacy_opus_and_late_hello_independe
             .await
             .unwrap();
         modern
-            .send_control(codec_hello("modern", true))
+            .send_control(codec_hello_fec("modern", true, true))
             .await
             .unwrap();
         wait_codec(&voice, "legacy", VoiceCodecNegotiation::Legacy).await;
@@ -2114,7 +2417,9 @@ async fn codec_three_real_quic_peers_select_legacy_opus_and_late_hello_independe
             rms(&decoded.samples) > 0.07,
             "actual native decoded waveform, not a relabeled legacy body"
         );
-        late.send_control(codec_hello("late", true)).await.unwrap();
+        late.send_control(codec_hello_fec("late", true, true))
+            .await
+            .unwrap();
         wait_codec(&voice, "late", VoiceCodecNegotiation::OpusV1).await;
         capture_voice_ticks(&voice.channels(), 6).await;
         next_voice_codec(&late, CodecKind::Opus).await;
@@ -2203,6 +2508,12 @@ async fn codec_early_opus_is_dropped_and_reconnect_retires_old_audio_source() {
             payload: legacy_encoder.encode(&voice_waveform(0.2)).unwrap(),
         };
         assert!(!voice.channels().push_remote_from(
+            "b",
+            new_frame.clone(),
+            Instant::now(),
+            &old_source
+        ));
+        assert!(!voice.channels().push_remote_fec_from(
             "b",
             new_frame.clone(),
             Instant::now(),
@@ -2302,7 +2613,7 @@ async fn codec_operation_revocation_blocks_both_variants_without_closing_presenc
             .send_control(codec_hello("legacy", false))
             .await
             .unwrap();
-        let mut hello = codec_hello("modern", true);
+        let mut hello = codec_hello_fec("modern", true, true);
         if let SignalingMessage::Hello {
             member_state_v2, ..
         } = &mut hello

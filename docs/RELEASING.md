@@ -16,7 +16,7 @@
 
 - `lanvox-windows-x64-<commit>`：EXE、MSI 和 SHA-256。
 - `lanvox-android-arm64-<commit>`：APK、AAB 和 SHA-256，复用仓库中原有四项 Android 签名 secrets。不会创建或替换签名密钥；本地与 CI 正式包应使用同一密钥。可升级还要求 Android versionCode 满足系统规则，同版本提交不会自动递增产品版本。
-- `lanvox-docker-linux-amd64-<commit>`：gzip 镜像、Compose 文件和 SHA-256。解压 artifacts ZIP 后执行 `docker load -i lanvox-server-linux-amd64.tar.gz`，导入标签为 `lanvox-server:local`；同目录运行 `docker compose -f docker-compose.yml up -d --no-build`。启用媒体中继需设置真实 `LANVOX_RELAY_V2_ENDPOINT` 并叠加 `docker-compose.relay.yml`。
+- `lanvox-docker-linux-amd64-<commit>`：gzip 镜像、Compose 文件、EasyTier 启动脚本和镜像 SHA-256。解压 artifacts ZIP 后执行 `docker load -i lanvox-server-linux-amd64.tar.gz`，导入标签为 `lanvox-server:local`；同目录运行 `docker compose -f docker-compose.yml up -d --no-build`。启用 IPv4 媒体中继叠加 `docker-compose.relay.yml`；在 IPv6 发布中继 UDP 时叠加 `docker-compose.relay-ipv6.yml` 并配置 Docker bridge 的未占用 `/64`，HTTP 仍沿用基础监听。详见 [DOCKER-RELAY.md](DOCKER-RELAY.md)。EasyTier 组网中继使用独立 sidecar，按 [DOCKER-EASYTIER.md](DOCKER-EASYTIER.md) 配置集群 secret 后另行拉取固定镜像。
 
 main 自动构建不创建 Release、标签或推送 GHCR。正式镜像发布使用上述 Release 工作流；Docker 镜像任务通过质量检查后即可构建，不再等待 Windows/Android 安装包。下载区域只显示已经成功上传的平台；仍在运行或失败的平台需要查看相应 job 日志。
 

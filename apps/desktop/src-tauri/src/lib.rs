@@ -2404,6 +2404,7 @@ mod tests {
                         "target_depth_ms": 40,
                         "jitter_ms": 2.5,
                     },
+                    "fec_recovered": 4,
                     "loss_ratio": 0.25,
                     "volume_percent": 150,
                     "decode_errors": 2,
@@ -2422,6 +2423,15 @@ mod tests {
             serde_json::to_value(telemetry).expect("serialize populated audio telemetry"),
             expected
         );
+
+        let mut legacy = expected;
+        legacy["peers"]["peer-a"]
+            .as_object_mut()
+            .expect("peer telemetry object")
+            .remove("fec_recovered");
+        let telemetry: AudioTelemetry =
+            serde_json::from_value(legacy).expect("legacy audio DTO defaults FEC recovery count");
+        assert_eq!(telemetry.peers["peer-a"].fec_recovered, 0);
     }
 
     #[test]

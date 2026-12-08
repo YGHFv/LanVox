@@ -33,7 +33,7 @@ internal class DockerSessionVault(context: Context) {
         private const val KEY_ALIAS = "com.ygvlive.lanvox.docker-session.v1"
         private const val FILE_CAP = 2048
         private const val RECORD_CAP = 1024
-        private const val SCHEMA = 1
+        private const val SCHEMA = 2
         private const val MAX_EXPIRY = 9007199254740991L
         private val LOCK = Any()
         private val MAGIC = byteArrayOf(0x4c, 0x56, 0x53, 0x56)
@@ -46,7 +46,8 @@ internal class DockerSessionVault(context: Context) {
             val header = ByteBuffer.wrap(blob)
             if (header.remaining() < 4 + 4 + 2 + 12 + 16) fail("vault_corrupt")
             val magic = ByteArray(4); header.get(magic)
-            if (!magic.contentEquals(MAGIC) || header.int != SCHEMA) fail("vault_corrupt")
+            val schema = header.int
+            if (!magic.contentEquals(MAGIC) || schema !in 1..SCHEMA) fail("vault_corrupt")
             val urlLength = header.short.toInt() and 0xffff
             if (urlLength !in 1..256 || header.remaining() < urlLength + 12 + 16) fail("vault_corrupt")
             val urlBytes = ByteArray(urlLength); header.get(urlBytes)
@@ -55,12 +56,13 @@ internal class DockerSessionVault(context: Context) {
             val ciphertext = ByteArray(header.remaining()); header.get(ciphertext)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, existingKey(), GCMParameterSpec(128, iv))
-            cipher.updateAAD(aad(urlBytes))
+            cipher.updateAAD(aad(urlBytes, schema))
             val plaintext = cipher.doFinal(ciphertext)
             try {
                 if (plaintext.size > RECORD_CAP) fail("vault_corrupt")
                 val record = JSONObject(decodeUtf8(plaintext))
                 validate(record, false, "vault_corrupt")
+                if (integer(record.get("schema"), "vault_corrupt") != schema.toLong()) fail("vault_corrupt")
                 if (record.getString("serverUrl") != serverUrl) fail("vault_corrupt")
                 record
             } finally { plaintext.fill(0) }
@@ -93,6 +95,7 @@ internal class DockerSessionVault(context: Context) {
 
     fun write(record: JSONObject) = synchronized(LOCK) {
         validate(record, true, "vault_invalid_record")
+        val schema = integer(record.get("schema"), "vault_invalid_record").toInt()
         val plaintext = record.toString().toByteArray(Charsets.UTF_8)
         val blob = try {
             val url = record.getString("serverUrl").toByteArray(Charsets.UTF_8)
@@ -101,10 +104,10 @@ internal class DockerSessionVault(context: Context) {
             cipher.init(Cipher.ENCRYPT_MODE, writeKey())
             val iv = cipher.iv
             if (iv.size != 12) fail("vault_key_unavailable")
-            cipher.updateAAD(aad(url))
+            cipher.updateAAD(aad(url, schema))
             val ciphertext = cipher.doFinal(plaintext)
             ByteBuffer.allocate(4 + 4 + 2 + url.size + iv.size + ciphertext.size)
-                .put(MAGIC).putInt(SCHEMA).putShort(url.size.toShort())
+                .put(MAGIC).putInt(schema).putShort(url.size.toShort())
                 .put(url).put(iv).put(ciphertext).array()
         } catch (failure: VaultFailure) { throw failure }
         catch (_: GeneralSecurityException) { fail("vault_key_unavailable") }
@@ -171,8 +174,8 @@ internal class DockerSessionVault(context: Context) {
         catch (_: Exception) { fail("vault_key_unavailable") }
     }
 
-    private fun aad(url: ByteArray): ByteArray = ByteBuffer.allocate(DOMAIN.size + 4 + 2 + url.size)
-        .put(DOMAIN).putInt(SCHEMA).putShort(url.size.toShort()).put(url).array()
+    private fun aad(url: ByteArray, schema: Int): ByteArray = ByteBuffer.allocate(DOMAIN.size + 4 + 2 + url.size)
+        .put(DOMAIN).putInt(schema).putShort(url.size.toShort()).put(url).array()
 
     private fun decodeUtf8(bytes: ByteArray): String = Charsets.UTF_8.newDecoder()
         .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
@@ -180,13 +183,17 @@ internal class DockerSessionVault(context: Context) {
 
     private fun validate(record: JSONObject, writing: Boolean, category: String) {
         try {
-            if (record.length() != 4 || !record.has("schema") || !record.has("serverUrl") ||
+            if (!record.has("schema") || !record.has("serverUrl") ||
                 !record.has("token") || !record.has("expiresAt")) fail(category)
             val schema = integer(record.get("schema"), category)
             val expiry = integer(record.get("expiresAt"), category)
-            if (schema != 1L || expiry !in 1..MAX_EXPIRY || (writing && expiry <= System.currentTimeMillis())) fail(category)
+            if (schema !in 1L..SCHEMA.toLong() || expiry !in 1..MAX_EXPIRY ||
+                (writing && expiry <= System.currentTimeMillis())) fail(category)
             val server = record.get("serverUrl") as? String ?: fail(category)
             val token = record.get("token") as? String ?: fail(category)
+            val hasLoginSecret = schema == 2L
+            if ((!hasLoginSecret && record.length() != 4) ||
+                (hasLoginSecret && (record.length() != 6 || !record.has("username") || !record.has("password")))) fail(category)
             if (server.toByteArray(Charsets.UTF_8).size !in 1..256 || server.any { it <= ' ' || it == '\u007f' } ||
                 server.endsWith('/')) fail(category)
             val uri = URI(server)
@@ -194,6 +201,13 @@ internal class DockerSessionVault(context: Context) {
                 uri.rawQuery != null || uri.rawFragment != null || uri.port > 65535 || uri.port == 0) fail(category)
             if (token.length !in 1..512 || token.any { it.code !in 0x21..0x7e } ||
                 record.toString().toByteArray(Charsets.UTF_8).size > RECORD_CAP) fail(category)
+            if (hasLoginSecret) {
+                val username = record.get("username") as? String ?: fail(category)
+                val password = record.get("password") as? String ?: fail(category)
+                if (!username.matches(Regex("[A-Za-z0-9_.-]{1,32}")) ||
+                    password.toByteArray(Charsets.UTF_8).size !in 4..1024 ||
+                    password.any { it.isISOControl() }) fail(category)
+            }
         } catch (failure: VaultFailure) { throw failure }
         catch (_: Exception) { fail(category) }
     }

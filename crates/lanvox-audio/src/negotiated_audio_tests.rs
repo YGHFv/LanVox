@@ -30,6 +30,16 @@ fn packet(sequence: u16) -> EncodedAudioFrame {
     }
 }
 
+#[cfg(feature = "opus-voice")]
+fn opus_packet(encoder: &mut crate::OpusCodec, sequence: u16, timestamp: u32) -> EncodedAudioFrame {
+    EncodedAudioFrame {
+        sequence,
+        timestamp,
+        codec: CodecKind::Opus,
+        payload: encoder.encode(&tone()).unwrap(),
+    }
+}
+
 #[test]
 fn encoded_variants_share_one_clock_one_queue_and_permanent_permission() {
     let desired = AudioControls::new(&config());
@@ -119,6 +129,7 @@ fn retired_source_cannot_play_queued_mix_or_replace_remove_new_source() {
             frame: packet(2),
             arrival: start,
             source: Some(old.clone()),
+            fec_eligible: false,
         }))
         .is_ok());
     host.channels.remove_peer_from("peer", &old);
@@ -276,4 +287,286 @@ fn invalid_opus_configuration_fails_actual_runtime_initialization() {
             Err(AudioError::InvalidFrame("Opus bitrate must be 16..96 kbps"))
         ));
     }
+}
+
+#[cfg(feature = "opus-voice")]
+#[test]
+fn negotiated_opus_fec_recovers_one_missing_wrapped_frame_and_keeps_following_packet() {
+    let mut host = LoopbackAudioHarness::new(config()).unwrap();
+    let source = AudioReceiveSource::new(Arc::new(AtomicBool::new(false)));
+    let mut encoder = crate::OpusCodec::new_with_fec(48, true).unwrap();
+    let first = opus_packet(&mut encoder, u16::MAX, u32::MAX - 959);
+    let _lost = opus_packet(&mut encoder, 0, 0);
+    let following = opus_packet(&mut encoder, 1, 960);
+    assert!(CodecKind::Opus.validate_payload(&following.payload).is_ok());
+    assert!(crate::codec::opus_packet_has_lbrr(&following.payload).unwrap());
+
+    // Exercise the redundant audio itself, independently of the telemetry:
+    // a decode_fec success without LBRR would only be libopus PLC.
+    let mut decoder = crate::OpusCodec::new(48).unwrap();
+    decoder.decode(&first.payload).unwrap();
+    let recovered_audio = decoder.decode_fec(&following.payload).unwrap();
+    assert!(crate::dsp::rms(&recovered_audio.samples) > 0.01);
+    assert!(decoder.decode(&following.payload).is_ok());
+
+    let start = Instant::now();
+    assert!(host
+        .channels
+        .push_remote_from("peer", first, start, &source));
+    host.tick(start);
+    // Sequence 0 is deliberately absent. This authenticated per-packet API
+    // represents a peer whose negotiated Hello advertised Opus FEC.
+    assert!(host.channels.push_remote_fec_from(
+        "peer",
+        following,
+        start + Duration::from_millis(40),
+        &source,
+    ));
+    host.tick(start + Duration::from_millis(40));
+    let before_recovery = host.controls.telemetry().peers["peer"].clone();
+    assert_eq!(before_recovery.fec_recovered, 0);
+    assert_eq!(before_recovery.jitter.concealed, 0);
+
+    host.tick(start + Duration::from_millis(60));
+    let recovered = host.controls.telemetry().peers["peer"].clone();
+    assert_eq!(recovered.fec_recovered, 1);
+    assert_eq!(recovered.jitter.lost, 1);
+    assert_eq!(recovered.jitter.concealed, 0, "FEC is not PLC");
+    assert_eq!(recovered.decode_errors, 0);
+
+    host.tick(start + Duration::from_millis(80));
+    let following_played = &host.processor.peers["peer"];
+    assert_eq!(following_played.last_played, Some(CodecKind::Opus));
+    assert_eq!(following_played.jitter.stats().received, 2);
+    assert_eq!(following_played.fec_recovered, 1);
+}
+
+#[cfg(feature = "opus-voice")]
+#[test]
+fn actual_opus_fec_recovers_only_last_frame_of_a_burst() {
+    let mut host = LoopbackAudioHarness::new(config()).unwrap();
+    let source = AudioReceiveSource::new(Arc::new(AtomicBool::new(false)));
+    let mut encoder = crate::OpusCodec::new_with_fec(48, true).unwrap();
+    let first = opus_packet(&mut encoder, 200, 192_000);
+    let _lost_first = opus_packet(&mut encoder, 201, 192_960);
+    let _lost_second = opus_packet(&mut encoder, 202, 193_920);
+    let following = opus_packet(&mut encoder, 203, 194_880);
+    assert!(crate::codec::opus_packet_has_lbrr(&following.payload).unwrap());
+    let start = Instant::now();
+
+    assert!(host
+        .channels
+        .push_remote_from("peer", first, start, &source));
+    host.tick(start);
+    assert!(host.channels.push_remote_fec_from(
+        "peer",
+        following,
+        start + Duration::from_millis(60),
+        &source,
+    ));
+    host.tick(start + Duration::from_millis(40));
+    host.tick(start + Duration::from_millis(60));
+    let first_loss = host.controls.telemetry().peers["peer"].clone();
+    assert_eq!(first_loss.fec_recovered, 0);
+    assert_eq!(first_loss.jitter.concealed, 1);
+
+    host.tick(start + Duration::from_millis(80));
+    let second_loss = host.controls.telemetry().peers["peer"].clone();
+    assert_eq!(second_loss.fec_recovered, 1);
+    assert_eq!(second_loss.jitter.lost, 2);
+    assert_eq!(second_loss.jitter.concealed, 1);
+    host.tick(start + Duration::from_millis(100));
+    assert_eq!(host.processor.peers["peer"].jitter.stats().received, 2);
+}
+
+#[cfg(feature = "opus-voice")]
+#[test]
+fn actual_opus_fec_reordered_lookahead_rejects_duplicate_and_no_lookahead_uses_plc() {
+    let start = Instant::now();
+    let mut reordered = LoopbackAudioHarness::new(config()).unwrap();
+    let source = AudioReceiveSource::new(Arc::new(AtomicBool::new(false)));
+    let mut encoder = crate::OpusCodec::new_with_fec(48, true).unwrap();
+    let first = opus_packet(&mut encoder, 100, 96_000);
+    let _lost = opus_packet(&mut encoder, 101, 96_960);
+    let following = opus_packet(&mut encoder, 102, 97_920);
+    assert!(crate::codec::opus_packet_has_lbrr(&following.payload).unwrap());
+    let duplicate = following.clone();
+
+    assert!(reordered.channels.push_remote_fec_from(
+        "peer",
+        following,
+        start + Duration::from_millis(20),
+        &source,
+    ));
+    assert!(reordered
+        .channels
+        .push_remote_from("peer", first, start, &source));
+    assert!(reordered.channels.push_remote_fec_from(
+        "peer",
+        duplicate,
+        start + Duration::from_millis(21),
+        &source,
+    ));
+    reordered.tick(start + Duration::from_millis(40));
+    reordered.tick(start + Duration::from_millis(60));
+    assert_eq!(
+        reordered.controls.telemetry().peers["peer"].fec_recovered,
+        0
+    );
+    reordered.tick(start + Duration::from_millis(80));
+    let recovered = reordered.controls.telemetry().peers["peer"].clone();
+    assert_eq!(recovered.fec_recovered, 1);
+    assert_eq!(recovered.jitter.duplicates, 1);
+    assert_eq!(recovered.jitter.out_of_order, 1);
+    reordered.tick(start + Duration::from_millis(100));
+    assert_eq!(reordered.processor.peers["peer"].jitter.stats().received, 2);
+
+    let mut no_lookahead = LoopbackAudioHarness::new(config()).unwrap();
+    let source = AudioReceiveSource::new(Arc::new(AtomicBool::new(false)));
+    let mut encoder = crate::OpusCodec::new_with_fec(48, true).unwrap();
+    let only_packet = opus_packet(&mut encoder, 300, 288_000);
+    assert!(no_lookahead
+        .channels
+        .push_remote_fec_from("peer", only_packet, start, &source));
+    no_lookahead.tick(start);
+    no_lookahead.tick(start + Duration::from_millis(40));
+    no_lookahead.tick(start + Duration::from_millis(60));
+    let no_lookahead_telemetry = no_lookahead.controls.telemetry();
+    let peer = &no_lookahead_telemetry.peers["peer"];
+    assert_eq!(peer.fec_recovered, 0);
+    assert_eq!(peer.jitter.concealed, 1);
+}
+
+#[cfg(feature = "opus-voice")]
+#[test]
+fn valid_opus_without_lbrr_uses_plc_without_counting_fec_or_consuming_lookahead() {
+    let mut host = LoopbackAudioHarness::new(config()).unwrap();
+    let source = AudioReceiveSource::new(Arc::new(AtomicBool::new(false)));
+    let mut encoder = crate::OpusCodec::new_with_fec(48, false).unwrap();
+    let first = opus_packet(&mut encoder, 10, 9_600);
+    let _lost = opus_packet(&mut encoder, 11, 10_560);
+    let following = opus_packet(&mut encoder, 12, 11_520);
+    assert!(!crate::codec::opus_packet_has_lbrr(&following.payload).unwrap());
+
+    let mut decoder = crate::OpusCodec::new(48).unwrap();
+    let mut plc_decoder = crate::OpusCodec::new(48).unwrap();
+    decoder.decode(&first.payload).unwrap();
+    plc_decoder.decode(&first.payload).unwrap();
+    assert!(matches!(
+        decoder.decode_fec(&following.payload),
+        Err(AudioError::NoRedundancy)
+    ));
+    assert_eq!(
+        decoder.plc(),
+        plc_decoder.plc(),
+        "rejecting absent LBRR must not advance or mutate decoder state"
+    );
+    assert_eq!(
+        decoder.decode(&following.payload).unwrap(),
+        plc_decoder.decode(&following.payload).unwrap()
+    );
+
+    let start = Instant::now();
+    assert!(host
+        .channels
+        .push_remote_from("peer", first, start, &source));
+    host.tick(start);
+    // Even an authenticated FEC declaration does not imply that every actual
+    // Opus packet carries redundancy; this valid following packet has none.
+    assert!(host.channels.push_remote_fec_from(
+        "peer",
+        following,
+        start + Duration::from_millis(40),
+        &source,
+    ));
+    host.tick(start + Duration::from_millis(40));
+    host.tick(start + Duration::from_millis(60));
+    let peer = host.controls.telemetry().peers["peer"].clone();
+    assert_eq!(peer.fec_recovered, 0);
+    assert_eq!(peer.jitter.lost, 1);
+    assert_eq!(peer.jitter.concealed, 1);
+    assert_eq!(peer.decode_errors, 0, "absent LBRR is normal PLC fallback");
+    host.tick(start + Duration::from_millis(80));
+    assert_eq!(host.controls.telemetry().peers["peer"].decode_errors, 0);
+    let peer = &host.processor.peers["peer"];
+    assert_eq!(peer.fec_recovered, 0);
+    assert_eq!(peer.jitter.stats().received, 2);
+    assert_eq!(peer.last_played, Some(CodecKind::Opus));
+}
+
+#[cfg(feature = "opus-voice")]
+#[test]
+fn opus_lbrr_probe_rejects_invalid_packets_before_native_access() {
+    for payload in [
+        vec![],
+        vec![0; crate::MAX_OPUS_PAYLOAD_BYTES + 1],
+        vec![0xff],
+    ] {
+        assert!(crate::codec::opus_packet_has_lbrr(&payload).is_err());
+    }
+}
+
+#[cfg(feature = "opus-voice")]
+#[test]
+fn remote_fec_requires_authenticated_capability_and_source_fence() {
+    let mut host = LoopbackAudioHarness::new(config()).unwrap();
+    let old_finished = Arc::new(AtomicBool::new(false));
+    let old = AudioReceiveSource::new(old_finished.clone());
+    let current = AudioReceiveSource::new(Arc::new(AtomicBool::new(false)));
+    let mut encoder = crate::OpusCodec::new_with_fec(48, true).unwrap();
+    let mut old_first = opus_packet(&mut encoder, 10, 9_600);
+    let old_following = opus_packet(&mut encoder, 12, 11_520);
+    let current_first = opus_packet(&mut encoder, 100, 96_000);
+    let current_following = opus_packet(&mut encoder, 102, 97_920);
+    let start = Instant::now();
+
+    assert!(host
+        .channels
+        .push_remote_fec_from("peer", old_first.clone(), start, &old,));
+    assert!(host.channels.push_remote_fec_from(
+        "peer",
+        old_following,
+        start + Duration::from_millis(20),
+        &old,
+    ));
+    // FEC eligibility cannot be attached to a legacy/non-Opus payload.
+    old_first.codec = CodecKind::ImaAdpcm;
+    assert!(!host.channels.push_remote_fec_from(
+        "peer",
+        old_first,
+        start + Duration::from_millis(20),
+        &old,
+    ));
+    host.tick(start);
+
+    host.channels.remove_peer_from("peer", &old);
+    assert!(host.channels.push_remote_from(
+        "peer",
+        current_first,
+        start + Duration::from_millis(40),
+        &current
+    ));
+    // This packet is in the same replacement connection but was admitted by
+    // the ordinary path, so it cannot serve as FEC lookahead.
+    assert!(host.channels.push_remote_from(
+        "peer",
+        current_following,
+        start + Duration::from_millis(40),
+        &current,
+    ));
+    host.tick(start + Duration::from_millis(40));
+    host.tick(start + Duration::from_millis(60));
+    host.tick(start + Duration::from_millis(80));
+    host.tick(start + Duration::from_millis(100));
+    let telemetry = &host.controls.telemetry().peers["peer"];
+    assert_eq!(telemetry.fec_recovered, 0);
+    assert_eq!(
+        telemetry.jitter.concealed, 1,
+        "unnegotiated recovery uses PLC"
+    );
+    host.tick(start + Duration::from_millis(120));
+    let peer = &host.processor.peers["peer"];
+    assert!(peer.source.as_ref().unwrap().same(&current));
+    assert_eq!(peer.jitter.stats().received, 2);
+    assert_eq!(peer.fec_recovered, 0);
 }

@@ -1,6 +1,7 @@
 //! 48 kHz, mono, 20 ms voice engine. Hardware callbacks are isolated from DSP,
 //! codec and network work by bounded queues. Capture AGC and VAD-driven DTX are
-//! runtime-switchable. AEC, Opus FEC/DTX and process-loopback capture are not implemented.
+//! runtime-switchable. Opus in-band FEC is available when enabled by the voice
+//! session; AEC, native Opus DTX and process-loopback capture are not implemented.
 
 pub mod codec;
 pub mod device;
@@ -34,6 +35,9 @@ pub enum AudioError {
     UnsupportedCodec(u8),
     #[error("audio codec error: {0}")]
     Codec(&'static str),
+    /// A valid packet has no redundant frame; use PLC without a decode error.
+    #[error("audio packet has no in-band redundancy")]
+    NoRedundancy,
     #[error("this voice pipeline requires 48 kHz / 20 ms frames")]
     UnsupportedConfiguration,
     #[error("audio device error: {0}")]
@@ -77,7 +81,7 @@ pub struct AudioPipelineConfig {
     /// Suppress voice packets while the VAD is not speaking.
     #[serde(default = "enabled_by_default")]
     pub dtx_enabled: bool,
-    /// Legacy preference only: Opus in-band FEC is not implemented and stays off.
+    /// Enable Opus in-band FEC for authenticated connections that negotiate it.
     pub enable_opus_fec: bool,
     /// Legacy preference only: native Opus DTX stays off; use capture dtx_enabled.
     pub enable_opus_dtx: bool,

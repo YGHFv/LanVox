@@ -109,7 +109,21 @@ fn validate_opus(_: &[u8]) -> Result<(), AudioError> {
     Err(AudioError::UnsupportedCodec(CodecKind::Opus as u8))
 }
 
-/// The constrained LanVox profile. In-band FEC and native Opus DTX stay off.
+#[cfg(feature = "opus-voice")]
+pub(crate) fn opus_packet_has_lbrr(payload: &[u8]) -> Result<bool, AudioError> {
+    // The native probe reads the TOC before parsing. Validate the nonempty,
+    // bounded mono 20 ms packet before crossing the FFI boundary.
+    CodecKind::Opus.validate_payload(payload)?;
+    // SAFETY: `payload` remains live for the synchronous, read-only native
+    // call; validation bounds its nonzero length to 512, which fits opus_int32.
+    match unsafe { opusic_sys::opus_packet_has_lbrr(payload.as_ptr(), payload.len() as i32) } {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => Err(AudioError::InvalidFrame("invalid Opus LBRR packet")),
+    }
+}
+
+/// The constrained LanVox profile. Native Opus DTX stays off.
 pub struct OpusCodec {
     #[cfg(feature = "opus-voice")]
     encoder: opus::Encoder,
@@ -120,6 +134,13 @@ pub struct OpusCodec {
 
 impl OpusCodec {
     pub fn new(bitrate_kbps: u32) -> Result<Self, AudioError> {
+        Self::new_with_fec(bitrate_kbps, false)
+    }
+
+    /// Creates an Opus codec with per-session in-band FEC policy. The fixed
+    /// packet-loss hint is intentionally bounded and is only sent when FEC is
+    /// enabled; it does not change the negotiated payload format.
+    pub fn new_with_fec(bitrate_kbps: u32, enable_fec: bool) -> Result<Self, AudioError> {
         if !(16..=96).contains(&bitrate_kbps) {
             return Err(AudioError::InvalidFrame("Opus bitrate must be 16..96 kbps"));
         }
@@ -135,9 +156,11 @@ impl OpusCodec {
             encoder.set_vbr(true).map_err(fail)?;
             encoder.set_vbr_constraint(true).map_err(fail)?;
             encoder.set_complexity(5).map_err(fail)?;
-            encoder.set_inband_fec(false).map_err(fail)?;
+            encoder.set_inband_fec(enable_fec).map_err(fail)?;
             encoder.set_dtx(false).map_err(fail)?;
-            encoder.set_packet_loss_perc(0).map_err(fail)?;
+            encoder
+                .set_packet_loss_perc(if enable_fec { 10 } else { 0 })
+                .map_err(fail)?;
             let decoder = opus::Decoder::new(48_000, opus::Channels::Mono).map_err(fail)?;
             Ok(Self {
                 encoder,
@@ -146,7 +169,10 @@ impl OpusCodec {
             })
         }
         #[cfg(not(feature = "opus-voice"))]
-        Err(AudioError::UnsupportedCodec(CodecKind::Opus as u8))
+        {
+            let _ = enable_fec;
+            Err(AudioError::UnsupportedCodec(CodecKind::Opus as u8))
+        }
     }
 }
 
@@ -193,6 +219,32 @@ impl VoiceCodec for OpusCodec {
         }
         #[cfg(not(feature = "opus-voice"))]
         Err(AudioError::UnsupportedCodec(2))
+    }
+
+    fn decode_fec(&mut self, following_payload: &[u8]) -> Result<AudioFrame, AudioError> {
+        CodecKind::Opus.validate_payload(following_payload)?;
+        #[cfg(feature = "opus-voice")]
+        {
+            // libopus can return successful PLC for decode_fec=true when no
+            // LBRR exists. Only an actual redundant frame counts as recovery;
+            // reject before touching decoder state so the caller runs PLC once.
+            if !opus_packet_has_lbrr(following_payload)? {
+                return Err(AudioError::NoRedundancy);
+            }
+            let mut output = AudioFrame::default();
+            let count = self
+                .decoder
+                .decode_float(following_payload, &mut output.samples, true)
+                .map_err(|_| AudioError::Codec("Opus FEC decode failed"))?;
+            if count != FRAME_SAMPLES {
+                return Err(AudioError::InvalidFrame("invalid Opus FEC output duration"));
+            }
+            output.samples.iter_mut().for_each(|s| *s = sanitize(*s));
+            self.losses = 0;
+            Ok(output)
+        }
+        #[cfg(not(feature = "opus-voice"))]
+        Err(AudioError::UnsupportedCodec(CodecKind::Opus as u8))
     }
 
     fn plc(&mut self) -> AudioFrame {
@@ -248,6 +300,11 @@ pub trait VoiceCodec: Send {
     fn kind(&self) -> CodecKind;
     fn encode(&mut self, frame: &AudioFrame) -> Result<Vec<u8>, AudioError>;
     fn decode(&mut self, payload: &[u8]) -> Result<AudioFrame, AudioError>;
+    /// Decodes the previous 20 ms frame from an Opus packet that carries
+    /// in-band FEC. Non-Opus codecs do not have an FEC path.
+    fn decode_fec(&mut self, _following_payload: &[u8]) -> Result<AudioFrame, AudioError> {
+        Err(AudioError::Codec("codec does not support in-band FEC"))
+    }
     /// Conceals one lost 20 ms block; bounded attenuation eventually silences it.
     fn plc(&mut self) -> AudioFrame;
 }
@@ -573,6 +630,20 @@ mod tests {
                 .iter()
                 .all(|s| s.is_finite()));
         }
+    }
+
+    #[cfg(feature = "opus-voice")]
+    #[test]
+    fn opus_fec_configuration_is_explicit_and_bounded() {
+        let mut disabled = OpusCodec::new_with_fec(48, false).unwrap();
+        assert!(!disabled.encoder.get_inband_fec().unwrap());
+        assert_eq!(disabled.encoder.get_packet_loss_perc().unwrap(), 0);
+        assert!(!disabled.encoder.get_dtx().unwrap());
+
+        let mut enabled = OpusCodec::new_with_fec(48, true).unwrap();
+        assert!(enabled.encoder.get_inband_fec().unwrap());
+        assert_eq!(enabled.encoder.get_packet_loss_perc().unwrap(), 10);
+        assert!(!enabled.encoder.get_dtx().unwrap());
     }
 
     #[cfg(feature = "opus-voice")]

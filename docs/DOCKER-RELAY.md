@@ -34,6 +34,17 @@ docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.relay.yml u
 
 替换为客户端实际能访问的域名、HTTP 地址和 UDP 端口。该命令展示部署配置，不能代替本阶段镜像与外网验收记录。Compose overlay 默认把宿主机 UDP 5001 映射到容器 UDP 5001；自定义 `LANVOX_RELAY_PORT` 后，endpoint 必须使用对应的公开端口。
 
+需要在宿主 IPv6 地址发布中继 UDP 时，可改用独立的 `deploy/docker-compose.relay-ipv6.yml`，不要同时叠加 IPv4 overlay。该配置把 v2 socket 绑定到容器 `[::]:5001`，仅在宿主 IPv6 地址发布该 UDP 端口，并要求提供一个可供 Docker bridge 使用的未占用 `/64`：
+
+```powershell
+$env:LANVOX_SERVER_URL = "https://lanvox.example.net"
+$env:LANVOX_RELAY_V2_ENDPOINT = "[2001:db8::10]:5001"
+$env:LANVOX_DOCKER_IPV6_SUBNET = "fd42:1234:5678:1::/64"
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.relay-ipv6.yml up -d --build
+```
+
+将示例公网地址替换为服务器实际可达的 IPv6，并选择不与主机、VPC 或其它 Docker 网络冲突的 `/64`。此 overlay 只限定中继 UDP 的宿主发布地址族；HTTP 仍继承基础配置的 IPv4 监听，Docker bridge 也保留 IPv4。Docker Engine、主机路由、云平台端口映射及 UDP 防火墙必须支持 IPv6。部署时 Docker 会创建 bridge、IPAM 和端口转发／隔离规则，但不会替你配置公网路由或云安全组。应检查 Docker 实际使用的防火墙链及 nftables 规则，不能仅凭 UFW INPUT 放行判断可达；`/healthz` 只检查 HTTP 控制面。当前容器内 v2 listener 不会将 HTTP IPv6 Assist hints 当作中继地址。
+
 直接运行服务端时，可使用以下配对参数；HTTP 与中继是两个独立监听：
 
 ```text

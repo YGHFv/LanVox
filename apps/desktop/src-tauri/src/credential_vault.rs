@@ -1,5 +1,5 @@
 //! One application-owned session slot. Public preferences never contain its
-//! bearer; callers still hold the bearer in JS memory for the current HTTP API.
+//! bearer or optional login secret; callers hold both only in process memory.
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -12,6 +12,8 @@ const CORRUPT: &str = "vault_corrupt";
 const UNAVAILABLE: &str = "vault_unavailable";
 const IO: &str = "vault_io";
 const MAX_RECORD_BYTES: usize = 1024;
+const MAX_USERNAME_BYTES: usize = 32;
+const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 // Intentionally no Debug: neither a native error nor a test failure may dump a
@@ -23,11 +25,29 @@ pub struct StoredDockerCredential {
     pub server_url: String,
     pub token: String,
     pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 impl StoredDockerCredential {
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != 1
+        let login_secret_valid = match (self.schema, &self.username, &self.password) {
+            (1, None, None) => true,
+            (2, Some(username), Some(password)) => {
+                !username.is_empty()
+                    && username.len() <= MAX_USERNAME_BYTES
+                    && username.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                    })
+                    && password.len() >= 4
+                    && password.len() <= MAX_PASSWORD_BYTES
+                    && !password.chars().any(char::is_control)
+            }
+            _ => false,
+        };
+        if !login_secret_valid
             || self.server_url.len() > 256
             || self.token.is_empty()
             || self.token.len() > 512
@@ -275,10 +295,12 @@ mod tests {
 
     fn record() -> StoredDockerCredential {
         StoredDockerCredential {
-            schema: 1,
+            schema: 2,
             server_url: "https://[2001:db8::1]:8443/api".into(),
             token: "verification-session".into(),
             expires_at: 4_102_444_800_000,
+            username: Some("verification-user".into()),
+            password: Some("verification-password".into()),
         }
     }
 
@@ -314,6 +336,38 @@ mod tests {
         assert!(value.get("serverUrl").is_some() && value.get("expiresAt").is_some());
         value["ticketUri"] = serde_json::json!("not-accepted");
         assert!(serde_json::from_value::<StoredDockerCredential>(value).is_err());
+    }
+
+    #[test]
+    fn legacy_token_records_and_password_records_require_bounded_complete_schema() {
+        let legacy = serde_json::json!({
+            "schema": 1,
+            "serverUrl": "https://[2001:db8::1]:8443/api",
+            "token": "legacy-session",
+            "expiresAt": 4102444800000_u64,
+        });
+        let legacy: StoredDockerCredential = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.validate().is_ok());
+        assert!(legacy.validate_for_write().is_ok());
+
+        let mut invalid = record();
+        invalid.username = None;
+        assert!(invalid.validate().is_err());
+        invalid = record();
+        invalid.password = Some("x".repeat(MAX_PASSWORD_BYTES + 1));
+        assert!(invalid.validate().is_err());
+        invalid = record();
+        invalid.password = Some("contains\ncontrol".into());
+        assert!(invalid.validate().is_err());
+        invalid = record();
+        invalid.schema = 1;
+        assert!(invalid.validate().is_err());
+        invalid = record();
+        invalid.password = Some("p".repeat(MAX_PASSWORD_BYTES));
+        assert!(
+            invalid.validate().is_err(),
+            "the full record cap still applies"
+        );
     }
 
     #[test]
