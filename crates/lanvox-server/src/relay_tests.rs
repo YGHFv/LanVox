@@ -355,14 +355,14 @@ fn provision_changes_invalidate_queued_copies_and_preserve_unrelated_epochs() {
         0,
     );
     let output = machine.control.pop_front().unwrap();
-    assert!(machine.output_current(&output, &provisions));
+    assert!(machine.output_current(&output, &provisions, 0));
     let mut removed = provisions.clone();
     removed.remove(&ticket.room_id);
-    assert!(!machine.output_current(&output, &removed));
+    assert!(!machine.output_current(&output, &removed, 0));
     ticket.master_secret[0] ^= 1;
     provisions.insert(&ticket, 1).unwrap();
     assert_ne!(provisions.rooms[&ticket.room_id].epoch, epoch);
-    assert!(!machine.output_current(&output, &provisions));
+    assert!(!machine.output_current(&output, &provisions, 0));
     machine.receive(
         &a.packet(
             RelayBody::Keepalive {
@@ -451,6 +451,7 @@ fn provisioning_and_output_budgets_are_bounded_and_control_is_reserved() {
             target: "127.0.0.1:1".parse().unwrap(),
             nonce: [4; 32],
             established: true,
+            source: None,
             bytes: vec![0],
         }
     }
@@ -466,6 +467,171 @@ fn provisioning_and_output_budgets_are_bounded_and_control_is_reserved() {
         OUTGOING_CAPACITY
     );
     assert_eq!(machine.control.len(), OUTGOING_CAPACITY);
+}
+
+#[test]
+fn queued_data_requires_the_original_live_source_assignment() {
+    let (ticket, provisions, mut machine) = fixture(3);
+    let mut a = Client::new(&ticket, 1);
+    let mut b = Client::new(&ticket, 2);
+    let mut c = Client::new(&ticket, 3);
+    join(&mut machine, &provisions, &mut a, 0);
+    join(&mut machine, &provisions, &mut b, 0);
+    join(&mut machine, &provisions, &mut c, 0);
+    machine.receive(&a.data(&b, 1), a.address, &provisions, WALL, 0);
+    let output = machine.data.pop_front().unwrap();
+    assert!(machine.output_current(&output, &provisions, 0));
+
+    // A membership revision alone must not invalidate another source's data.
+    machine.receive(
+        &c.packet(RelayBody::Leave, 1),
+        c.address,
+        &provisions,
+        WALL,
+        1,
+    );
+    assert!(machine.output_current(&output, &provisions, 1));
+    machine.receive(
+        &a.packet(RelayBody::Leave, 1),
+        a.address,
+        &provisions,
+        WALL,
+        2,
+    );
+    assert!(machine.rooms[&ticket.room_id].peers.contains_key(&b.nonce));
+    assert!(!machine.output_current(&output, &provisions, 2));
+    let recipient_control: Vec<_> = machine
+        .control
+        .iter()
+        .filter(|control| control.nonce == b.nonce)
+        .collect();
+    assert!(!recipient_control.is_empty());
+    assert!(
+        recipient_control.into_iter().all(|control| {
+            control.source.is_none() && machine.output_current(control, &provisions, 2)
+        }),
+        "membership control output does not depend on the departed source"
+    );
+
+    // Even after nonce retirement expires, rejoining with the same identity,
+    // address and nonce gets a different assignment and cannot revive old data.
+    let old_ip = a.ip;
+    for sequence in 1..=6 {
+        machine.receive(
+            &b.packet(
+                RelayBody::Keepalive {
+                    installed_revision: 4,
+                },
+                sequence,
+            ),
+            b.address,
+            &provisions,
+            WALL,
+            sequence * 10_000,
+        );
+    }
+    machine.expire(&provisions, WALL, RETIRED_MS + 2);
+    join(&mut machine, &provisions, &mut a, RETIRED_MS + 2);
+    assert!(machine.rooms[&ticket.room_id].peers.contains_key(&b.nonce));
+    assert_ne!(a.ip, old_ip);
+    assert!(!machine.output_current(&output, &provisions, RETIRED_MS + 2));
+}
+
+#[test]
+fn queued_data_expires_before_sweep_while_recipient_remains_live() {
+    let (ticket, provisions, mut machine) = fixture(2);
+    let mut a = Client::new(&ticket, 1);
+    let mut b = Client::new(&ticket, 2);
+    join(&mut machine, &provisions, &mut a, 0);
+    join(&mut machine, &provisions, &mut b, 0);
+    machine.receive(&a.data(&b, 1), a.address, &provisions, WALL, 0);
+    let output = machine.data.pop_front().unwrap();
+    machine.receive(
+        &b.packet(
+            RelayBody::Keepalive {
+                installed_revision: 2,
+            },
+            1,
+        ),
+        b.address,
+        &provisions,
+        WALL,
+        IDLE_MS - 1,
+    );
+    assert!(machine.output_current(&output, &provisions, IDLE_MS - 1));
+    assert!(!machine.output_current(&output, &provisions, IDLE_MS));
+    machine.expire(&provisions, WALL, IDLE_MS);
+    assert!(machine.rooms[&ticket.room_id].peers.contains_key(&b.nonce));
+    assert!(!machine.output_current(&output, &provisions, IDLE_MS));
+    assert!(machine.control.iter().all(|control| machine.output_current(
+        control,
+        &provisions,
+        IDLE_MS
+    )));
+}
+
+#[tokio::test]
+async fn kernel_output_applies_source_fence_and_keeps_control_and_unrelated_data() {
+    let (ticket, provisions, mut machine) = fixture(3);
+    let mut a = Client::new(&ticket, 1);
+    let mut b = Client::new(&ticket, 2);
+    let mut c = Client::new(&ticket, 3);
+    let recipient = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let unrelated_recipient = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    b.address = recipient.local_addr().unwrap();
+    c.address = unrelated_recipient.local_addr().unwrap();
+    join(&mut machine, &provisions, &mut a, 0);
+    join(&mut machine, &provisions, &mut b, 0);
+    join(&mut machine, &provisions, &mut c, 0);
+    machine.receive(&a.data(&b, 1), a.address, &provisions, WALL, 0);
+    machine.receive(&c.data(&b, 1), c.address, &provisions, WALL, 0);
+    machine.receive(
+        &a.packet(RelayBody::Leave, 1),
+        a.address,
+        &provisions,
+        WALL,
+        1,
+    );
+    let provisions = Arc::new(RwLock::new(provisions));
+    tokio::time::timeout(Duration::from_secs(1), sender.writable())
+        .await
+        .unwrap()
+        .unwrap();
+    machine.flush_output(&sender, &provisions, || 1);
+    assert!(machine.data.is_empty());
+    assert!(machine.control.is_empty());
+
+    // These are the actual kernel-admitted datagrams from the production flush
+    // path: one membership control page and only the still-live source's Data.
+    let mut buffer = [0; 2048];
+    let mut saw_control = false;
+    let mut saw_live_data = false;
+    for _ in 0..2 {
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(1), recipient.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        match b.decode(&buffer[..length]).body {
+            RelayBody::SnapshotPage { peers, .. } => {
+                assert!(!peers.iter().any(|peer| peer.client_id == a.id));
+                saw_control = true;
+            }
+            RelayBody::Data(data) => {
+                assert_eq!(*data.source.ip(), c.ip);
+                assert_eq!(data.payload, b"opaque");
+                saw_live_data = true;
+            }
+            _ => panic!("unexpected kernel output"),
+        }
+    }
+    assert!(saw_control && saw_live_data);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), recipient.recv_from(&mut buffer))
+            .await
+            .is_err()
+    );
 }
 
 async fn receive_kind(socket: &UdpSocket, client: &Client, kind: RelayKind) -> Vec<u8> {

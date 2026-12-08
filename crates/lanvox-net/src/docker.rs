@@ -1,7 +1,7 @@
 //! LVSF v2 authenticated packet relay. Virtual addresses are logical socket
 //! addresses only; this module never installs an interface or terminates QUIC.
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,8 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use lanvox_proto::relay::*;
 use lanvox_proto::{NetworkMode, RoomTicket};
-use rand::RngCore;
-use tokio::net::{lookup_host, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant, MissedTickBehavior};
@@ -20,8 +19,12 @@ use crate::{
     TunnelPrivilegeMode,
 };
 
+mod join;
+use join::{join, Joined};
 mod receive;
 use receive::{Reassembly, SnapshotAssembly};
+#[cfg(test)]
+mod server_tests;
 #[cfg(test)]
 mod tests;
 
@@ -61,212 +64,6 @@ fn transient_udp(error: &std::io::Error) -> bool {
 fn virtual_ip(ip: Ipv4Addr) -> bool {
     (u32::from(Ipv4Addr::new(100, 64, 0, 1))..=u32::from(Ipv4Addr::new(100, 127, 255, 254)))
         .contains(&u32::from(ip))
-}
-
-fn valid_relay_address(address: SocketAddr) -> bool {
-    address.port() != 0
-        && !address.ip().is_unspecified()
-        && !address.ip().is_multicast()
-        && !matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast())
-}
-
-/// Authority validation deliberately excludes URLs, credentials and scoped IPs.
-async fn resolve_sfu_address(authority: &str) -> Result<SocketAddr, NetError> {
-    if authority.len() > 261 || authority.contains('%') {
-        return Err(backend(
-            "Docker relay requires an unscoped host:port or [IPv6]:port",
-        ));
-    }
-    let (host, port_text) = authority
-        .rsplit_once(':')
-        .ok_or_else(|| backend("Docker relay requires host:port or [IPv6]:port"))?;
-    let port = port_text
-        .parse::<u16>()
-        .ok()
-        .filter(|port| {
-            *port != 0 && port_text.len() <= 5 && port_text.bytes().all(|b| b.is_ascii_digit())
-        })
-        .ok_or_else(|| backend("Docker relay requires a nonzero numeric port"))?;
-    if let Ok(address) = authority.parse::<SocketAddr>() {
-        return valid_relay_address(address)
-            .then_some(address)
-            .ok_or_else(|| backend("Docker relay requires a unicast address"));
-    }
-    let labels = host.strip_suffix('.').unwrap_or(host);
-    if host.len() > 253
-        || labels.is_empty()
-        || !labels.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
-        return Err(backend("Docker relay accepts only a host:port authority"));
-    }
-    let mut addresses: Vec<_> = lookup_host((host, port))
-        .await?
-        .filter(|address| valid_relay_address(*address))
-        .take(32)
-        .collect();
-    addresses.sort_unstable_by_key(|address| (!address.is_ipv6(), *address));
-    addresses.dedup();
-    for address in addresses {
-        let socket = match UdpSocket::bind(if address.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        })
-        .await
-        {
-            Ok(socket) => socket,
-            Err(_) => continue,
-        };
-        if socket.connect(address).await.is_ok()
-            && socket.local_addr().is_ok_and(|a| !a.ip().is_unspecified())
-        {
-            return Ok(address);
-        }
-    }
-    Err(backend(
-        "Docker relay DNS returned no endpoint with a usable local route",
-    ))
-}
-
-struct Joined {
-    socket: UdpSocket,
-    real: SocketAddr,
-    header: RelayHeader,
-    keys: RelayKeys,
-    client_id: RelayClientId,
-    own_ip: Ipv4Addr,
-    revision: u64,
-    peers: Vec<RelayPeer>,
-    replay: RelayReplayWindow,
-}
-
-/// No spawned task exists during connect, so dropping this future closes its
-/// socket/DNS operation and leaves neither an endpoint nor a heartbeat behind.
-async fn join(ticket: &RoomTicket) -> Result<Joined, NetError> {
-    let bootstrap = RelayKeys::bootstrap(ticket).map_err(wire_error)?;
-    let real = resolve_sfu_address(
-        ticket
-            .sfu_addr
-            .as_deref()
-            .ok_or_else(|| backend("Docker room ticket is missing relay sfu_addr"))?,
-    )
-    .await?;
-    let socket = UdpSocket::bind(if real.is_ipv6() {
-        SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
-    } else {
-        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)
-    })
-    .await?;
-    crate::adapters::configure_media_receive_buffer(&socket);
-    socket.connect(real).await?;
-    let mut client_id = [0; 16];
-    let mut nonce = [0; 32];
-    rand::thread_rng().fill_bytes(&mut client_id);
-    while nonce == [0; 32] {
-        rand::thread_rng().fill_bytes(&mut nonce);
-    }
-    let mut header = RelayHeader {
-        room_id: ticket.room_id,
-        epoch: [0; 16],
-        client_nonce: nonce,
-        sequence: 0,
-        issued_at_ms: wall_ms(),
-    };
-    let mut cookie = None;
-    let mut keys = None;
-    let mut ack = None::<(Ipv4Addr, u64)>;
-    let mut snapshot = SnapshotAssembly::default();
-    let mut complete = None::<(u64, Vec<RelayPeer>)>;
-    let mut replay = RelayReplayWindow::new();
-    let mut retry = tokio::time::interval(Duration::from_millis(250));
-    retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut attempts = 0;
-    // Windows reports WSAEMSGSIZE instead of truncating oversized UDP. Receive
-    // the full bounded UDP payload, then reject size before parsing/authentication.
-    let mut buffer = [0u8; 65_536];
-    loop {
-        tokio::select! {
-            _ = retry.tick() => {
-                if attempts >= 20 { return Err(backend("Docker relay join did not complete within 5 seconds")); }
-                attempts += 1;
-                header.issued_at_ms = wall_ms();
-                let body = if let Some((expires_at_ms,cookie)) = cookie {
-                    RelayBody::JoinConfirm { client_id, expires_at_ms, cookie }
-                } else { RelayBody::Join { client_id } };
-                let bytes = RelayPacket { header: header.clone(), body }
-                    .encode_authenticated(&bootstrap, RelayDirection::Client).map_err(wire_error)?;
-                if let Err(error)=socket.send(&bytes).await {
-                    if !transient_udp(&error) { return Err(error.into()); }
-                }
-            }
-            received = socket.recv_from(&mut buffer) => {
-                let (length, source) = match received {
-                    Ok(received)=>received,Err(error) if transient_udp(&error)=>continue,
-                    Err(error)=>return Err(error.into()),
-                };
-                if source != real || length > RELAY_MAX_OUTER_BYTES { continue }
-                let bytes = &buffer[..length];
-                let Ok((peek,kind)) = peek_relay_header(bytes) else { continue };
-                if peek.room_id != ticket.room_id || peek.client_nonce != nonce
-                    || validate_relay_timestamp(peek.issued_at_ms,wall_ms()).is_err() { continue }
-                let packet_keys = if kind.sequence_space().is_some() {
-                    let Some(keys) = keys.as_ref() else { continue }; keys
-                } else { &bootstrap };
-                let Ok(packet) = RelayPacket::decode_authenticated(bytes,packet_keys,RelayDirection::Server) else { continue };
-                match packet.body {
-                    RelayBody::Cookie { client_id: id, expires_at_ms, cookie: value }
-                        if id == client_id && expires_at_ms >= packet.header.issued_at_ms
-                            && expires_at_ms.saturating_sub(packet.header.issued_at_ms) <= 5_000 => {
-                        if header.epoch != [0;16] && header.epoch != packet.header.epoch { continue }
-                        header.epoch = packet.header.epoch;
-                        keys = Some(bootstrap.session(header.epoch,nonce).map_err(wire_error)?);
-                        cookie = Some((expires_at_ms,value));
-                        // Send confirmation immediately; subsequent retries remain bounded.
-                        retry.reset_immediately();
-                    }
-                    RelayBody::JoinAck { client_id: id, virtual_ip: ip, revision }
-                        if id == client_id && cookie.is_some() && packet.header.epoch == header.epoch
-                            && virtual_ip(ip) && revision > 0 => {
-                        if ack.is_some_and(|(old,_)| old != ip) { return Err(backend("Docker relay changed its assigned address")); }
-                        ack = Some((ip,revision));
-                    }
-                    RelayBody::JoinReject(_) if cookie.is_some() && packet.header.epoch == header.epoch => {
-                        return Err(backend("Docker relay refused room admission"));
-                    }
-                    RelayBody::SnapshotPage { revision,index,count,peers } if packet.header.epoch == header.epoch => {
-                        let mut candidate = snapshot.clone();
-                        let Ok(result) = candidate.ingest(revision,index,count,peers,Instant::now()) else { continue };
-                        match replay.accept(packet.header.sequence) {
-                            Ok(()) => {}, Err(RelayError::SequenceGap) => return Err(backend("Docker relay control continuity lost")),
-                            Err(_) => continue,
-                        }
-                        snapshot = candidate;
-                        if let Some(peers) = result {
-                            if complete.as_ref().is_none_or(|(old,_)| revision > *old) { complete = Some((revision,peers)); }
-                        }
-                    }
-                    _ => {}
-                }
-                if let (Some((ip,min_revision)),Some((revision,peers))) = (ack,complete.as_ref()) {
-                    if *revision >= min_revision {
-                        if !peers.iter().any(|peer| peer.client_id == client_id && peer.virtual_ip == ip) {
-                            return Err(backend("Docker relay membership snapshot does not contain its assigned self"));
-                        }
-                        return Ok(Joined { socket,real,header, keys: keys.ok_or_else(|| backend("Docker relay session missing"))?,
-                            client_id,own_ip:ip,revision:*revision,peers:peers.clone(),replay });
-                    }
-                }
-            }
-        }
-    }
 }
 
 struct PortBinding {
@@ -447,18 +244,12 @@ impl DockerDirectAdapter {
             .ok_or(NetError::NotConnected)
     }
 }
-impl Default for DockerDirectAdapter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait]
-impl NetworkAdapter for DockerDirectAdapter {
-    fn mode(&self) -> NetworkMode {
-        NetworkMode::Docker
-    }
-    async fn connect(&self, ticket: &RoomTicket) -> Result<LocalEndpoint, NetError> {
+impl DockerDirectAdapter {
+    async fn connect_with_join(
+        &self,
+        ticket: &RoomTicket,
+        joining: impl std::future::Future<Output = Result<Joined, NetError>>,
+    ) -> Result<LocalEndpoint, NetError> {
         if ticket.mode != self.mode() {
             return Err(NetError::ModeMismatch {
                 expected: self.mode(),
@@ -488,9 +279,7 @@ impl NetworkAdapter for DockerDirectAdapter {
                 let _ = worker.await;
             }
         }
-        let joined = timeout(CONNECT_TIMEOUT, join(ticket))
-            .await
-            .map_err(|_| backend("Docker relay DNS/join/snapshot timed out after 5 seconds"))??;
+        let joined = joining.await?;
         let endpoint = LocalEndpoint {
             peer_id: relay_peer_id(joined.client_id),
             virtual_addr: SocketAddrV4::new(joined.own_ip, 19443).into(),
@@ -531,6 +320,32 @@ impl NetworkAdapter for DockerDirectAdapter {
             worker: Some(worker),
         });
         Ok(endpoint)
+    }
+
+    #[cfg(test)]
+    async fn connect_with_resolver_for_test(
+        &self,
+        ticket: &RoomTicket,
+        resolver: impl std::future::Future<Output = Result<Vec<SocketAddr>, NetError>>,
+    ) -> Result<LocalEndpoint, NetError> {
+        self.connect_with_join(ticket, join::join_with_resolver(ticket, resolver))
+            .await
+    }
+}
+
+impl Default for DockerDirectAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl NetworkAdapter for DockerDirectAdapter {
+    fn mode(&self) -> NetworkMode {
+        NetworkMode::Docker
+    }
+    async fn connect(&self, ticket: &RoomTicket) -> Result<LocalEndpoint, NetError> {
+        self.connect_with_join(ticket, join(ticket)).await
     }
     async fn disconnect(&self) -> Result<(), NetError> {
         let _operation = self.operation.lock().await;

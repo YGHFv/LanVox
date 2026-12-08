@@ -2235,6 +2235,7 @@ dependencies = [
  "boringtun-easytier",
  "easytier",
  "lanvox-proto",
+ "lanvox-server",
  "network-interface",
  "pnet_packet",
  "rand 0.8.8",

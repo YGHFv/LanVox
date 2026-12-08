@@ -155,6 +155,26 @@ codec SFU、simulcast、自动回落、多人大带宽与外网真机矩阵仍�
 
 本阶段不实现 SuperNode／SFU 转发、自动切流、GCC 带宽闭环或公网／真机验收。
 
+## 阶段 7：有界双栈 Cookie 探测与源会话出站校验
+
+在一次 5 秒预算内，DNS 前 32 项过滤去重后按 IPv6／IPv4 交替进行真实协议 Cookie 探测；非末候选最多 600ms，单候选／末候选保留剩余预算。最多 16 次 Join、20 次 bootstrap 发送，额度用尽停止发送但继续接收在途响应。只有首个合法 Cookie 对应的原 socket 可以进入 Confirm，之后不跨候选回退；ACK 与完整自身成员快照仍是连接提交条件。具体边界见 [DOCKER-RELAY.md](DOCKER-RELAY.md)。
+
+服务端在实际 UDP 发送前复核排队 Data 的源身份、nonce、epoch、地址、虚拟 IP 与在线期限，和接收方及 provisioning 使用同一读锁。源离开、空闲过期或同 nonce 重新加入不能恢复旧副本；不相关成员离开不影响健康源的数据，成员控制包保持原规则。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| 网络与服务端 | net 66、server 库 23、HTTP 集成 34 项全部通过；`fallback-net-server-heap.log` |
+| 候选与资源 | 真实 UDP 双向地址族转换、同族黑洞、来源／MAC／身份／时钟校验、Confirm 后黑洞不跨候选、DNS 延迟共享期限、4.05 秒晚 Cookie、三个取消边界无重试且实际源端口可重绑；包含于 net 全量 |
+| 最后名额与队列 | 单个生产中继容量 1，失败候选转发至同一实例并丢 Cookie，未发 Confirm，获胜候选可接入且额外客户端被拒；源离开后的实际 UDP 输出只包含有效控制包和其他健康源数据；包含于上述全量 |
+| 核心 | 最终完整 75 项通过，含 IPv4／IPv6 双 engine presence、pinned QUIC、合成双向音频、真实编码视频与停流；`fallback-core-final.log` |
+| 桌面与 Android | Tauri 40 项、两个 Rust 工作区严格 all-targets Clippy、Android ARM64 Rust check、两个 fmt 与 diff-check 通过；`fallback-desktop.log`、`fallback-clippy.log`、`fallback-desktop-clippy.log`、`fallback-android.log` |
+| 复用证据 | 前端、Kotlin、Go 未修改，沿用阶段 6 前端 23 项及既有 Kotlin／Go 证据；未安装 APK，未操作手机 |
+| 归档 | `.packaging/archives/20261208-relay-fallback/` 保存源码、补丁、SHA256、成功与失败日志及普通推送核对记录；只推送源码／测试／锁文件／文档 |
+
+集中验证先发现 Windows 测试栈溢出：拆分后的握手 future 中两段 64 KiB 数组占用栈空间。缩小缓冲又被既有超长垃圾包回归捕获，Windows 的 `WSAEMSGSIZE` 会提前中止握手；最终使用固定大小堆缓冲，保留完整 UDP 接收后按协议长度拒绝的行为。Mock Cookie 统一从同一签发时间计算有效期，避免毫秒边界偶发超限。核心首次回归发现恢复等待直接索引瞬时空列表；改为在原 3 秒内寻找目标 peer 且解码至少两帧，未降低恢复门槛，也不据此推断实际连接替换的原因。失败日志均保留。
+
+本阶段支持 Confirm 前的有限候选回退，不能保证所有 DNS 候选均被尝试，也不支持 Confirm／ACK／快照阶段跨地址迁移。取消后的可能服务端占位依赖剩余 Cookie 有效期加 15 秒空闲及调度回收。真实容器、跨运营商双设备与手机生命周期仍待环境验收。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。

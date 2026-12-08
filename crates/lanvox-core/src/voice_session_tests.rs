@@ -288,7 +288,12 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     a.send_video_packets_for_stream(&lease, packetizer.packetize(&recovered).unwrap())
         .await;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while b.list_remote_video_peers().await[0].frames_decoded < 2 {
+        while !b
+            .list_remote_video_peers()
+            .await
+            .iter()
+            .any(|peer| peer.peer_id == "auto-alice" && peer.frames_decoded >= 2)
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

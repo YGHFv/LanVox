@@ -229,6 +229,16 @@ impl Room {
     }
 }
 
+// A queued datagram remains authorized by this exact source assignment, not
+// merely by its recipient. IPs are never reused within an epoch, including
+// after a nonce's retirement tombstone expires and that nonce joins again.
+struct SourceAssignment {
+    nonce: [u8; 32],
+    client_id: [u8; 16],
+    virtual_ip: Ipv4Addr,
+    address: SocketAddr,
+}
+
 struct Outgoing {
     room_id: [u8; 16],
     epoch: [u8; 16],
@@ -236,6 +246,7 @@ struct Outgoing {
     target: SocketAddr,
     nonce: [u8; 32],
     established: bool,
+    source: Option<SourceAssignment>,
     bytes: Vec<u8>,
 }
 
@@ -328,6 +339,7 @@ impl Machine {
                     target,
                     nonce: request.client_nonce,
                     established: false,
+                    source: None,
                     bytes,
                 },
                 true,
@@ -352,6 +364,23 @@ impl Machine {
             .filter(|room| room.epoch == provision.epoch && !room.failed)
         else {
             return;
+        };
+        let source = if let RelayBody::Data(data) = &body {
+            let Some(peer) = room
+                .peers
+                .values()
+                .find(|peer| peer.ip == *data.source.ip())
+            else {
+                return;
+            };
+            Some(SourceAssignment {
+                nonce: peer.nonce,
+                client_id: peer.id,
+                virtual_ip: peer.ip,
+                address: peer.address,
+            })
+        } else {
+            None
         };
         let Some(peer) = room.peers.get_mut(&nonce) else {
             return;
@@ -381,6 +410,7 @@ impl Machine {
                         target,
                         nonce,
                         established: true,
+                        source,
                         bytes,
                     },
                     space == RelaySequenceSpace::Control,
@@ -722,7 +752,12 @@ impl Machine {
         }
     }
 
-    fn output_current(&self, output: &Outgoing, provisions: &RelayProvisionSnapshot) -> bool {
+    fn output_current(
+        &self,
+        output: &Outgoing,
+        provisions: &RelayProvisionSnapshot,
+        now: u64,
+    ) -> bool {
         provisions
             .rooms
             .get(&output.room_id)
@@ -734,6 +769,48 @@ impl Machine {
                     .filter(|room| !room.failed && room.epoch == output.epoch)
                     .and_then(|room| room.peers.get(&output.nonce))
                     .is_some_and(|peer| peer.address == output.target))
+            && output.source.as_ref().is_none_or(|source| {
+                self.rooms
+                    .get(&output.room_id)
+                    .filter(|room| !room.failed && room.epoch == output.epoch)
+                    .and_then(|room| room.peers.get(&source.nonce))
+                    .is_some_and(|peer| {
+                        peer.id == source.client_id
+                            && peer.ip == source.virtual_ip
+                            && peer.address == source.address
+                            && now.saturating_sub(peer.last_seen) < IDLE_MS
+                    })
+            })
+    }
+
+    fn flush_output(
+        &mut self,
+        socket: &UdpSocket,
+        provisions: &SharedRelayProvisions,
+        now: impl Fn() -> u64,
+    ) {
+        // A bad/unreachable recipient never occupies the receive loop. Reserved
+        // control queue is drained first. Source, recipient and provisioning are
+        // rechecked under the same read guard as nonblocking kernel admission.
+        for _ in 0..64 {
+            let control = !self.control.is_empty();
+            let Some(output) = self.control.pop_front().or_else(|| self.data.pop_front()) else {
+                break;
+            };
+            let current = provisions.read().unwrap();
+            if self.output_current(&output, &current, now()) {
+                if let Err(error) = socket.try_send_to(&output.bytes, output.target) {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        if control {
+                            self.control.push_front(output);
+                        } else {
+                            self.data.push_front(output);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -825,32 +902,9 @@ async fn run(
                 }
             }
         }
-        // A bad/unreachable recipient never occupies the receive loop. Reserved
-        // control queue is drained first. Each copy rechecks live provisioning
-        // under the same read guard as its nonblocking kernel admission.
-        for _ in 0..64 {
-            let control = !machine.control.is_empty();
-            let Some(output) = machine
-                .control
-                .pop_front()
-                .or_else(|| machine.data.pop_front())
-            else {
-                break;
-            };
-            let current = provisions.read().unwrap();
-            if machine.output_current(&output, &current) {
-                if let Err(error) = socket.try_send_to(&output.bytes, output.target) {
-                    if error.kind() == io::ErrorKind::WouldBlock {
-                        if control {
-                            machine.control.push_front(output);
-                        } else {
-                            machine.data.push_front(output);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+        machine.flush_output(&socket, &provisions, || {
+            started.elapsed().as_millis() as u64
+        });
     }
 }
 

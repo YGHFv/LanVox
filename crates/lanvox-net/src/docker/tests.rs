@@ -98,7 +98,7 @@ impl MockRelay {
                             &reply,
                             RelayBody::Cookie {
                                 client_id,
-                                expires_at_ms: wall_ms() + 5_000,
+                                expires_at_ms: reply.issued_at_ms + 5_000,
                                 cookie: [7; 32],
                             },
                             &bootstrap,
@@ -692,4 +692,511 @@ async fn canceled_disconnect_closes_held_sockets_and_aborts_its_worker_during_le
     })
     .await
     .unwrap();
+}
+
+// Candidate selection fixtures use real UDP and one shared ticket, without
+// changing OS DNS. The cookie binds the observed source port in this fixture.
+#[derive(Clone, Copy)]
+enum ProbeBehavior {
+    Blackhole,
+    Complete,
+    AckBlackhole,
+    GatedCookie,
+    FaultsThenGatedCookie,
+}
+struct CandidateRelay {
+    address: SocketAddr,
+    worker: JoinHandle<()>,
+    joins: Arc<std::sync::atomic::AtomicUsize>,
+    confirms: Arc<std::sync::atomic::AtomicUsize>,
+    sources: Arc<Mutex<Vec<SocketAddr>>>,
+    release: Arc<Notify>,
+    faults_sent: Arc<Notify>,
+}
+impl Drop for CandidateRelay {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+impl CandidateRelay {
+    async fn start(ticket: &RoomTicket, ipv6: bool, behavior: ProbeBehavior) -> Self {
+        let socket = UdpSocket::bind(if ipv6 { "[::1]:0" } else { "127.0.0.1:0" })
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let other = UdpSocket::bind(if ipv6 { "[::1]:0" } else { "127.0.0.1:0" })
+            .await
+            .unwrap();
+        let bootstrap = RelayKeys::bootstrap(ticket).unwrap();
+        let joins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_join = joins.clone();
+        let confirms = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_confirm = confirms.clone();
+        let sources = Arc::new(Mutex::new(Vec::new()));
+        let seen_sources = sources.clone();
+        let release = Arc::new(Notify::new());
+        let gate = release.clone();
+        let faults_sent = Arc::new(Notify::new());
+        let fault_gate = faults_sent.clone();
+        let worker = tokio::spawn(async move {
+            let mut buffer = [0; 65_536];
+            let mut binding = None::<(SocketAddr, RelayClientId, [u8; 32], [u8; 32])>;
+            let mut control_sequence = 0;
+            let mut gated = false;
+            loop {
+                let (length, source) = socket.recv_from(&mut buffer).await.unwrap();
+                let Ok(packet) = RelayPacket::decode_authenticated(
+                    &buffer[..length],
+                    &bootstrap,
+                    RelayDirection::Client,
+                ) else {
+                    continue;
+                };
+                match packet.body {
+                    RelayBody::Join { client_id } => {
+                        seen_join.fetch_add(1, Ordering::SeqCst);
+                        {
+                            let mut sources = seen_sources.lock().unwrap();
+                            if sources.len() < 32 {
+                                sources.push(source);
+                            }
+                        }
+                        if matches!(behavior, ProbeBehavior::Blackhole) {
+                            continue;
+                        }
+                        let mut reply = packet.header;
+                        reply.epoch = [8; 16];
+                        // Server-relative Cookie expiry remains valid with a
+                        // real allowed clock offset, not only equal clocks.
+                        reply.issued_at_ms = wall_ms() - 20_000;
+                        let expires_at_ms = reply.issued_at_ms + 5_000;
+                        let mut cookie = [5; 32];
+                        cookie[..2].copy_from_slice(&source.port().to_be_bytes());
+                        binding = Some((source, client_id, reply.client_nonce, cookie));
+                        if !gated && matches!(behavior, ProbeBehavior::FaultsThenGatedCookie) {
+                            gated = true;
+                            let good = RelayPacket {
+                                header: reply.clone(),
+                                body: RelayBody::Cookie {
+                                    client_id,
+                                    expires_at_ms,
+                                    cookie,
+                                },
+                            }
+                            .encode_authenticated(&bootstrap, RelayDirection::Server)
+                            .unwrap();
+                            // Correct authenticated payload from another real source.
+                            other.send_to(&good, source).await.unwrap();
+                            let mut wrong = good.clone();
+                            *wrong.last_mut().unwrap() ^= 1;
+                            socket.send_to(&wrong, source).await.unwrap();
+                            let mut wrong_id = client_id;
+                            wrong_id[0] ^= 1;
+                            send_reply(
+                                &socket,
+                                source,
+                                &reply,
+                                RelayBody::Cookie {
+                                    client_id: wrong_id,
+                                    expires_at_ms,
+                                    cookie,
+                                },
+                                &bootstrap,
+                            )
+                            .await;
+                            let mut wrong_nonce = reply.clone();
+                            wrong_nonce.client_nonce[0] ^= 1;
+                            send_reply(
+                                &socket,
+                                source,
+                                &wrong_nonce,
+                                RelayBody::Cookie {
+                                    client_id,
+                                    expires_at_ms,
+                                    cookie,
+                                },
+                                &bootstrap,
+                            )
+                            .await;
+                            send_reply(
+                                &socket,
+                                source,
+                                &reply,
+                                RelayBody::Cookie {
+                                    client_id,
+                                    expires_at_ms: reply.issued_at_ms + 5_001,
+                                    cookie,
+                                },
+                                &bootstrap,
+                            )
+                            .await;
+                            let mut stale = reply.clone();
+                            stale.issued_at_ms = wall_ms() - 31_000;
+                            send_reply(
+                                &socket,
+                                source,
+                                &stale,
+                                RelayBody::Cookie {
+                                    client_id,
+                                    expires_at_ms: stale.issued_at_ms + 5_000,
+                                    cookie,
+                                },
+                                &bootstrap,
+                            )
+                            .await;
+                            fault_gate.notify_one();
+                            gate.notified().await;
+                        } else if !gated && matches!(behavior, ProbeBehavior::GatedCookie) {
+                            gated = true;
+                            fault_gate.notify_one();
+                            gate.notified().await;
+                        }
+                        send_reply(
+                            &socket,
+                            source,
+                            &reply,
+                            RelayBody::Cookie {
+                                client_id,
+                                expires_at_ms,
+                                cookie,
+                            },
+                            &bootstrap,
+                        )
+                        .await;
+                    }
+                    RelayBody::JoinConfirm {
+                        client_id, cookie, ..
+                    } => {
+                        let Some((bound_source, bound_id, bound_nonce, bound_cookie)) = binding
+                        else {
+                            continue;
+                        };
+                        assert_eq!(
+                            source, bound_source,
+                            "Confirm must retain the Cookie source socket"
+                        );
+                        assert_eq!(client_id, bound_id);
+                        assert!(
+                            packet.header.client_nonce == bound_nonce && cookie == bound_cookie
+                        );
+                        seen_confirm.fetch_add(1, Ordering::SeqCst);
+                        if matches!(behavior, ProbeBehavior::AckBlackhole) {
+                            continue;
+                        }
+                        let mut reply = packet.header;
+                        reply.issued_at_ms = wall_ms();
+                        send_reply(
+                            &socket,
+                            source,
+                            &reply,
+                            RelayBody::JoinAck {
+                                client_id,
+                                virtual_ip: Ipv4Addr::new(100, 64, 0, 1),
+                                revision: 1,
+                            },
+                            &bootstrap,
+                        )
+                        .await;
+                        let keys = bootstrap.session(reply.epoch, reply.client_nonce).unwrap();
+                        control_sequence += 1;
+                        reply.sequence = control_sequence;
+                        send_reply(
+                            &socket,
+                            source,
+                            &reply,
+                            RelayBody::SnapshotPage {
+                                revision: 1,
+                                index: 0,
+                                count: 1,
+                                peers: vec![RelayPeer {
+                                    client_id,
+                                    virtual_ip: Ipv4Addr::new(100, 64, 0, 1),
+                                }],
+                            },
+                            &keys,
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Self {
+            address,
+            worker,
+            joins,
+            confirms,
+            sources,
+            release,
+            faults_sent,
+        }
+    }
+}
+async fn wait_counter(counter: &std::sync::atomic::AtomicUsize, minimum: usize) {
+    timeout(Duration::from_secs(2), async {
+        while counter.load(Ordering::SeqCst) < minimum {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("candidate UDP traffic observed");
+}
+
+#[test]
+fn candidate_intake_is_bounded_before_filter_and_dedup_and_alternates_families() {
+    let a: SocketAddr = "[::1]:10".parse().unwrap();
+    let b = "[::1]:20".parse().unwrap();
+    let c = "127.0.0.1:30".parse().unwrap();
+    let d = "127.0.0.1:40".parse().unwrap();
+    assert_eq!(join::order_candidates([c, a, a, d, b]), [a, c, b, d]);
+    let mut raw = vec!["0.0.0.0:0".parse().unwrap(); 31];
+    raw.push(a);
+    raw.push(c);
+    assert_eq!(
+        join::order_candidates(raw),
+        [a],
+        "item 33 cannot be pulled through filtering"
+    );
+    assert_eq!(join::order_candidates(vec![a; 33]), [a]);
+    let addresses = (1..=40).map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    assert_eq!(join::order_candidates(addresses).len(), 32);
+}
+
+#[tokio::test]
+async fn cookie_blackholes_fall_back_across_families_and_same_family_on_real_udp() {
+    let ticket = RoomTicket::generate(NetworkMode::Docker, "candidate fixture");
+    // True v6 blackhole -> v4, then v6 failure -> v4 blackhole -> next v6.
+    // The latter exercises the reverse transition while preserving v6 priority.
+    for scenario in 0..3 {
+        let first = CandidateRelay::start(&ticket, scenario != 2, ProbeBehavior::Blackhole).await;
+        let middle = if scenario == 1 {
+            Some(CandidateRelay::start(&ticket, false, ProbeBehavior::Blackhole).await)
+        } else {
+            None
+        };
+        let winner = CandidateRelay::start(&ticket, scenario == 1, ProbeBehavior::Complete).await;
+        let mut addresses = vec![first.address];
+        if let Some(middle) = &middle {
+            addresses.push(middle.address);
+        }
+        addresses.push(winner.address);
+        let adapter = DockerDirectAdapter::new();
+        let started = Instant::now();
+        let endpoint = adapter
+            .connect_with_resolver_for_test(&ticket, async { Ok(addresses) })
+            .await
+            .unwrap();
+        assert_eq!(endpoint.listen_urls, [format!("udp://{}", winner.address)]);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(first.joins.load(Ordering::SeqCst) > 0);
+        assert_eq!(first.confirms.load(Ordering::SeqCst), 0);
+        if let Some(middle) = &middle {
+            assert!(middle.joins.load(Ordering::SeqCst) > 0);
+            assert_eq!(middle.confirms.load(Ordering::SeqCst), 0);
+        }
+        assert!(winner.confirms.load(Ordering::SeqCst) > 0);
+        let sources = winner.sources.lock().unwrap().clone();
+        assert!(sources.iter().all(|source| *source == sources[0]));
+        assert!(!winner.worker.is_finished());
+        adapter.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn invalid_cookie_provenance_does_not_select_or_confirm_before_valid_cookie() {
+    let ticket = RoomTicket::generate(NetworkMode::Docker, "cookie binding");
+    let relay = CandidateRelay::start(&ticket, false, ProbeBehavior::FaultsThenGatedCookie).await;
+    let adapter = Arc::new(DockerDirectAdapter::new());
+    let connecting = adapter.clone();
+    let address = relay.address;
+    let task_ticket = ticket.clone();
+    let task = tokio::spawn(async move {
+        connecting
+            .connect_with_resolver_for_test(&task_ticket, async { Ok(vec![address]) })
+            .await
+    });
+    timeout(Duration::from_secs(1), relay.faults_sent.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(relay.confirms.load(Ordering::SeqCst), 0);
+    assert!(adapter.local_endpoint().await.is_none());
+    relay.release.notify_one();
+    let result = timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_ok(),
+        "valid Cookie with allowed server clock skew must admit"
+    );
+    assert!(relay.confirms.load(Ordering::SeqCst) > 0);
+    adapter.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn ack_blackhole_after_cookie_never_confirms_a_second_candidate() {
+    let ticket = RoomTicket::generate(NetworkMode::Docker, "uncertain admission");
+    let selected = CandidateRelay::start(&ticket, true, ProbeBehavior::AckBlackhole).await;
+    let other = CandidateRelay::start(&ticket, false, ProbeBehavior::Complete).await;
+    let adapter = DockerDirectAdapter::new();
+    let mut events = adapter.subscribe_peers();
+    let started = Instant::now();
+    let result = adapter
+        .connect_with_resolver_for_test(&ticket, async {
+            Ok(vec![selected.address, other.address])
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() >= Duration::from_millis(4_800)
+            && started.elapsed() < Duration::from_secs(6)
+    );
+    assert!(selected.confirms.load(Ordering::SeqCst) > 0);
+    assert!(selected.joins.load(Ordering::SeqCst) <= 16);
+    assert!(selected.joins.load(Ordering::SeqCst) + selected.confirms.load(Ordering::SeqCst) <= 20);
+    assert_eq!(other.joins.load(Ordering::SeqCst), 0);
+    assert_eq!(other.confirms.load(Ordering::SeqCst), 0);
+    assert!(adapter.local_endpoint().await.is_none());
+    assert!(events.try_recv().is_err());
+    assert!(adapter.session.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn resolver_delay_and_multiple_probes_share_one_absolute_five_second_deadline() {
+    let ticket = RoomTicket::generate(NetworkMode::Docker, "shared deadline");
+    let first = CandidateRelay::start(&ticket, true, ProbeBehavior::Blackhole).await;
+    let second = CandidateRelay::start(&ticket, false, ProbeBehavior::AckBlackhole).await;
+    let adapter = DockerDirectAdapter::new();
+    let started = Instant::now();
+    let result = adapter
+        .connect_with_resolver_for_test(&ticket, async {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            Ok(vec![first.address, second.address])
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() >= Duration::from_millis(4_800)
+            && started.elapsed() < Duration::from_secs(6)
+    );
+    assert!(first.joins.load(Ordering::SeqCst) > 0 && second.confirms.load(Ordering::SeqCst) > 0);
+    assert_eq!(first.confirms.load(Ordering::SeqCst), 0);
+    assert!(adapter.local_endpoint().await.is_none() && adapter.session.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn single_candidate_probe_budget_exhaustion_still_accepts_late_cookie() {
+    let ticket = RoomTicket::generate(NetworkMode::Docker, "late cookie");
+    let relay = CandidateRelay::start(&ticket, false, ProbeBehavior::GatedCookie).await;
+    let adapter = Arc::new(DockerDirectAdapter::new());
+    let connecting = adapter.clone();
+    let task_ticket = ticket.clone();
+    let address = relay.address;
+    let started = Instant::now();
+    let task = tokio::spawn(async move {
+        connecting
+            .connect_with_resolver_for_test(&task_ticket, async { Ok(vec![address]) })
+            .await
+    });
+    timeout(Duration::from_secs(1), relay.faults_sent.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep_until(started + Duration::from_millis(4_050)).await;
+    assert!(
+        !task.is_finished(),
+        "probe budget exhaustion must not end the remaining response window"
+    );
+    relay.release.notify_waiters();
+    // Additional queued Join requests must not block the fixture after the
+    // first delayed Cookie has been released.
+    relay.release.notify_one();
+    let result = timeout(Duration::from_millis(900), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_ok());
+    assert!(relay.confirms.load(Ordering::SeqCst) > 0);
+    adapter.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_candidate_join_releases_dns_probe_and_uncertain_admission_without_workers() {
+    let ticket = RoomTicket::generate(NetworkMode::Docker, "cancel boundaries");
+    // Three independent boundaries: resolver pending, probe waiting for Cookie,
+    // and Confirm sent with no Ack. Each cancellation has an owned socket/future.
+    for stage in 0..3 {
+        let relay = CandidateRelay::start(
+            &ticket,
+            false,
+            if stage == 2 {
+                ProbeBehavior::AckBlackhole
+            } else {
+                ProbeBehavior::Blackhole
+            },
+        )
+        .await;
+        let adapter = Arc::new(DockerDirectAdapter::new());
+        let connecting = adapter.clone();
+        let mut events = adapter.subscribe_peers();
+        let task_ticket = ticket.clone();
+        let address = relay.address;
+        let resolver_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = resolver_dropped.clone();
+        struct ResolverGuard(Arc<AtomicBool>);
+        impl Drop for ResolverGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let (entered, ready) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            connecting
+                .connect_with_resolver_for_test(&task_ticket, async move {
+                    let _guard = ResolverGuard(dropped);
+                    let _ = entered.send(());
+                    if stage == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(vec![address])
+                })
+                .await
+        });
+        ready.await.unwrap();
+        if stage == 1 {
+            wait_counter(&relay.joins, 1).await;
+        }
+        if stage == 2 {
+            wait_counter(&relay.confirms, 1).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(resolver_dropped.load(Ordering::Acquire));
+        assert!(
+            adapter.local_endpoint().await.is_none() && adapter.session.lock().unwrap().is_none()
+        );
+        assert!(events.try_recv().is_err());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let counts = (
+            relay.joins.load(Ordering::SeqCst),
+            relay.confirms.load(Ordering::SeqCst),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            counts,
+            (
+                relay.joins.load(Ordering::SeqCst),
+                relay.confirms.load(Ordering::SeqCst)
+            ),
+            "no detached retry survives cancellation"
+        );
+        let sources = relay.sources.lock().unwrap().clone();
+        if let Some(source) = sources.first() {
+            let rebound = UdpSocket::bind(*source)
+                .await
+                .expect("cancelled handshake releases its actual UDP source socket");
+            drop(rebound);
+        }
+        adapter.disconnect().await.unwrap();
+    }
 }
