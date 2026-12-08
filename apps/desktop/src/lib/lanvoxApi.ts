@@ -260,6 +260,8 @@ export interface VideoTelemetry {
   target_fps: number;
   actual_fps: number;
   bitrate_kbps: number;
+  /** Encoder budget, distinct from measured output. Null for older backends. */
+  target_bitrate_kbps: number | null;
   encoded_frames: number;
   dropped_frames: number;
   keyframes_sent: number;
@@ -292,6 +294,7 @@ export function emptyVideoTelemetry(): VideoTelemetry {
     target_fps: 0,
     actual_fps: 0,
     bitrate_kbps: 0,
+    target_bitrate_kbps: null,
     encoded_frames: 0,
     dropped_frames: 0,
     keyframes_sent: 0,
@@ -311,6 +314,9 @@ export function normalizeVideoTelemetry(telemetry: VideoTelemetry): VideoTelemet
   return {
     ...emptyVideoTelemetry(),
     ...telemetry,
+    target_bitrate_kbps: typeof telemetry.target_bitrate_kbps === "number" && Number.isFinite(telemetry.target_bitrate_kbps)
+      && telemetry.target_bitrate_kbps >= 0 && telemetry.target_bitrate_kbps <= 0xffff_ffff
+      ? Math.floor(telemetry.target_bitrate_kbps) : null,
     capture_timing: normalizeVideoStageTiming(telemetry.capture_timing),
     encode_timing: normalizeVideoStageTiming(telemetry.encode_timing),
     decode_timing: normalizeVideoStageTiming(telemetry.decode_timing),

@@ -20,7 +20,7 @@ pub struct BitrateDecision {
 /// AIMD controller intended for aggregated feedback, e.g. once per 200-500 ms,
 /// not once per packet. Starts at the configured maximum. Zero maximum bitrate
 /// is an explicit disabled budget; custom minimums are clamped to that maximum.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BitrateController {
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
@@ -54,6 +54,15 @@ impl BitrateController {
 
     pub fn max_bitrate_kbps(&self) -> u32 {
         self.max_bitrate_kbps
+    }
+
+    pub(crate) fn quantize_target(&mut self, quantum: u32) {
+        if self.target_bitrate_kbps == self.max_bitrate_kbps {
+            return;
+        }
+        let quantum = quantum.max(1);
+        self.target_bitrate_kbps = (self.target_bitrate_kbps / quantum * quantum)
+            .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
     }
 
     pub fn update(&mut self, rtt_ms: u32, loss_ratio: f32) -> BitrateDecision {

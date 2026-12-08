@@ -1,7 +1,7 @@
 use super::*;
 use lanvox_net::{LocalEndpoint, NetError, NetworkAdapter, PeerTopologyEvent};
 use lanvox_proto::RoomTicket;
-use lanvox_video::{CaptureSource, CaptureSourceKind, SyntheticCapturer};
+use lanvox_video::{CaptureSource, CaptureSourceKind, SyntheticCapturer, VideoNetworkFeedback};
 
 struct LocalRoomAdapter(tokio::sync::broadcast::Sender<PeerTopologyEvent>);
 
@@ -50,6 +50,230 @@ async fn joined_state() -> AppState {
         engine,
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn network_mailbox_consumes_once_and_rejects_expired_or_replaced_leases() {
+    let state = joined_state().await;
+    let lease = state.engine.begin_local_stream().unwrap();
+    let publication = StreamPublication {
+        engine: state.engine.clone(),
+        lease: Mutex::new(lease.clone()),
+        feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+    };
+    assert!(publication.publish(
+        StreamMetadata {
+            stream_id: 2,
+            codec: "lanvox-screen".into(),
+            width: 160,
+            height: 90,
+            fps: 60,
+            max_bitrate_kbps: 8_000,
+            has_game_audio: false,
+        },
+        0,
+        false
+    ));
+    let envelope = state
+        .engine
+        .video_feedback_for_stream(&lease)
+        .await
+        .unwrap();
+    let mut pipeline = ScreenSharePipeline::new(
+        Box::new(SyntheticCapturer::new(160, 90).unwrap()),
+        VideoEncoderConfig {
+            width: 160,
+            height: 90,
+            max_bitrate_kbps: 8_000,
+            ..Default::default()
+        },
+        2,
+    )
+    .unwrap();
+    pipeline.start();
+    let now = Instant::now();
+    publication.feedback.lock().unwrap().pending = Some(QueuedVideoFeedback {
+        lease: lease.clone(),
+        envelope: envelope.clone(),
+    });
+    assert!(publication.apply_feedback(&mut pipeline, now));
+    assert_eq!(pipeline.target_bitrate_kbps(), 8_000);
+    // Replaying a valid immutable envelope cannot invoke the controller twice.
+    publication.feedback.lock().unwrap().pending = Some(QueuedVideoFeedback {
+        lease: lease.clone(),
+        envelope: envelope.clone(),
+    });
+    assert!(!publication.apply_feedback(&mut pipeline, now));
+    assert_eq!(pipeline.target_bitrate_kbps(), 8_000);
+    publication.feedback.lock().unwrap().pending = Some(QueuedVideoFeedback {
+        lease: lease.clone(),
+        envelope: envelope.clone(),
+    });
+    assert!(!publication.apply_feedback(&mut pipeline, now + Duration::from_secs(2)));
+    assert_eq!(pipeline.target_bitrate_kbps(), 8_000);
+    let replacement = state.engine.replace_local_stream(&lease).unwrap();
+    *publication.lease.lock().unwrap() = replacement;
+    publication.feedback.lock().unwrap().pending = Some(QueuedVideoFeedback { lease, envelope });
+    assert!(!publication.apply_feedback(&mut pipeline, now));
+    assert_eq!(pipeline.target_bitrate_kbps(), 8_000);
+    publication.stop();
+    assert!(publication.feedback.lock().unwrap().pending.is_none());
+    state.engine.leave_room().await.unwrap();
+}
+
+#[tokio::test]
+async fn poisoned_feedback_publication_still_revokes_its_stream_on_drop() {
+    let state = joined_state().await;
+    let lease = state.engine.begin_local_stream().unwrap();
+    let publication = Arc::new(StreamPublication {
+        engine: state.engine.clone(),
+        lease: Mutex::new(lease.clone()),
+        feedback: Mutex::new(NetworkFeedbackMailbox::default()),
+    });
+    assert!(publication.publish(
+        StreamMetadata {
+            stream_id: 2,
+            codec: "lanvox-screen".into(),
+            width: 160,
+            height: 90,
+            fps: 60,
+            max_bitrate_kbps: 8_000,
+            has_game_audio: false,
+        },
+        0,
+        false
+    ));
+    // An injected encoder can unwind while the publication lease is held.
+    // Exercise exactly that poisoned-lock state, including the mailbox, before
+    // running the production drop guard used by both owned workers.
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _lease = publication.lease.lock().unwrap();
+        let _mailbox = publication.feedback.lock().unwrap();
+        panic!("injected publication panic");
+    }))
+    .is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(StopStreamOnDrop(Some(publication.clone())));
+        publication.stop();
+    }))
+    .is_ok());
+    assert!(!state.engine.is_local_stream_current(&lease));
+    assert!(state.engine.snapshot().room_state.members["local"]
+        .active_stream
+        .is_none());
+    state.engine.leave_room().await.unwrap();
+}
+
+#[test]
+fn rate_adjustments_keep_stream_metadata_at_the_user_ceiling() {
+    let mut pipeline = ScreenSharePipeline::new(
+        Box::new(SyntheticCapturer::new(160, 90).unwrap()),
+        VideoEncoderConfig {
+            width: 160,
+            height: 90,
+            max_bitrate_kbps: 8_000,
+            ..Default::default()
+        },
+        2,
+    )
+    .unwrap();
+    pipeline.start();
+    let now = Instant::now();
+    pipeline
+        .apply_network_feedback_at(
+            VideoNetworkFeedback {
+                observed_at: now,
+                status: lanvox_video::VideoNetworkStatus::Congested {
+                    rtt_ms: 50,
+                    loss_ratio: 0.2,
+                },
+            },
+            now,
+        )
+        .unwrap();
+    assert!(pipeline.target_bitrate_kbps() < 8_000);
+    let packets = pipeline.poll_outbound_at(now).unwrap().unwrap();
+    let mut packetizer =
+        VideoPacketizer::with_max_payload_bytes(2, QUIC_VIDEO_MAX_PAYLOAD_BYTES).unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+    queue_video_frame(&mut pipeline, packets, &mut packetizer, &sender);
+    let frame = receiver.try_recv().unwrap();
+    assert_eq!(frame.metadata.max_bitrate_kbps, 8_000);
+    assert!(frame.keyframe);
+}
+
+struct CountCapture {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    source: SyntheticCapturer,
+}
+
+impl FrameCapturer for CountCapture {
+    fn capture_frame(&mut self) -> Result<CapturedFrame, VideoError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.source.capture_frame()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saturated_forward_queue_skips_before_capture_and_resumes_with_a_keyframe() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut pipeline = ScreenSharePipeline::new(
+        Box::new(CountCapture {
+            calls: calls.clone(),
+            source: SyntheticCapturer::new(160, 90).unwrap(),
+        }),
+        VideoEncoderConfig {
+            width: 160,
+            height: 90,
+            target_fps: 30,
+            ..Default::default()
+        },
+        2,
+    )
+    .unwrap();
+    pipeline.start();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(VIDEO_FORWARD_QUEUE_CAPACITY);
+    for _ in 0..VIDEO_FORWARD_QUEUE_CAPACITY {
+        assert!(
+            sender
+                .try_send(OutboundVideoFrame {
+                    packets: vec![],
+                    metadata: StreamMetadata {
+                        stream_id: 2,
+                        codec: "lanvox-screen".into(),
+                        width: 160,
+                        height: 90,
+                        fps: 30,
+                        max_bitrate_kbps: 10_000,
+                        has_game_audio: false,
+                    },
+                    first_frame_id: 0,
+                    keyframe: true,
+                })
+                .is_ok(),
+            "fill bounded forward queue"
+        );
+    }
+    // Own the same production sender but hold its consumer deterministically.
+    let forwarder = VideoPacketForwarder {
+        sender,
+        keyframe_requested: Arc::new(AtomicBool::new(false)),
+        publication: None,
+        worker: tokio::spawn(std::future::pending()),
+    };
+    let (mut session, _) = ScreenShareSession::start(pipeline, Some(forwarder)).unwrap();
+    observe(|| session.telemetry().dropped_frames >= 2).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    receiver.recv().await.unwrap();
+    observe(|| calls.load(Ordering::Relaxed) > 0).await;
+    receiver.recv().await.unwrap(); // the other synthetic queue filler
+    let resumed = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resumed.keyframe);
+    assert!(!resumed.packets.is_empty());
+    session.stop();
 }
 
 fn descriptor() -> CaptureSourceDescriptor {

@@ -3,7 +3,9 @@ mod recovery;
 mod socket;
 mod tls;
 
-pub use quic::{QuicMediaEndpoint, QuicPeerSession, TransportError};
+pub use quic::{
+    MediaConnectionToken, MediaSendObservation, QuicMediaEndpoint, QuicPeerSession, TransportError,
+};
 pub use recovery::{
     CachedMediaPacket, MediaRecoveryChannel, NackTracker, PacketHistory, PacketRetransmitCache,
     RecoveryTelemetry, RETRANSMIT_HISTORY, VOICE_STREAM_ID,
@@ -65,6 +67,8 @@ pub(crate) struct QueuedMediaPacket {
     pub payload: Bytes,
     // Preserve the original deadline even after congestion/reselection.
     pub retransmit_of: Option<std::time::Instant>,
+    // Time of this queue admission, preserved across priority reselection.
+    pub enqueued_at: std::time::Instant,
 }
 
 /// Strict QoS selection among queued packets. Packets already submitted to QUIC
@@ -83,6 +87,7 @@ impl PrioritySendQueue {
             header,
             payload,
             retransmit_of: None,
+            enqueued_at: std::time::Instant::now(),
         });
     }
 
@@ -110,6 +115,14 @@ impl PrioritySendQueue {
             .or_else(|| self.control.pop_front())
             .or_else(|| self.game_audio.pop_front())
             .or_else(|| self.video.pop_front())
+    }
+
+    // Each priority class is FIFO; an interrupted packet returns to its front.
+    pub(crate) fn oldest_enqueued_at(&self) -> Option<std::time::Instant> {
+        [&self.voice, &self.control, &self.game_audio, &self.video]
+            .into_iter()
+            .filter_map(|class| class.front().map(|packet| packet.enqueued_at))
+            .min()
     }
 
     pub fn pop_next(&mut self) -> Option<(MediaPacketHeader, Bytes)> {
@@ -177,6 +190,7 @@ mod tests {
             header: blocked,
             payload,
             retransmit_of: None,
+            enqueued_at: std::time::Instant::now(),
         });
         q.push(
             dummy_hdr(MediaPacketType::Voice, 6),

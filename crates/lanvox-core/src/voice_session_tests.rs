@@ -85,6 +85,370 @@ fn trusted(id: &str, identity: &QuicIdentity) -> TrustedVoicePeer {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feedback_real_quic_admission_and_connection_fences_survive_reconnect_and_retire() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let mut a = VoiceSession::start(
+            UdpAdapter::new("a"),
+            "a".into(),
+            &aid,
+            vec![trusted("b", &bid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        let mut b = VoiceSession::start(
+            UdpAdapter::new("b"),
+            "b".into(),
+            &bid,
+            vec![trusted("a", &aid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        a.connect_peer("b", b.local_addr().unwrap()).await.unwrap();
+        wait_connected(&a, &b).await;
+        let first = a.media_observations();
+        let first_token = first.peers[0]
+            .observation
+            .as_ref()
+            .unwrap()
+            .connection
+            .clone();
+        let ((count, unknown), fence) = a
+            .with_current_media_observations(first, |peers, unknown| {
+                (peers.unwrap().len(), unknown)
+            });
+        assert_eq!(count, 1);
+        assert!(!unknown);
+        assert!(fence.is_current());
+
+        let frame = SyntheticCapturer::new(16, 16)
+            .unwrap()
+            .capture_frame()
+            .unwrap();
+        let packets = VideoPacketizer::new(2)
+            .packetize(&LanVoxScreenCodec::new().encode(&frame, true).unwrap())
+            .unwrap();
+        let packet_count = packets.len() as u64;
+        assert_eq!(a.send_video_packets(&packets), packets.len());
+        wait_preview(&b, "a", &frame).await;
+        let observed = a.media_observations();
+        let raw = observed.peers[0].observation.as_ref().unwrap();
+        assert!(raw.video_quic_accepted_packets >= packet_count);
+        assert!(raw.video_quic_accepted_bytes > 0);
+        assert!(raw.quic_sent_packets > 0 && raw.quic_tx_udp_bytes > 0);
+        // Authenticated connection replacement invalidates both collected but
+        // uncommitted samples and already issued feedback authority.
+        a.disconnect_peer("b");
+        assert!(!fence.is_current());
+        a.with_current_media_observations(observed, |peers, unknown| {
+            assert!(peers.is_none());
+            assert!(unknown);
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !b.connected_peers().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        a.connect_peer("b", b.local_addr().unwrap()).await.unwrap();
+        wait_connected(&a, &b).await;
+        let replacement = a.media_observations();
+        assert_ne!(
+            replacement.peers[0]
+                .observation
+                .as_ref()
+                .unwrap()
+                .connection,
+            first_token
+        );
+        let (_, replacement_fence) =
+            a.with_current_media_observations(replacement, |peers, unknown| {
+                assert_eq!(peers.unwrap().len(), 1);
+                assert!(!unknown);
+            });
+        assert!(replacement_fence.is_current());
+        a.retire_member_connection("b");
+        assert!(!replacement_fence.is_current());
+        assert!(a.media_observations().peers.is_empty());
+        assert!(matches!(
+            a.connect_peer("b", b.local_addr().unwrap()).await,
+            Err(VoiceSessionError::Trust("peer pin has been retired"))
+        ));
+        a.stop().await;
+        b.stop().await;
+    })
+    .await
+    .expect("bounded real QUIC feedback fence regression");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leased_feedback_real_quic_closes_authority_when_voice_stops() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let a = crate::LanVoxEngine::new(UdpAdapter::new("a"), crate::EngineConfig::default());
+        let b = crate::LanVoxEngine::new(UdpAdapter::new("b"), crate::EngineConfig::default());
+        let ticket = RoomTicket::generate(NetworkMode::EasyTier, "feedback lease");
+        a.join_room(&ticket).await.unwrap();
+        b.join_room(&ticket).await.unwrap();
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        a.start_voice_session(&aid, vec![trusted("b", &bid)], config())
+            .await
+            .unwrap();
+        let remote = b
+            .start_voice_session(&bid, vec![trusted("a", &aid)], config())
+            .await
+            .unwrap();
+        a.connect_voice_peer("b", remote).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let room = b.session.lock().await;
+                let ready = room
+                    .as_ref()
+                    .unwrap()
+                    .voice
+                    .as_ref()
+                    .unwrap()
+                    .connected_peers()
+                    == ["a"];
+                drop(room);
+                if ready {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let lease = a.begin_local_stream().unwrap();
+        assert!(a.video_feedback_for_stream(&lease).await.is_none());
+        assert!(a.publish_local_stream(
+            &lease,
+            lanvox_proto::StreamMetadata {
+                stream_id: 2,
+                codec: "lanvox-screen".into(),
+                width: 16,
+                height: 16,
+                fps: 30,
+                max_bitrate_kbps: 1000,
+                has_game_audio: false,
+            },
+            0
+        ));
+        let feedback = a.video_feedback_for_stream(&lease).await.unwrap();
+        assert!(a.is_video_feedback_current(&feedback));
+        assert_eq!(
+            feedback.feedback().status,
+            lanvox_video::VideoNetworkStatus::Unknown
+        );
+        a.stop_voice_session().await;
+        assert!(
+            a.is_local_stream_current(&lease),
+            "voice stop alone does not replace the local share lease"
+        );
+        assert!(
+            !a.is_video_feedback_current(&feedback),
+            "same lease cannot authorize a closed QUIC connection's old feedback"
+        );
+        a.leave_room().await.unwrap();
+        b.leave_room().await.unwrap();
+    })
+    .await
+    .expect("bounded leased real QUIC feedback regression");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_quic_queue_pressure_reduces_the_capturing_pipeline_target() {
+    struct GatedSocket {
+        inner: StdUdpDatagramSocket,
+        blocked: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait]
+    impl AsyncDatagramSocket for GatedSocket {
+        fn local_addr(&self) -> Result<SocketAddr, NetError> {
+            self.inner.local_addr()
+        }
+        async fn send_to(&self, bytes: &[u8], target: SocketAddr) -> Result<usize, NetError> {
+            while self.blocked.load(Ordering::Acquire) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.send_to(bytes, target).await
+        }
+        async fn recv_from(&self, bytes: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+            self.inner.recv_from(bytes).await
+        }
+    }
+    struct ReleaseGate(Arc<GatedSocket>);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            self.0.blocked.store(false, Ordering::Release);
+            self.0.release.notify_one();
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let aid = QuicIdentity::generate().unwrap();
+        let bid = QuicIdentity::generate().unwrap();
+        let backend = Arc::new(GatedSocket {
+            inner: StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+            blocked: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let _release_gate = ReleaseGate(backend.clone());
+        let a = crate::LanVoxEngine::new(UdpAdapter::new("a"), crate::EngineConfig::default());
+        a.join_room(&RoomTicket::generate(
+            NetworkMode::EasyTier,
+            "pressure loop",
+        ))
+        .await
+        .unwrap();
+        let voice = VoiceSession::from_socket(
+            backend.clone(),
+            "a".into(),
+            &aid,
+            vec![trusted("b", &bid)],
+            config(),
+        )
+        .unwrap();
+        let mut b = VoiceSession::start(
+            UdpAdapter::new("b"),
+            "b".into(),
+            &bid,
+            vec![trusted("a", &aid)],
+            config(),
+        )
+        .await
+        .unwrap();
+        voice
+            .connect_peer("b", b.local_addr().unwrap())
+            .await
+            .unwrap();
+        wait_connected(&voice, &b).await;
+        a.session.lock().await.as_mut().unwrap().voice = Some(voice);
+
+        let lease = a.begin_local_stream().unwrap();
+        let ceiling = 10000;
+        let mut pipeline = lanvox_video::ScreenSharePipeline::with_components(
+            Box::new(SyntheticCapturer::new(320, 180).unwrap()),
+            Box::new(LanVoxScreenCodec::new().with_frame_timeline(lease.frame_timeline())),
+            Box::new(LanVoxScreenCodec::new()),
+            lanvox_video::VideoEncoderConfig {
+                width: 320,
+                height: 180,
+                target_fps: 20,
+                max_bitrate_kbps: ceiling,
+                ..Default::default()
+            },
+            2,
+        )
+        .unwrap();
+        pipeline.start();
+        pipeline.set_max_payload_bytes(1100).unwrap();
+        let packets = pipeline.poll_outbound().unwrap().unwrap();
+        let info = pipeline.last_outbound_frame_info().unwrap();
+        let preview = pipeline.latest_preview_frame().unwrap().clone();
+        assert!(a.publish_local_stream(
+            &lease,
+            lanvox_proto::StreamMetadata {
+                stream_id: 2,
+                codec: "lanvox-screen".into(),
+                width: info.width as u16,
+                height: info.height as u16,
+                fps: 20,
+                max_bitrate_kbps: ceiling,
+                has_game_audio: false,
+            },
+            info.frame_id
+        ));
+        // The core API reports admitted packet deliveries across live peers.
+        // A contended connections.try_lock can transiently report zero. Retry
+        // within a fixed budget; a successful single-peer batch is atomic and
+        // the receiver below must also decode the complete real frame.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let admitted = a
+                    .send_video_packets_for_stream(&lease, packets.clone())
+                    .await;
+                if admitted > 0 {
+                    assert_eq!(admitted, packets.len());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("real QUIC admits the first encoded frame");
+        wait_preview(&b, "a", &preview).await;
+        let first = a.video_feedback_for_stream(&lease).await.unwrap();
+        assert_eq!(
+            first.feedback().status,
+            lanvox_video::VideoNetworkStatus::Unknown
+        );
+        backend.blocked.store(true, Ordering::Release);
+        // Valid packets from the actual synthetic encoded frame; duplicates
+        // exercise the real bounded sender queue, without inventing counters.
+        let largest = packets
+            .iter()
+            .max_by_key(|packet| packet.payload.len())
+            .unwrap();
+        let batch = vec![largest.clone(); 1024];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if a.send_video_packets_for_stream(&lease, batch.clone()).await == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bounded production sender queue rejects an entire real video batch");
+        tokio::time::timeout(Duration::from_secs(2), backend.entered.notified())
+            .await
+            .expect("backend gate is actually holding a QUIC UDP send");
+        let mut pressure = None;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            if let Some(feedback) = a.video_feedback_for_stream(&lease).await {
+                if matches!(
+                    feedback.feedback().status,
+                    lanvox_video::VideoNetworkStatus::Congested { .. }
+                ) {
+                    pressure = Some(feedback);
+                    break;
+                }
+            }
+        }
+        let pressure =
+            pressure.expect("real queue full/aged backlog yields one aggregated pressure decision");
+        assert!(a.is_video_feedback_current(&pressure));
+        let before = pipeline.target_bitrate_kbps();
+        pipeline
+            .apply_network_feedback_at(*pressure.feedback(), Instant::now())
+            .unwrap();
+        assert!(pipeline.target_bitrate_kbps() < before);
+        assert_eq!(
+            pipeline.user_max_bitrate_kbps(),
+            ceiling,
+            "network strategy does not alter the user's ceiling"
+        );
+        backend.blocked.store(false, Ordering::Release);
+        backend.release.notify_one();
+        a.leave_room().await.unwrap();
+        b.stop().await;
+    })
+    .await
+    .expect("bounded synthetic capture + real QUIC + leased aggregate + pipeline feedback loop");
+}
+
 async fn wait_connected(a: &VoiceSession, b: &VoiceSession) {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut tick = tokio::time::interval(Duration::from_millis(5));

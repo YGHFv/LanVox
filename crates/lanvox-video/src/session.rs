@@ -19,6 +19,24 @@ use crate::{
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_WIRE_FRAME_BYTES: usize = 36 + 7 + 4 + MEDIA_HEADER_LEN;
+const NETWORK_FEEDBACK_TTL: Duration = Duration::from_millis(1500);
+const NETWORK_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+const CLEAN_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Passive local transport observations. These do not measure receiver video
+/// delivery or available network bandwidth, and are not a GCC/BWE estimate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoNetworkFeedback {
+    pub observed_at: Instant,
+    pub status: VideoNetworkStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VideoNetworkStatus {
+    Unknown,
+    Congested { rtt_ms: u32, loss_ratio: f32 },
+    CleanActivity { rtt_ms: u32 },
+}
 
 /// Actual coded dimensions and identity of the last frame handed to the caller.
 /// Present only for validated LVSC/LVH4 envelopes, never guessed from capture or
@@ -137,6 +155,8 @@ pub struct VideoTelemetry {
     pub actual_fps: f32,
     /// Measured outgoing header + payload kbps, not the congestion target.
     pub bitrate_kbps: u32,
+    /// Actual encoder/admission strategy target, not measured link capacity.
+    pub target_bitrate_kbps: u32,
     /// Outbound encoded frames handed to the caller; internal resize retries are
     /// not additional published frames.
     pub encoded_frames: u64,
@@ -158,7 +178,7 @@ pub struct VideoTelemetry {
     pub last_error: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SendBudget {
     tokens: f64,
     last_refill: Option<Instant>,
@@ -207,6 +227,9 @@ pub struct ScreenSharePipeline {
     packetizer: VideoPacketizer,
     depacketizer: VideoDepacketizer,
     controller: BitrateController,
+    last_network_observation: Option<Instant>,
+    last_network_update: Option<Instant>,
+    clean_since: Option<Instant>,
     telemetry: VideoTelemetry,
     preview: Option<CapturedFrame>,
     last_outbound_info: Option<OutboundFrameInfo>,
@@ -272,6 +295,9 @@ impl ScreenSharePipeline {
             packetizer: VideoPacketizer::new(stream_id),
             depacketizer: VideoDepacketizer::new(stream_id, codec),
             controller: BitrateController::new(&config),
+            last_network_observation: None,
+            last_network_update: None,
+            clean_since: None,
             telemetry: VideoTelemetry {
                 active: true,
                 target_fps: config.target_fps,
@@ -323,6 +349,9 @@ impl ScreenSharePipeline {
 
     pub fn stop(&mut self) {
         self.telemetry.active = false;
+        self.last_network_observation = None;
+        self.last_network_update = None;
+        self.clean_since = None;
         self.rate_started = None;
         self.rate_samples.clear();
         self.last_outbound_info = None;
@@ -350,6 +379,7 @@ impl ScreenSharePipeline {
     /// naturally become zero, without a timer or a stale cached FPS value.
     pub fn telemetry_at(&self, now: Instant) -> VideoTelemetry {
         let mut telemetry = self.telemetry.clone();
+        telemetry.target_bitrate_kbps = self.target_bitrate_kbps();
         if telemetry.active {
             let elapsed = self.rate_started.map_or(Duration::ZERO, |start| {
                 now.saturating_duration_since(start).min(RATE_WINDOW)
@@ -372,6 +402,12 @@ impl ScreenSharePipeline {
 
     pub fn target_bitrate_kbps(&self) -> u32 {
         self.controller.target_bitrate_kbps()
+    }
+
+    /// User ceiling stays stable while feedback changes the actual target. Use
+    /// this for stream declarations to avoid renewing a stream on each update.
+    pub fn user_max_bitrate_kbps(&self) -> u32 {
+        self.controller.max_bitrate_kbps()
     }
 
     pub fn time_until_next_frame(&self, now: Instant) -> Duration {
@@ -418,25 +454,142 @@ impl ScreenSharePipeline {
         loss_ratio: f32,
         now: Instant,
     ) -> Result<BitrateDecision, VideoError> {
+        let mut candidate = self.controller.clone();
+        let decision = candidate.update_at(rtt_ms, loss_ratio, now);
+        self.commit_feedback(candidate, decision, now)?;
+        Ok(decision)
+    }
+
+    fn held_decision(&self) -> BitrateDecision {
+        BitrateDecision {
+            target_bitrate_kbps: self.target_bitrate_kbps(),
+            request_keyframe: false,
+        }
+    }
+
+    /// Rate-limited local strategy control. Unknown/stale observations never
+    /// grant recovery. Duplicate observations cannot accumulate clean time.
+    pub fn apply_network_feedback_at(
+        &mut self,
+        feedback: VideoNetworkFeedback,
+        now: Instant,
+    ) -> Result<BitrateDecision, VideoError> {
+        if !self.telemetry.active
+            || feedback.observed_at > now
+            || now.duration_since(feedback.observed_at) > NETWORK_FEEDBACK_TTL
+        {
+            self.clean_since = None;
+            return Ok(self.held_decision());
+        }
+        if self
+            .last_network_observation
+            .is_some_and(|at| feedback.observed_at <= at)
+        {
+            return Ok(self.held_decision());
+        }
+        let continuous = self
+            .last_network_observation
+            .is_some_and(|at| feedback.observed_at.duration_since(at) <= NETWORK_FEEDBACK_TTL);
+        let mut clean_since = if continuous { self.clean_since } else { None };
+        let status = match feedback.status {
+            VideoNetworkStatus::CleanActivity { rtt_ms } if rtt_ms == 0 || rtt_ms >= 250 => {
+                VideoNetworkStatus::Unknown
+            }
+            status => status,
+        };
+        let sample = match status {
+            VideoNetworkStatus::Unknown => {
+                self.clean_since = None;
+                self.last_network_observation = Some(feedback.observed_at);
+                return Ok(self.held_decision());
+            }
+            VideoNetworkStatus::Congested { rtt_ms, loss_ratio } => {
+                clean_since = None;
+                // The status itself denotes pressure (possibly local queues),
+                // never permission to grow when a caller supplies zero loss.
+                let loss = if loss_ratio.is_finite() {
+                    loss_ratio.max(0.03)
+                } else {
+                    1.0
+                };
+                Some((rtt_ms, loss))
+            }
+            VideoNetworkStatus::CleanActivity { rtt_ms } => {
+                let since = *clean_since.get_or_insert(feedback.observed_at);
+                (feedback.observed_at.duration_since(since) >= CLEAN_RECOVERY_INTERVAL)
+                    .then_some((rtt_ms, 0.0))
+            }
+        };
+        if let Some((rtt_ms, loss_ratio)) = sample.filter(|_| {
+            self.last_network_update
+                .is_none_or(|at| now >= at && now.duration_since(at) >= NETWORK_UPDATE_INTERVAL)
+        }) {
+            let mut candidate = self.controller.clone();
+            let mut decision = candidate.update_at(rtt_ms, loss_ratio, now);
+            let quantum = (self.user_max_bitrate_kbps() / 100).clamp(1, 100);
+            candidate.quantize_target(quantum);
+            decision.target_bitrate_kbps = candidate.target_bitrate_kbps();
+            // Rate-limit failed rebuild attempts too. Only observation timing
+            // changes on failure; actual strategy/budget/keyframe stay intact.
+            self.last_network_update = Some(now);
+            self.last_network_observation = Some(feedback.observed_at);
+            if let Err(error) = self.commit_feedback(candidate, decision, now) {
+                self.clean_since = None;
+                return Err(error);
+            }
+            self.clean_since = clean_since;
+            return Ok(decision);
+        }
+        self.last_network_observation = Some(feedback.observed_at);
+        self.clean_since = clean_since;
+        Ok(self.held_decision())
+    }
+
+    fn commit_feedback(
+        &mut self,
+        candidate: BitrateController,
+        decision: BitrateDecision,
+        now: Instant,
+    ) -> Result<(), VideoError> {
+        // Encoders must leave their configuration intact when a setter fails;
+        // the bundled H264 encoder builds a replacement before swapping it in.
+        // Keep controller, budget and pending keyframe intact until success.
+        if decision.target_bitrate_kbps != self.target_bitrate_kbps() {
+            if let Err(error) = self
+                .encoder
+                .set_target_bitrate_kbps(decision.target_bitrate_kbps)
+            {
+                self.telemetry.last_error = Some(error.to_string());
+                return Err(error);
+            }
+        }
         let max_wire = self.max_wire_frame_bytes();
-        self.budget
-            .refill(now, self.target_bitrate_kbps(), max_wire);
-        let decision = self.controller.update_at(rtt_ms, loss_ratio, now);
-        self.budget.tokens = self
-            .budget
+        let mut budget = self.budget.clone();
+        budget.refill(now, self.target_bitrate_kbps(), max_wire);
+        budget.tokens = budget
             .tokens
             .min(SendBudget::capacity(decision.target_bitrate_kbps, max_wire));
+        self.controller = candidate;
+        self.budget = budget;
         if decision.request_keyframe {
             self.request_keyframe();
         }
-        if let Err(error) = self
-            .encoder
-            .set_target_bitrate_kbps(decision.target_bitrate_kbps)
-        {
-            self.telemetry.last_error = Some(error.to_string());
-            return Err(error);
+        Ok(())
+    }
+
+    /// Skip one due capture slot under caller-observed queue pressure, without
+    /// touching capture/encoder/timeline. Early polls do not count as drops.
+    pub fn skip_outbound_frame_at(&mut self, now: Instant) -> bool {
+        if !self.telemetry.active {
+            return false;
         }
-        Ok(decision)
+        let missed = self.pacer.missed_frame_slots(now);
+        if !self.pacer.should_capture(now) {
+            return false;
+        }
+        self.telemetry.dropped_frames = self.telemetry.dropped_frames.saturating_add(missed);
+        self.drop_outbound();
+        true
     }
 
     pub fn poll_outbound(&mut self) -> Result<Option<Vec<VideoPacket>>, VideoError> {
@@ -698,6 +851,392 @@ mod tests {
             7,
         )
         .unwrap()
+    }
+
+    #[derive(Default)]
+    struct EncoderProbe {
+        setters: Vec<u32>,
+        forced: Vec<bool>,
+        fail_setter: bool,
+    }
+
+    struct ControlledEncoder {
+        codec: LanVoxScreenCodec,
+        probe: std::sync::Arc<std::sync::Mutex<EncoderProbe>>,
+    }
+
+    impl VideoEncoder for ControlledEncoder {
+        fn encode(
+            &mut self,
+            frame: &CapturedFrame,
+            force: bool,
+        ) -> Result<crate::EncodedVideoFrame, VideoError> {
+            self.probe.lock().unwrap().forced.push(force);
+            self.codec.encode(frame, force)
+        }
+
+        fn codec(&self) -> VideoCodec {
+            VideoCodec::LanVoxScreen
+        }
+
+        fn set_target_bitrate_kbps(&mut self, target: u32) -> Result<(), VideoError> {
+            let mut probe = self.probe.lock().unwrap();
+            probe.setters.push(target);
+            if probe.fail_setter {
+                return Err(VideoError::InvalidConfig("injected bitrate setter failure"));
+            }
+            Ok(())
+        }
+    }
+
+    fn controlled_pipeline() -> (
+        ScreenSharePipeline,
+        std::sync::Arc<std::sync::Mutex<EncoderProbe>>,
+    ) {
+        let probe = std::sync::Arc::new(std::sync::Mutex::new(EncoderProbe::default()));
+        let pipeline = ScreenSharePipeline::with_components(
+            Box::new(SyntheticCapturer::new(320, 180).unwrap()),
+            Box::new(ControlledEncoder {
+                codec: LanVoxScreenCodec::new(),
+                probe: probe.clone(),
+            }),
+            Box::new(LanVoxScreenCodec::new()),
+            config(),
+            7,
+        )
+        .unwrap();
+        (pipeline, probe)
+    }
+
+    fn feedback_at(
+        sender: &mut ScreenSharePipeline,
+        at: Instant,
+        status: VideoNetworkStatus,
+    ) -> BitrateDecision {
+        sender
+            .apply_network_feedback_at(
+                VideoNetworkFeedback {
+                    observed_at: at,
+                    status,
+                },
+                at,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn passive_feedback_bounds_age_and_rate_and_requires_continuous_clean_activity() {
+        let (mut sender, probe) = controlled_pipeline();
+        let start = Instant::now();
+        let pressure = VideoNetworkStatus::Congested {
+            rtt_ms: 30,
+            loss_ratio: 0.03,
+        };
+        let clean = VideoNetworkStatus::CleanActivity { rtt_ms: 30 };
+        assert_eq!(
+            feedback_at(&mut sender, start, pressure).target_bitrate_kbps,
+            8500
+        );
+        for ms in [250, 500, 999] {
+            assert_eq!(
+                feedback_at(&mut sender, start + Duration::from_millis(ms), pressure)
+                    .target_bitrate_kbps,
+                8500
+            );
+        }
+        assert_eq!(probe.lock().unwrap().setters, [10000, 8500]);
+        for ms in [1000, 1500, 2000, 2500] {
+            assert_eq!(
+                feedback_at(&mut sender, start + Duration::from_millis(ms), clean)
+                    .target_bitrate_kbps,
+                8500
+            );
+        }
+        assert_eq!(
+            feedback_at(&mut sender, start + Duration::from_secs(3), clean).target_bitrate_kbps,
+            8600
+        );
+        // Re-reading a latest-only mailbox sample neither grows nor erases the
+        // clean streak. A genuinely newer observation still obeys the interval.
+        feedback_at(&mut sender, start + Duration::from_secs(3), clean);
+        assert_eq!(
+            feedback_at(&mut sender, start + Duration::from_millis(3500), clean)
+                .target_bitrate_kbps,
+            8600
+        );
+        assert_eq!(
+            feedback_at(&mut sender, start + Duration::from_secs(4), clean).target_bitrate_kbps,
+            8700
+        );
+        feedback_at(
+            &mut sender,
+            start + Duration::from_millis(4250),
+            VideoNetworkStatus::Unknown,
+        );
+        for ms in [4500, 5500] {
+            assert_eq!(
+                feedback_at(&mut sender, start + Duration::from_millis(ms), clean)
+                    .target_bitrate_kbps,
+                8700
+            );
+        }
+        assert_eq!(
+            feedback_at(&mut sender, start + Duration::from_millis(6500), clean)
+                .target_bitrate_kbps,
+            8800
+        );
+        // A gap cannot be interpreted as two seconds of successful activity.
+        assert_eq!(
+            feedback_at(&mut sender, start + Duration::from_secs(9), clean).target_bitrate_kbps,
+            8800
+        );
+        let calls = probe.lock().unwrap().setters.len();
+        let now = start + Duration::from_secs(10);
+        for observed_at in [
+            now - Duration::from_millis(1501),
+            now + Duration::from_nanos(1),
+        ] {
+            assert_eq!(
+                sender
+                    .apply_network_feedback_at(
+                        VideoNetworkFeedback {
+                            observed_at,
+                            status: pressure
+                        },
+                        now
+                    )
+                    .unwrap()
+                    .target_bitrate_kbps,
+                8800
+            );
+        }
+        assert_eq!(probe.lock().unwrap().setters.len(), calls);
+        assert_eq!(sender.user_max_bitrate_kbps(), 10000);
+        assert_eq!(sender.telemetry_at(now).target_bitrate_kbps, 8800);
+        sender.stop();
+        feedback_at(&mut sender, now, pressure);
+        assert_eq!(sender.target_bitrate_kbps(), 8800);
+        sender.start();
+        feedback_at(&mut sender, now, clean);
+        assert_eq!(sender.target_bitrate_kbps(), 8800);
+    }
+
+    #[test]
+    fn failed_bitrate_setter_preserves_controller_budget_and_pending_keyframe() {
+        for network in [false, true] {
+            let (mut sender, probe) = controlled_pipeline();
+            let start = Instant::now();
+            sender.poll_outbound_at(start).unwrap().unwrap();
+            assert!(!sender.force_next_keyframe);
+            let controller = sender.controller.clone();
+            let budget = (sender.budget.tokens, sender.budget.last_refill);
+            probe.lock().unwrap().fail_setter = true;
+            let pressure = VideoNetworkFeedback {
+                observed_at: start,
+                status: VideoNetworkStatus::Congested {
+                    rtt_ms: 500,
+                    loss_ratio: 0.2,
+                },
+            };
+            let result = if network {
+                sender.apply_network_feedback_at(pressure, start)
+            } else {
+                sender.apply_feedback_at(500, 0.2, start)
+            };
+            assert!(result.is_err());
+            assert_eq!(sender.controller, controller);
+            assert_eq!((sender.budget.tokens, sender.budget.last_refill), budget);
+            assert!(!sender.force_next_keyframe);
+            assert_eq!(sender.telemetry_at(start).target_bitrate_kbps, 10000);
+            probe.lock().unwrap().fail_setter = false;
+            if network {
+                feedback_at(
+                    &mut sender,
+                    start + Duration::from_millis(250),
+                    pressure.status,
+                );
+                assert_eq!(probe.lock().unwrap().setters.len(), 2);
+            }
+            let now = start + Duration::from_secs(1);
+            let decision = if network {
+                feedback_at(&mut sender, now, pressure.status)
+            } else {
+                sender.apply_feedback_at(500, 0.2, now).unwrap()
+            };
+            assert_eq!(decision.target_bitrate_kbps, 6500);
+            assert!(decision.request_keyframe);
+            assert!(sender.force_next_keyframe);
+            assert_eq!(sender.controller.target_bitrate_kbps(), 6500);
+        }
+    }
+
+    #[test]
+    fn zero_or_congested_rtt_cannot_be_used_as_clean_recovery_activity() {
+        let now = Instant::now();
+        for invalid_rtt in [0, 250, 1000] {
+            let mut sender = pipeline();
+            feedback_at(
+                &mut sender,
+                now,
+                VideoNetworkStatus::Congested {
+                    rtt_ms: 30,
+                    loss_ratio: 0.03,
+                },
+            );
+            feedback_at(
+                &mut sender,
+                now + Duration::from_secs(1),
+                VideoNetworkStatus::CleanActivity { rtt_ms: 30 },
+            );
+            for second in [2, 3, 4] {
+                feedback_at(
+                    &mut sender,
+                    now + Duration::from_secs(second),
+                    VideoNetworkStatus::CleanActivity {
+                        rtt_ms: invalid_rtt,
+                    },
+                );
+                assert_eq!(sender.target_bitrate_kbps(), 8500);
+            }
+            for second in [5, 6] {
+                feedback_at(
+                    &mut sender,
+                    now + Duration::from_secs(second),
+                    VideoNetworkStatus::CleanActivity { rtt_ms: 30 },
+                );
+                assert_eq!(sender.target_bitrate_kbps(), 8500);
+            }
+            assert_eq!(
+                feedback_at(
+                    &mut sender,
+                    now + Duration::from_secs(7),
+                    VideoNetworkStatus::CleanActivity { rtt_ms: 30 }
+                )
+                .target_bitrate_kbps,
+                8600
+            );
+        }
+    }
+
+    #[test]
+    fn unchanged_target_never_calls_setter_or_creates_a_keyframe_storm() {
+        let (mut sender, probe) = controlled_pipeline();
+        let now = Instant::now();
+        sender.poll_outbound_at(now).unwrap().unwrap();
+        for ms in [0, 250, 500, 1000, 1500, 2000, 3000] {
+            let at = now + Duration::from_millis(ms);
+            sender.apply_feedback_at(30, 0.0, at).unwrap();
+            feedback_at(
+                &mut sender,
+                at,
+                VideoNetworkStatus::CleanActivity { rtt_ms: 30 },
+            );
+            assert!(!sender.force_next_keyframe);
+        }
+        assert_eq!(probe.lock().unwrap().setters, [10000]);
+        assert_eq!(probe.lock().unwrap().forced, [true]);
+        let packets = sender
+            .poll_outbound_at(now + Duration::from_millis(3050))
+            .unwrap()
+            .unwrap();
+        assert!(!packets[0].header.flags.is_key_frame());
+    }
+
+    #[test]
+    fn pressure_skip_advances_pacing_without_capture_or_consuming_frame_ids() {
+        let mut sender = pipeline();
+        let mut receiver = pipeline();
+        let now = Instant::now();
+        for ms in [0, 50] {
+            let at = now + Duration::from_millis(ms);
+            let packets = sender.poll_outbound_at(at).unwrap().unwrap();
+            assert!(deliver(&mut receiver, &packets, at).is_some());
+        }
+        let skip = now + Duration::from_millis(100);
+        assert!(sender.skip_outbound_frame_at(skip));
+        assert!(!sender.skip_outbound_frame_at(skip));
+        assert!(sender.poll_outbound_at(skip).unwrap().is_none());
+        assert_eq!(
+            sender.time_until_next_frame(skip),
+            Duration::from_millis(50)
+        );
+        assert_eq!(sender.telemetry_at(skip).capture_timing.samples, 2);
+        assert_eq!(sender.telemetry_at(skip).dropped_frames, 1);
+        let next = now + Duration::from_millis(150);
+        let packets = sender.poll_outbound_at(next).unwrap().unwrap();
+        assert!(packets[0].header.flags.is_key_frame());
+        assert_eq!(sender.last_outbound_frame_info().unwrap().frame_id, 2);
+        assert!(deliver(&mut receiver, &packets, next).is_some());
+        let before = sender.telemetry_at(next).dropped_frames;
+        assert!(sender.skip_outbound_frame_at(now + Duration::from_millis(350)));
+        assert_eq!(sender.telemetry_at(next).dropped_frames, before + 4);
+        sender.stop();
+        assert!(!sender.skip_outbound_frame_at(now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn passive_feedback_quantizes_small_budgets_without_exceeding_user_ceiling() {
+        let now = Instant::now();
+        for ceiling in [0, 1, 100, 301, 999, 10001] {
+            let mut sender = ScreenSharePipeline::new(
+                Box::new(SyntheticCapturer::new(320, 180).unwrap()),
+                VideoEncoderConfig {
+                    max_bitrate_kbps: ceiling,
+                    ..config()
+                },
+                7,
+            )
+            .unwrap();
+            let decision = feedback_at(
+                &mut sender,
+                now,
+                VideoNetworkStatus::Congested {
+                    rtt_ms: 0,
+                    loss_ratio: 0.0,
+                },
+            );
+            assert!(decision.target_bitrate_kbps <= ceiling);
+            assert!(decision.target_bitrate_kbps >= 300.min(ceiling));
+            assert_eq!(sender.user_max_bitrate_kbps(), ceiling);
+        }
+    }
+
+    #[test]
+    fn passive_pressure_rebuilds_real_h264_once_and_keeps_packetized_timeline_decodable() {
+        let config = config();
+        let mut sender = ScreenSharePipeline::with_components(
+            Box::new(SyntheticCapturer::new(320, 180).unwrap()),
+            Box::new(
+                crate::h264::H264ScreenEncoder::new(&config)
+                    .unwrap()
+                    .with_frame_timeline(crate::FrameTimeline::new()),
+            ),
+            Box::new(LanVoxScreenCodec::new()),
+            config,
+            7,
+        )
+        .unwrap();
+        let mut receiver = pipeline();
+        let now = Instant::now();
+        let pressure = VideoNetworkStatus::Congested {
+            rtt_ms: 30,
+            loss_ratio: 0.03,
+        };
+        for (index, ms) in [0, 50, 100].into_iter().enumerate() {
+            let at = now + Duration::from_millis(ms);
+            if index != 0 {
+                feedback_at(&mut sender, at, pressure);
+            }
+            let packets = sender.poll_outbound_at(at).unwrap().unwrap();
+            let info = sender.last_outbound_frame_info().unwrap();
+            assert_eq!(info.frame_id, index as u32);
+            assert_eq!((info.width, info.height), (320, 180));
+            assert_eq!(info.keyframe, index < 2);
+            assert!(deliver(&mut receiver, &packets, at).is_some());
+        }
+        assert_eq!(sender.target_bitrate_kbps(), 8500);
+        assert_eq!(sender.user_max_bitrate_kbps(), 10000);
+        assert_eq!(receiver.telemetry_at(now).frames_decoded, 3);
     }
 
     #[test]

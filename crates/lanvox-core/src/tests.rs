@@ -2098,6 +2098,71 @@ fn stream_test_metadata() -> StreamMetadata {
     }
 }
 
+#[tokio::test]
+async fn video_feedback_requires_published_lease_and_rejects_stale_or_replaced_envelopes() {
+    let engine = LanVoxEngine::new(
+        Arc::new(TestAdapter::new(NetworkMode::Tailscale, 16)),
+        EngineConfig::default(),
+    );
+    engine
+        .create_room(
+            "feedback".into(),
+            NetworkMode::Tailscale,
+            "local".into(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    let pending = engine.begin_local_stream().unwrap();
+    assert!(engine.video_feedback_for_stream(&pending).await.is_none());
+    assert!(engine.publish_local_stream(&pending, stream_test_metadata(), 0));
+    // A share with no authenticated media connection reports Unknown; absence
+    // of voice/video activity never implies available bandwidth.
+    let first = engine.video_feedback_for_stream(&pending).await.unwrap();
+    assert_eq!(first.sequence(), 1);
+    assert_eq!(
+        first.feedback().status,
+        lanvox_video::VideoNetworkStatus::Unknown
+    );
+    assert!(engine.is_video_feedback_current(&first.clone()));
+    assert!(
+        engine.video_feedback_for_stream(&pending).await.is_none(),
+        "reading twice cannot create another decision"
+    );
+    let mut expired = first.clone();
+    expired.feedback.observed_at = Instant::now() - Duration::from_secs(2);
+    assert!(!engine.is_video_feedback_current(&expired));
+    let replacement = engine.replace_local_stream(&pending).unwrap();
+    assert!(!engine.is_video_feedback_current(&first));
+    assert!(engine.video_feedback_for_stream(&pending).await.is_none());
+    assert!(engine
+        .video_feedback_for_stream(&replacement)
+        .await
+        .is_none());
+    // Replacing a share advances the shared frame timeline; the first coded
+    // frame in this lease is therefore one, rather than the old lease's zero.
+    assert!(engine.publish_local_stream(&replacement, stream_test_metadata(), 1));
+    let next = engine
+        .video_feedback_for_stream(&replacement)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.sequence(),
+        1,
+        "a replacement starts its own bounded tracker"
+    );
+    assert!(engine.is_video_feedback_current(&next));
+    assert!(engine.stop_local_stream(&replacement));
+    assert!(!engine.is_video_feedback_current(&next));
+    assert!(engine
+        .video_feedback_for_stream(&replacement)
+        .await
+        .is_none());
+    engine.leave_room().await.unwrap();
+    assert!(!engine.is_video_feedback_current(&first));
+}
+
 fn stream_test_packets(timeline: lanvox_video::FrameTimeline) -> Vec<VideoPacket> {
     use lanvox_video::VideoEncoder;
     let frame = CapturedFrame::new(16, 16, 0, vec![127; 16 * 16 * 4]).unwrap();

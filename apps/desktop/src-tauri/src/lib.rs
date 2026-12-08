@@ -5,8 +5,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lanvox_core::{
-    AudioDeviceInfo, AudioTelemetry, LanVoxEngine, LocalStreamLease, MediaTopology,
-    MemberSyncStatus, NoiseSuppressionMode, RoomSnapshot, VideoPacket,
+    AudioDeviceInfo, AudioTelemetry, LanVoxEngine, LeasedVideoFeedback, LocalStreamLease,
+    MediaTopology, MemberSyncStatus, NoiseSuppressionMode, RoomSnapshot, VideoPacket,
 };
 use lanvox_net::TunnelPrivilegeMode;
 use lanvox_proto::{NetworkMode, StreamMetadata};
@@ -300,8 +300,8 @@ fn screen_share_encoder_config(
     }
 }
 
-// voice_session recommends 1100 payload bytes for the transport's 1200-byte MTU.
-// ScreenSharePipeline currently has no payload-limit setter (its default is 1160).
+// Reserve room for the media header within the transport's 1200-byte MTU.
+// Apply this limit before the pipeline emits its first packetized frame.
 const QUIC_VIDEO_MAX_PAYLOAD_BYTES: usize = 1100;
 const VIDEO_FORWARD_QUEUE_CAPACITY: usize = 2;
 const CAPTURE_ERROR_GRACE: Duration = Duration::from_secs(2);
@@ -316,24 +316,44 @@ struct OutboundVideoFrame {
 struct StreamPublication {
     engine: Arc<LanVoxEngine>,
     lease: Mutex<LocalStreamLease>,
+    feedback: Mutex<NetworkFeedbackMailbox>,
+}
+
+struct QueuedVideoFeedback {
+    lease: LocalStreamLease,
+    envelope: LeasedVideoFeedback,
+}
+
+#[derive(Default)]
+struct NetworkFeedbackMailbox {
+    pending: Option<QueuedVideoFeedback>,
+    last_consumed: Option<(LocalStreamLease, u64)>,
 }
 
 impl StreamPublication {
     fn stop(&self) {
-        self.engine.stop_local_stream(&self.lease.lock().unwrap());
+        let lease = self.lease.lock().unwrap_or_else(|error| error.into_inner());
+        self.engine.stop_local_stream(&lease);
+        *self
+            .feedback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = NetworkFeedbackMailbox::default();
     }
 
     fn is_current(&self) -> bool {
         self.engine
-            .is_local_stream_current(&self.lease.lock().unwrap())
+            .is_local_stream_current(&self.lease.lock().unwrap_or_else(|error| error.into_inner()))
     }
 
     fn frame_timeline(&self) -> FrameTimeline {
-        self.lease.lock().unwrap().frame_timeline()
+        self.lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .frame_timeline()
     }
 
     fn publish(&self, metadata: StreamMetadata, first_frame_id: u32, replace: bool) -> bool {
-        let mut lease = self.lease.lock().unwrap();
+        let mut lease = self.lease.lock().unwrap_or_else(|error| error.into_inner());
         if !self.engine.is_local_stream_current(&lease) {
             return false;
         }
@@ -342,16 +362,80 @@ impl StreamPublication {
                 return false;
             };
             *lease = next;
+            *self
+                .feedback
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = NetworkFeedbackMailbox::default();
         }
         self.engine
             .publish_local_stream(&lease, metadata, first_frame_id)
     }
 
     async fn send(&self, packets: Vec<VideoPacket>) -> usize {
-        let lease = self.lease.lock().unwrap().clone();
+        let lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         self.engine
             .send_video_packets_for_stream(&lease, packets)
             .await
+    }
+
+    async fn sample_feedback(&self) {
+        let sampled_lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(feedback) = self.engine.video_feedback_for_stream(&sampled_lease).await else {
+            return;
+        };
+        let lease = self.lease.lock().unwrap_or_else(|error| error.into_inner());
+        if *lease != sampled_lease || !self.engine.is_video_feedback_current(&feedback) {
+            return;
+        }
+        self.feedback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending = Some(QueuedVideoFeedback {
+            lease: sampled_lease,
+            envelope: feedback,
+        });
+    }
+
+    fn apply_feedback(&self, pipeline: &mut ScreenSharePipeline, now: Instant) -> bool {
+        // Serialize consumption with this publication's replacement/stop. The
+        // mailbox belongs to exactly one share, never to an application global.
+        let lease = self.lease.lock().unwrap_or_else(|error| error.into_inner());
+        let mut mailbox = self
+            .feedback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(queued) = mailbox.pending.take() else {
+            return false;
+        };
+        if queued.lease != *lease
+            || !self.engine.is_local_stream_current(&lease)
+            || !self.engine.is_video_feedback_current(&queued.envelope)
+            || now
+                .checked_duration_since(queued.envelope.feedback().observed_at)
+                .is_none_or(|age| age > Duration::from_millis(750))
+            || mailbox
+                .last_consumed
+                .as_ref()
+                .is_some_and(|(previous, sequence)| {
+                    *previous == queued.lease && *sequence >= queued.envelope.sequence()
+                })
+        {
+            return false;
+        }
+        mailbox.last_consumed = Some((queued.lease, queued.envelope.sequence()));
+        drop(mailbox);
+        // The pipeline retains the actual target if an encoder rejects a change;
+        // its telemetry reports the failure. Do not turn it into a capture stop.
+        let _ = pipeline.apply_network_feedback_at(*queued.envelope.feedback(), now);
+        true
     }
 }
 
@@ -382,6 +466,7 @@ impl VideoPacketForwarder {
             Arc::new(StreamPublication {
                 engine: engine.clone(),
                 lease: Mutex::new(lease),
+                feedback: Mutex::new(NetworkFeedbackMailbox::default()),
             })
         });
         let (sender, mut receiver) =
@@ -394,11 +479,16 @@ impl VideoPacketForwarder {
             let mut published = None::<StreamMetadata>;
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             let mut last_recovery = None::<Instant>;
+            let mut last_feedback = None::<Instant>;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {
                         if worker_publication.as_ref().is_some_and(|publication| !publication.is_current()) { break }
                         if engine.take_video_keyframe_request().await { request.store(true, Ordering::Relaxed); }
+                        if last_feedback.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+                            if let Some(publication) = &worker_publication { publication.sample_feedback().await; }
+                            last_feedback = Some(Instant::now());
+                        }
                     }
                     frame = receiver.recv() => {
                         let Some(frame) = frame else { break };
@@ -480,7 +570,7 @@ fn queue_video_frame(
                         width: info.width as u16,
                         height: info.height as u16,
                         fps: pipeline.telemetry().target_fps,
-                        max_bitrate_kbps: pipeline.target_bitrate_kbps(),
+                        max_bitrate_kbps: pipeline.user_max_bitrate_kbps(),
                         has_game_audio: false,
                     },
                     first_frame_id: info.frame_id,
@@ -557,12 +647,27 @@ impl ScreenShareSession {
                             }
                             let delay = {
                                 let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                let now = Instant::now();
+                                if let Some(publication) = &publication {
+                                    publication.apply_feedback(&mut shared.pipeline, now);
+                                }
                                 if outbound.as_ref().is_some_and(|(_, request)| {
                                     request.swap(false, Ordering::Relaxed)
                                 }) {
                                     shared.pipeline.request_keyframe();
                                 }
-                                match shared.pipeline.poll_outbound() {
+                                let next = if outbound
+                                    .as_ref()
+                                    .is_some_and(|(sender, _)| sender.capacity() == 0)
+                                {
+                                    // Advance pacing before expensive capture/encode when the
+                                    // bounded forwarding queue cannot accept a complete frame.
+                                    shared.pipeline.skip_outbound_frame_at(now);
+                                    Ok(None)
+                                } else {
+                                    shared.pipeline.poll_outbound_at(now)
+                                };
+                                match next {
                                     Ok(Some(packets)) => {
                                         failed_since = None;
                                         shared.preview = shared

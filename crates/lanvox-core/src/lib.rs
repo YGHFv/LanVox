@@ -1,5 +1,6 @@
 mod member_bridge;
 mod member_sync;
+mod network_feedback;
 #[cfg(test)]
 mod relay_tests;
 mod room_voice;
@@ -62,6 +63,33 @@ impl LocalStreamLease {
     pub fn frame_timeline(&self) -> lanvox_video::FrameTimeline {
         self.frame_timeline.clone()
     }
+}
+
+/// A single passive sender decision bound to a published share. The private
+/// lease prevents callers from relabeling feedback for a replacement stream.
+#[derive(Debug, Clone)]
+pub struct LeasedVideoFeedback {
+    lease: LocalStreamLease,
+    sequence: u64,
+    feedback: lanvox_video::VideoNetworkFeedback,
+    connections: Option<voice_session::MediaFeedbackFence>,
+}
+
+impl LeasedVideoFeedback {
+    pub fn feedback(&self) -> &lanvox_video::VideoNetworkFeedback {
+        &self.feedback
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
+#[derive(Default)]
+struct StreamFeedbackTracker {
+    lease: Option<LocalStreamLease>,
+    sequence: u64,
+    aggregate: network_feedback::FeedbackAggregator<lanvox_transport::MediaConnectionToken>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +433,15 @@ impl EngineState {
             && self.local_member_tx.is_some()
     }
 
+    fn stream_lease_is_published(&self, lease: &LocalStreamLease) -> bool {
+        self.stream_lease_is_current(lease)
+            && self
+                .local_member_tx
+                .as_ref()
+                .and_then(|tx| tx.borrow().0.active_stream.clone())
+                .is_some_and(|active| active.stream_generation == lease.stream_generation)
+    }
+
     fn stream_packets_are_current(
         &self,
         lease: &LocalStreamLease,
@@ -626,6 +663,7 @@ struct RoomSession {
     voice_discovery: Option<JoinHandle<()>>,
     voice_config: Option<tokio::sync::watch::Sender<Option<VoiceSessionConfig>>>,
     member_bridge: Option<member_bridge::MemberSyncBridge>,
+    video_feedback: StreamFeedbackTracker,
     // Transport allowlists are immutable; retain verified room bindings for the
     // next explicit voice startup rather than weakening live TLS authentication.
     voice_announcements: BTreeMap<String, VoicePeerAnnouncement>,
@@ -875,6 +913,7 @@ impl LanVoxEngine {
             voice_discovery: None,
             voice_config: None,
             member_bridge: None,
+            video_feedback: StreamFeedbackTracker::default(),
             voice_announcements: BTreeMap::new(),
         });
         if let Some(cleanup) = &mut prepared_cleanup {
@@ -1350,6 +1389,72 @@ impl LanVoxEngine {
 
     pub fn is_local_stream_current(&self, lease: &LocalStreamLease) -> bool {
         self.state.read().unwrap().stream_lease_is_current(lease)
+    }
+
+    /// Sample at most once per 250ms and emit at most one worst-path decision
+    /// per second. These are local pressure/activity observations, not BWE or
+    /// proof that the receiver acknowledged a video frame.
+    pub async fn video_feedback_for_stream(
+        &self,
+        lease: &LocalStreamLease,
+    ) -> Option<LeasedVideoFeedback> {
+        let mut session = self.session.lock().await;
+        let room = session.as_mut()?;
+        if room.generation != lease.room_generation
+            || !self.state.read().unwrap().stream_lease_is_published(lease)
+        {
+            return None;
+        }
+        let observations = room.voice.as_ref().map(VoiceSession::media_observations);
+        // Synchronous replacement/stop can run while transport counters are
+        // collected. Hold this final read through connection validation and
+        // tracker commit so it cannot authorize the wrong published share.
+        let state = self.state.read().unwrap();
+        if !state.stream_lease_is_published(lease) {
+            return None;
+        }
+        let tracker = &mut room.video_feedback;
+        if tracker.lease.as_ref() != Some(lease) {
+            *tracker = StreamFeedbackTracker {
+                lease: Some(lease.clone()),
+                ..Default::default()
+            };
+        }
+        let (feedback, connections) = match (room.voice.as_ref(), observations) {
+            (Some(voice), Some(observations)) => {
+                let (feedback, fence) =
+                    voice.with_current_media_observations(observations, |peers, unknown| {
+                        if unknown {
+                            tracker.aggregate.mark_unknown();
+                        }
+                        tracker.aggregate.sample(Instant::now(), peers)
+                    });
+                (feedback, Some(fence))
+            }
+            _ => (tracker.aggregate.sample(Instant::now(), None), None),
+        };
+        let feedback = feedback?;
+        tracker.sequence = tracker.sequence.checked_add(1)?;
+        Some(LeasedVideoFeedback {
+            lease: lease.clone(),
+            sequence: tracker.sequence,
+            feedback,
+            connections,
+        })
+    }
+
+    pub fn is_video_feedback_current(&self, feedback: &LeasedVideoFeedback) -> bool {
+        self.state
+            .read()
+            .unwrap()
+            .stream_lease_is_published(&feedback.lease)
+            && Instant::now()
+                .checked_duration_since(feedback.feedback.observed_at)
+                .is_some_and(|age| age <= network_feedback::FEEDBACK_TTL)
+            && feedback
+                .connections
+                .as_ref()
+                .is_none_or(|fence| fence.is_current())
     }
 
     /// Admit a frame only after acquiring the current room lock and rechecking

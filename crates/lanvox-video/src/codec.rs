@@ -37,6 +37,8 @@ pub trait VideoEncoder: Send {
 
     /// Hardware encoders can apply rate control here. The lossless software
     /// encoder uses pipeline admission/downscaling rather than changing pixels.
+    /// Returning an error must leave the encoder configuration unchanged, so
+    /// the pipeline can retain its previous controller and admission budget.
     fn set_target_bitrate_kbps(&mut self, _bitrate_kbps: u32) -> Result<(), VideoError> {
         Ok(())
     }

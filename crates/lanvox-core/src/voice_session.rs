@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::member_bridge::{AuthenticatedMemberUpdate, MemberSyncBridge};
+use crate::network_feedback::Observation;
 
 pub const VOICE_STREAM_ID: u8 = 1;
 pub const VIDEO_MEDIA_STREAM_ID: u16 = 2;
@@ -93,6 +94,51 @@ impl Drop for PeerConnection {
 }
 
 type Connections = Arc<Mutex<BTreeMap<String, PeerConnection>>>;
+
+/// Cloned connection handles permit reading Quinn/queue counters without holding
+/// the connection-set mutex. The commit path checks both identities again.
+pub(crate) struct MediaObservations {
+    peers: Vec<ObservedConnection>,
+}
+
+struct ObservedConnection {
+    id: String,
+    transport: Arc<QuicPeerSession>,
+    finished: Arc<AtomicBool>,
+    observation: Option<lanvox_transport::MediaSendObservation>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MediaFeedbackFence {
+    connections: Connections,
+    stopped: Arc<AtomicBool>,
+    peers: Vec<(String, Arc<QuicPeerSession>, Arc<AtomicBool>)>,
+}
+
+impl std::fmt::Debug for MediaFeedbackFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MediaFeedbackFence(..)")
+    }
+}
+
+impl MediaFeedbackFence {
+    pub(crate) fn is_current(&self) -> bool {
+        let current = self.connections.lock().unwrap();
+        !self.stopped.load(Ordering::Acquire)
+            && current
+                .values()
+                .filter(|peer| !peer.finished.load(Ordering::Acquire))
+                .count()
+                == self.peers.len()
+            && self.peers.iter().all(|(id, transport, finished)| {
+                current.get(id).is_some_and(|peer| {
+                    !peer.finished.load(Ordering::Acquire)
+                        && Arc::ptr_eq(&peer.finished, finished)
+                        && Arc::ptr_eq(&peer.transport, transport)
+                })
+            })
+    }
+}
 
 /// An owned dial operation lets the room release its session mutex before a
 /// network handshake. Shutdown invalidates outstanding dialers through stopped.
@@ -624,6 +670,80 @@ impl VoiceSession {
             .filter(|(_, peer)| !peer.finished.load(Ordering::Acquire))
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    pub(crate) fn media_observations(&self) -> MediaObservations {
+        let mut peers: Vec<_> = self
+            .connections
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, peer)| !peer.finished.load(Ordering::Acquire))
+            .take(64)
+            .map(|(id, peer)| ObservedConnection {
+                id: id.clone(),
+                transport: peer.transport.clone(),
+                finished: peer.finished.clone(),
+                observation: None,
+            })
+            .collect();
+        // Never acquire a transport queue/Quinn lock under `connections`.
+        for peer in &mut peers {
+            peer.observation = peer.transport.media_send_observation();
+        }
+        MediaObservations { peers }
+    }
+
+    /// Callback is bounded numeric work only. In particular it must not acquire
+    /// retired/registry/transport locks or await. Engine ordering is
+    /// room-session -> state(read) -> connections; registration takes retired ->
+    /// connections, and this path never takes retired.
+    pub(crate) fn with_current_media_observations<R>(
+        &self,
+        batch: MediaObservations,
+        commit: impl FnOnce(Option<Vec<Observation<lanvox_transport::MediaConnectionToken>>>, bool) -> R,
+    ) -> (R, MediaFeedbackFence) {
+        let current = self.connections.lock().unwrap();
+        let fence = MediaFeedbackFence {
+            connections: self.connections.clone(),
+            stopped: self.stopped.clone(),
+            peers: current
+                .iter()
+                .filter(|(_, peer)| !peer.finished.load(Ordering::Acquire))
+                .take(64)
+                .map(|(id, peer)| (id.clone(), peer.transport.clone(), peer.finished.clone()))
+                .collect(),
+        };
+        let live_count = current
+            .values()
+            .filter(|peer| !peer.finished.load(Ordering::Acquire))
+            .count();
+        let valid = !self.stopped.load(Ordering::Acquire)
+            && live_count <= 64
+            && live_count == batch.peers.len()
+            && batch.peers.iter().all(|observed| {
+                current.get(&observed.id).is_some_and(|peer| {
+                    !peer.finished.load(Ordering::Acquire)
+                        && Arc::ptr_eq(&peer.finished, &observed.finished)
+                        && Arc::ptr_eq(&peer.transport, &observed.transport)
+                })
+            });
+        if !valid {
+            return (commit(None, true), fence);
+        }
+        let mut unknown = false;
+        let observations = batch
+            .peers
+            .into_iter()
+            .filter_map(|peer| match peer.observation {
+                Some(raw) => Some(Observation::from_transport(peer.id, raw)),
+                None => {
+                    unknown = true;
+                    None
+                }
+            })
+            .collect();
+        (commit(Some(observations), unknown), fence)
     }
 
     pub async fn connect_peer(

@@ -193,11 +193,27 @@ Windows 已接入当前用户的 Credential Manager，Android 已接入 Keystore
 
 本阶段不移除 JS 内存 bearer，现有 SSE query token 仍需后续网络代理改造；不声称可防同系统用户恶意代码，也不把 Android 编译当作实机加密与恢复验收。
 
+## 阶段 9：真实发送压力接入共享编码
+
+已将当前认证 QUIC 的发送/丢包/拥塞/缓冲与含等待中包的队列观测，经有界聚合、共享 lease 和连接 fence 接入实际编码目标。250ms 采样、约 1s 最差路径聚合；Unknown 阻止恢复，连续健康活动允许保守恢复。桌面满队列在采集前跳帧，metadata 保持用户码率上限，前端分别显示输出与目标。完整语义与限制见 [NETWORK-FEEDBACK.md](NETWORK-FEEDBACK.md)。不称 GCC、BWE 或视频 ACK。
+
+| 检查 | 本阶段证据 |
+| --- | --- |
+| Transport 与 Video | Transport 20 项；Video 91 项通过、2 忽略；真实 QUIC 阻塞/等待队列/优先级与实际 H.264 重建解码；`feedback-transport.log`、`feedback-video.log` |
+| Core | 完整 84 项通过，含真实采集编码→带 lease QUIC→首帧解码→阻塞→聚合→目标下降及重连/退休/停止 fence；`feedback-core-complete.log` |
+| 桌面与前端 | Tauri 48 项通过；生产构建与 Playwright 40 项通过、2 workers；`feedback-desktop.log`、`feedback-frontend.log` |
+| 静态与 Android | 两工作区严格 all-targets Clippy、ARM64 Rust check、fmt/diff 通过；`feedback-clippy.log`、`feedback-desktop-clippy-final.log`、`feedback-android.log`。Kotlin 未改，未安装或操作手机 |
+| 归档 | `.packaging/archives/20261208-network-feedback/` 留存显式源码、补丁、SHA256、审查和成功/失败日志；普通推送结果以 `push.json` 为准 |
+
+集中验证发现压力测试首帧默认 1160 字节 payload 超过生产 QUIC 媒体限制，现与生产一致在首次编码前设 1100；保留真实带 lease 发送与完整帧解码，不以伪造反馈绕过测试。审查修复编码器 setter panic 后 publication 锁中毒导致清理二次 panic，并补撤销回归；trait 明确 setter 错误时保配置不变。Tauri lint 首次发现测试 `ok().expect()` 写法，已修复并复验。失败日志保留。
+
+本阶段为本机回环及合成媒体门槛，真实 Windows↔Android、跨运营商 IPv6、弱网、硬件编码及长时间性能仍待验收。
+
 ## 后续实施队列（未完成）
 
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
-3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，继续实施 SuperNode/SFU 发送转发、断线回退、GCC 反馈入编码/采集；当前安全码率 setter 及跳帧回归不等于 GCC 闭环。
+3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。
 4. **音频功能**：Opus/AEC/FEC、真实 DeepFilterNet3、进程 loopback、全局 PTT 按真实实现分段开放。现为 IMA-ADPCM、RNNoise/轻量扩展器、窗口内 PTT；未实现开关已标待接入。
 5. **硬件媒体和平台客户端**：WGC/HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
 6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移；继续移除 SSE query token，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。

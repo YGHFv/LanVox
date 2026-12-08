@@ -430,7 +430,8 @@ function ScreenStage() {
                     ? `${videoTelemetry.actual_fps.toFixed(1)} FPS`
                     : `${preferences.fps} FPS`}
                 </span>
-                {isTauri && <span>{videoTelemetry.bitrate_kbps} kbps</span>}
+                {isTauri && <span title="本机实际编码输出速率，不代表网络可用带宽">输出 {videoTelemetry.bitrate_kbps} kbps</span>}
+                {isTauri && videoTelemetry.target_bitrate_kbps !== null && <span title="按当前成员的发送压力调整的编码预算；持续健康活动后缓慢恢复，不代表接收端确认速率">目标 {videoTelemetry.target_bitrate_kbps} kbps</span>}
                 {isTauri && <>
                   <span title={`本机采集、校验与初始缩放最近值 / EWMA，${videoTelemetry.capture_timing?.samples ?? 0} 次调用；不含传输和绘制时间`}>
                     采集/缩放 {timingLabel(videoTelemetry.capture_timing)}

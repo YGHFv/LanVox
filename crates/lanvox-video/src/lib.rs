@@ -34,7 +34,10 @@ pub use registry::{
     frame_at_or_after, RemotePeerVideoStats, RemoteVideoRegistry, VideoReceiveFence,
     VideoStreamFence, DEFAULT_MAX_REMOTE_STREAMS,
 };
-pub use session::{OutboundFrameInfo, ScreenSharePipeline, VideoTelemetry};
+pub use session::{
+    OutboundFrameInfo, ScreenSharePipeline, VideoNetworkFeedback, VideoNetworkStatus,
+    VideoTelemetry,
+};
 pub use timeline::FrameTimeline;
 
 use serde::{Deserialize, Serialize};

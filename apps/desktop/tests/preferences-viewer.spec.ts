@@ -108,6 +108,11 @@ test("video telemetry keeps old counters and defaults missing or malformed local
   const local = normalizeVideoTelemetry({ encoded_frames: 17, actual_fps: 24.5 } as VideoTelemetry);
   expect(local.encoded_frames).toBe(17);
   expect(local.actual_fps).toBe(24.5);
+  expect(local.target_bitrate_kbps).toBeNull();
+  for (const target of [Number.NaN, Number.POSITIVE_INFINITY, -1, "8000"]) {
+    expect(normalizeVideoTelemetry({ target_bitrate_kbps: target } as VideoTelemetry).target_bitrate_kbps).toBeNull();
+  }
+  expect(normalizeVideoTelemetry({ target_bitrate_kbps: 5_200 } as VideoTelemetry).target_bitrate_kbps).toBe(5_200);
   expect(local.capture_timing).toEqual({ samples: 0, last_ms: null, ewma_ms: null });
   expect(local.encoder_backend).toBe("unknown");
   const measured = normalizeVideoTelemetry({
