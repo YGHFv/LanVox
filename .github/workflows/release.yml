@@ -201,19 +201,35 @@ jobs:
             type=semver,pattern={{version}},value=${{ needs.version.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.version.outputs.tag }}
             type=sha
-      - uses: docker/build-push-action@v6
+      - name: Build and push GHCR image
+        if: needs.version.outputs.publish == 'true'
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/Dockerfile
           platforms: linux/amd64
-          push: ${{ needs.version.outputs.publish == 'true' }}
-          outputs: ${{ needs.version.outputs.publish == 'true' && '' || 'type=docker,dest=/tmp/lanvox-server.tar' }}
+          push: true
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha,scope=server-amd64
           cache-to: type=gha,mode=max,scope=server-amd64
-          provenance: ${{ needs.version.outputs.publish == 'true' && 'mode=max' || 'false' }}
-          sbom: ${{ needs.version.outputs.publish == 'true' }}
+          provenance: mode=max
+          sbom: true
+      - name: Build Docker archive for a non-publishing build
+        if: needs.version.outputs.publish != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          push: false
+          outputs: type=docker,dest=/tmp/lanvox-server.tar
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha,scope=server-amd64
+          cache-to: type=gha,mode=max,scope=server-amd64
+          provenance: false
+          sbom: false
       - name: Export Docker download for a non-publishing build
         if: needs.version.outputs.publish != 'true'
         shell: bash

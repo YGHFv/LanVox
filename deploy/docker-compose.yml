@@ -6,7 +6,7 @@
 # Web Admin Dashboard: http://localhost:19443/admin (sign in as a server owner).
 services:
   lanvox-node:
-    image: lanvox-server:local
+    image: ${LANVOX_SERVER_IMAGE:-lanvox-server:local}
     build:
       context: ..
       dockerfile: deploy/Dockerfile
