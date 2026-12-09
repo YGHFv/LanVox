@@ -46,7 +46,7 @@ P0表示当前交付必须先收口；P1表示下一批产品功能；P2表示�
 | 11 | P2 账户与运维 | 原生HTTP凭据所有权、备份恢复/状态升级、管理可观测性、独立设备身份与应用层媒体E2EE分别设计 | JS不再持有bearer的真实调用链；取消/退出/重定向/错误体有界；恢复演练、协议兼容和密钥轮换证明 |
 | 12 | P2 iOS及可选TUN/WFP | iOS依赖macOS/Xcode与平台授权；TUN/WFP依赖明确的游戏端口与撤销规则，保持默认用户态路径 | 真机及对应OS API证据；TUN安装/系统网络修改须独立授权，退出完整撤销；不能通过枚举占位声称支持 |
 
-设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过；24B Secret Service已进入源码与隔离keyring验证，尚待新Linux结果；portal仍未实现，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
+设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过；24B Secret Service在`3a069c9`的CI48376594953通过一次私有keyring门槛，前轮保存失败原因仍未确认；[portal请求协议层](LINUX-PORTAL-REQUEST.md)源码已提交、待Linux验证，PipeWire系统发送仍未接入，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
 
 Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，新增 14 项布局/票据/代际/管线回归；本机视频 crate 首次 141 pass/3 ignored，随后新增的尺寸变更用例定向 1 pass，最终严格 lint 通过。Linux 生产 cfg 的真实门槛另记。该入口尚未接入 GTK、portal、PipeWire 或 Tauri 发送路径，不代表阶段24C完成。
 

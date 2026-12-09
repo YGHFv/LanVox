@@ -2,7 +2,7 @@
 
 Stage24A 的真实 Ubuntu 22.04 x64 门槛已通过：源码 `234453f841685b2cd74921e2e9bfddda82425c28` 的 [CI 48332953794](https://github.com/YGHFv/LanVox/actions/runs/48332953794) 四个 job 全部成功。Linux 两 Rust 工作区测试、strict Clippy、legacy、可选 AEC、前端及 `.deb` 校验成功；不包含应用启动或桌面设备验收。
 
-Stage24A 建立真实 Ubuntu 22.04 x64 Tauri 检查与 Debian 打包基线。Stage24B 原生 Secret Service 后端及隔离测试已接入源码，实际 Linux 门槛待执行，行为与限制见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C1 [原始像素入口](LINUX-RAW-CAPTURE.md) 已实现并通过本机合成测试；Linux 生产 cfg 的门槛另记，XDG ScreenCast/PipeWire 系统发送仍待实现。
+Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](https://github.com/YGHFv/LanVox/actions/runs/48376594953) 四个 job 全部成功，包含私有 bus 无服务测试、独立 GNOME keyring 读写边界测试及新 `.deb`。前一轮 `3bac58f` 的首次正常保存曾失败；本次仅增加测试诊断，没有修改生产存储行为，因此不能声称已修复间歇问题，后续固定独立 fixture 验证继续收集证据。行为与限制见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C1 [原始像素入口](LINUX-RAW-CAPTURE.md) 的 Linux 生产 cfg 已通过 `2bc262c` 的视频 crate 测试与根 workspace 严格 lint；[portal 请求协议层](LINUX-PORTAL-REQUEST.md) 已进入源码，Linux 编译与私有总线测试仍待执行，PipeWire 系统发送仍待实现。各精确 SHA 结果见实施台账。
 
 ## 源码能力与设备边界
 
@@ -13,7 +13,7 @@ Stage24A 建立真实 Ubuntu 22.04 x64 Tauri 检查与 Debian 打包基线。Sta
 | 观看 | 共用软件 H.264 接收与 JPEG IPC/Canvas 存在；Linux GTK/WebKit 启动和实际观看尚无本阶段运行证据，不是 GPU 零拷贝或硬解 |
 | 语音 | CPAL 0.15.3 的 Linux 路径依赖 ALSA；原生录音、播放、路由、权限和设备生命周期仍需真实桌面验收，不是已实现的 PipeWire 原生后端 |
 | 屏幕发送 | Linux 原生 source 枚举与捕获尚未接入；不显示伪造 LIVE、不使用 Android JNI 或 Windows HWND 代替 portal |
-| 账户记忆 | Secret Service 固定槽、串行写删和隔离 keyring 测试已接入源码，Linux 原生门槛待执行；缺失或锁定时保留内存会话，不使用明文回退 |
+| 账户记忆 | Secret Service 固定槽、串行写删和隔离 keyring 在 `3a069c9` 通过一次真实 provider 门槛；前次失败原因仍未确认，桌面提示与重启恢复待验收；缺失或锁定时保留内存会话，不使用明文回退 |
 | 平台操作 | Windows 全局 PTT、只读 HUD、GDI 子窗口、进程 loopback 不能作为 Linux 实现；macOS/iOS 工具链与客户端独立推进 |
 | AEC | Stage22B 可选软件 AEC 已接线；真实设备仍 Unaligned／保真旁路，不从 Linux 构建成功推定声学配对 |
 
@@ -57,6 +57,7 @@ cargo test -p lanvox-core --no-default-features --locked -- --test-threads=1
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 bash scripts/test-linux-vault.sh
+bash scripts/test-linux-portal-request.sh
 bash scripts/build-linux.sh --check-only
 bash scripts/build-linux.sh
 ```
@@ -79,6 +80,8 @@ bash scripts/build-linux.sh
 Tauri product 名称与 Cargo binary 名称不同。首个成功 runner 的实际结果已独立下载并只读解析：Package=`lan-vox`，文件 `LanVox_0.1.3_amd64.deb`，ELF=`usr/bin/lanvox-desktop`，desktop=`usr/share/applications/LanVox.desktop`，Icon=`lanvox-desktop`，32/128/256px PNG 均存在。控制依赖为 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0`，runner 的 `ldd` 无缺失；脚本已按实证收紧命名。应用标识由既有配置 contract 核对，Debian control 本身没有 Tauri app-id 字段。
 
 该轮包 SHA-256 为 `50c03021e65222bf619d1d8a2cc32000e660aec8100501163fc39ac139bf1eb4`，本机独立哈希与 artifact 清单一致。证据归档在忽略目录 `.packaging/archives/20261209-stage24a-linux/fourth-*`；未安装、启动或发布该包。其后源码的新构建不得继承此哈希或 CI 成功。
+
+`3a069c9` 的新包独立下载后同样通过 ar/control/payload/ELF/desktop/icon 检查，SHA-256 为 `d04be0ba43cbcc62cfd1cef63824960fa8e74e7fcec2200916245d2b2e151b13`，与 artifact 清单一致。证据位于 `.packaging/archives/20261210-stage24c2-ci/`；该目录保存的是 C2 提交前的基线，不包含 portal 协议层验证。未安装或启动包。
 
 ## 验收记录与后续工作
 

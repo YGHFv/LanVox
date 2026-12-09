@@ -566,8 +566,20 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 
 像素 fixture 修复 `3bac58f4f8de3c7fc1550f836bc8d04e61004b7e` 的 [CI 48372881633](https://github.com/YGHFv/LanVox/actions/runs/48372881633) 最终 Windows、Android、Docker 成功。Linux 根测试与 lint、legacy、AEC、Tauri **111 passed / 2 ignored** 及 Tauri strict Clippy 通过。私有 bus 的无服务回退定向 **1 passed**，脚本核验自有 GNOME keyring 后首次运行真实读写边界用例，在首次正常保存断言失败（0 passed / 1 failed，0.28秒）；deb 未执行。已有日志无法区分写入阶段，后续新增仅测试编译的静态阶段、自有错误类别及项目/属性数量诊断，不记录槽名称、凭据、属性值或提供者错误正文，保留严格归属、15秒期限及不确定变更关闭政策。
 
+安全诊断提交 `3a069c9515a0f779751ce80ad578d13ca940f107` 的 [CI 48376594953](https://github.com/YGHFv/LanVox/actions/runs/48376594953) 最终 **四 job 全部成功**。Linux 两工作区测试与 strict lint、legacy、AEC、前端和 `.deb` 成功；私有无服务测试 **1 passed / 0.02秒**，完整私有 GNOME keyring 读写边界 **1 passed / 1.40秒**。该提交未改变生产存储算法，仅一次通过不能认定前次失败已修复；新增预期错误诊断也可能扰动调度，跨连接删除/搜索时序仍只是未证实假设。保持严格策略，后续 CI 固定十次新 fixture qualification，首次失败即判失败，不用重试覆盖。
+
+上述新 `.deb` 独立下载、只读解析 control/payload/ELF/desktop/icon 并核对 SHA256 `d04be0ba43cbcc62cfd1cef63824960fa8e74e7fcec2200916245d2b2e151b13`，与 artifact 清单一致。证据归档 `.packaging/archives/20261210-stage24c2-ci/` 保存的是 **C2 提交前**的 `3a069c9` 基线；包未安装、启动或发布。D01–D12 和完整路线图仍待设备验收。
+
 ## 2026-12-10 阶段24C1：原始像素入口（本机门槛通过，原生集成待实施）
 
 新增 Linux raw slice→owned RGBA 入口与真实 CaptureGate 票据，RGBA/BGRA/RGBx/BGRx 转换、尺寸/stride/chunk 范围检查、单在途票/latest1、跨 resize 原 stamp 退役和回调后复核。每 epoch 绑定尺寸与格式，同尺寸格式变化仍需新 stamp；独立 Instant 原点跨 resize 保留，timing=None，不把 Linux 时间放入 QPC 字段。capturer Drop 关闭原 source，弱 slot 不保留 owner；没有把该关闭当作原生资源 join。详见 [LINUX-RAW-CAPTURE.md](LINUX-RAW-CAPTURE.md)。
 
 本机串行 `lanvox-video` **141 pass/3 ignored**，日志 `stage24c1-video-tests-first.log`，含最初新增13项测试：实际四格式字节、截断/溢出/代际错误、ticket Drop/foreign、pacing/latest、真实线程屏障复制中 resize、close/reentry/panic/exhaustion，真实 LVSC 编码/包化/解码、格式换代强制 keyframe 和编码中撤权。既有10项 Android ingress 回归保持通过。只读审查无阻断发现，建议的第14项实际2×2→3×1尺寸变更测试已补并定向1 pass（`stage24c1-native-size-test.log`），不冒充再次全量；最终all-target strict Clippy通过（`stage24c1-video-clippy-final.log`）。没有改 Cargo/锁文件、Android、Tauri、UI、源描述符或权限入口；Linux生产cfg还需新源码的真实CI。LVSC/合成帧不替代 OpenH264、真实双端QUIC或设备采集。GTK3父窗口导出、可取消portal Request、PipeWire原生单owner与实际join、真实授权/撤销/resize/显示均待后续实施和验收。
+
+`2bc262c` 的 Ubuntu22.04 视频 crate **126 passed** 包含全部14项 raw ingress 回归，根 all-targets strict Clippy通过。独立提交 `816a756` 增加 core Linux raw→OpenH264→固定身份真实 QUIC→实际远端解码回归，覆盖颜色、resize、旧票据/lease/frame floor、真实 voice 退役与清理；此新增测试尚未 Linux 编译/执行，不能据静态审查报通过。
+
+## 2026-12-10 阶段24C2：portal 请求协议层（源码已提交，Linux 门槛待执行）
+
+提交 `81a0eb544b90e7973c36391fd87fdd0ee22da82e` 实现专用 zbus connection 上的 owned ScreenCast CreateSession/SelectSources/Start 与 Session 保留，固定原 unique owner、订阅先行、精确路径/header 校验、同步取消撤权和保留迟到方法后的有限清理。记录远端 Close/Closed、本地 method settled 和断连的不同结果。wire body、动态结构与解释字段有界，Ready 无固定五分钟到期。无 Cargo/锁文件、GTK、PipeWire、manager 或 UI 改动，系统发送继续禁用。合同与覆盖限制见 [LINUX-PORTAL-REQUEST.md](LINUX-PORTAL-REQUEST.md)。
+
+提交 `116743c7b0eb4eb10b56779e5bb14b55beb1aefd` 将自有私有 bus 的精确 ignored 生命周期门禁接入 Linux CI，位于 vault 后、deb 前，日志纳入 always artifact。源码格式和独立静态审查通过；WSL 的脚本语法、隔离守卫、进程组清理及实际私有 bus smoke 不包含 Rust 生命周期测试。真实 Linux 编译、pure test、private bus test 和 strict Clippy 尚待后继精确 SHA；不将 C2 或完整24C标为完成。
