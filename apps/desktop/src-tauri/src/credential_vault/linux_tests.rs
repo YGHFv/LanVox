@@ -7,6 +7,30 @@ use secret_service::{EncryptionType, SecretService};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{mpsc, oneshot, Notify};
 
+fn proc_starttime(stat: &str, pid: u32) -> Option<u64> {
+    // comm is parenthesized and can itself contain ')' and whitespace.
+    let (head, fields) = stat.rsplit_once(") ")?;
+    if !head.starts_with(&format!("{pid} (")) {
+        return None;
+    }
+    let starttime = fields.split_whitespace().nth(19)?.parse().ok()?;
+    (starttime > 0).then_some(starttime)
+}
+
+#[test]
+fn fixture_starttime_parses_parenthesized_comm_and_rejects_invalid_identity() {
+    let fields = format!("S {}12345 0 0\n", "0 ".repeat(18));
+    let stat = format!("123 (fixture ) nested ( comm)) {fields}");
+    assert_eq!(proc_starttime(&stat, 123), Some(12345));
+    assert_eq!(proc_starttime(&stat, 124), None);
+    assert_eq!(proc_starttime("123 (short) S 0", 123), None);
+    assert_eq!(proc_starttime(&stat.replace("12345", "0"), 123), None);
+    assert_eq!(
+        proc_starttime(&stat.replace("12345", "overflow"), 123),
+        None
+    );
+}
+
 fn assert_private_fixture(with_daemon: bool) {
     let fixture = PathBuf::from(
         std::env::var_os("LANVOX_VAULT_TEST_FIXTURE").expect("Use scripts/test-linux-vault.sh"),
@@ -30,8 +54,16 @@ fn assert_private_fixture(with_daemon: bool) {
     if with_daemon {
         let daemon = std::env::var("LANVOX_VAULT_TEST_DAEMON_PID")
             .expect("Use the script-owned keyring daemon");
-        assert!(daemon.parse::<u32>().is_ok_and(|pid| pid > 1));
-        assert!(PathBuf::from(format!("/proc/{daemon}/exe")).exists());
+        let pid = daemon.parse::<u32>().expect("Invalid fixture daemon PID");
+        assert!(pid > 1);
+        let expected = std::env::var("LANVOX_VAULT_TEST_DAEMON_STARTTIME")
+            .expect("Missing fixture daemon starttime")
+            .parse::<u64>()
+            .expect("Invalid fixture daemon starttime");
+        assert!(expected > 0);
+        let stat =
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("Fixture daemon exited");
+        assert_eq!(proc_starttime(&stat, pid), Some(expected));
     }
 }
 

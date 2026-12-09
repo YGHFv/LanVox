@@ -33,4 +33,6 @@ bash scripts/test-linux-vault.sh
 
 真实门槛覆盖创建/读取/替换/删除/不存在、重复与损坏记录、超限记录、额外属性归属歧义、session collection 拒绝、锁定回退，以及真实写入在接收端取消后仍先于排队删除完成。纯测试另外验证变更超时的关闭状态和 owned future 被丢弃。脚本检查指定测试实际执行并通过，零匹配不计成功。
 
+daemon 清理以 PID 和 `/proc` starttime 识别原始直属子进程，等待其 exec 后再核对 D-Bus owner。每次终止前重新检查身份，并使用 pidfd 发送信号；进程身份失配时不终止其他进程。只有自有子进程结束并完成 wait 才确认清理；身份或退出无法确认时返回失败并保留 fixture，不把等待超时当作清理完成。此门槛需要 Ubuntu22.04 所带的 Python pidfd 接口和内核支持。
+
 GNOME 私有 fixture 的成功不能代替 GNOME/KDE 真实桌面上的提示交互、重启后恢复、不同 provider 的落盘策略或设备验收。portal/PipeWire 屏幕发送属于 Stage24C。
