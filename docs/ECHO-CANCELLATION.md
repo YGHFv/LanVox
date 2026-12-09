@@ -1,6 +1,6 @@
 # 软件回声消除后端与接线进度
 
-Stage22A 引入可选 SpeexDSP 1.2.1 静态后端及真实 C 离线资格测试。**当前语音运行路径没有启用 AEC**；没有设备可用性声明或客户端开关。普通构建默认 features 为空；`aec-speex` 构建静态 C，Rust adapter 仅在 `test + aec-speex` 下挂载。最终输出参考、原始采集上下文、处理 worker 和真实设备配对仍是下一切片。
+Stage22A 引入可选 SpeexDSP 1.2.1 静态后端及真实 C 离线资格测试。Stage22B 将其接入处理 worker，新增最终输出参考和原始采集上下文，本地集中门槛已通过。**真实设备保持 Unaligned／保真旁路**，没有设备可用性声明或新增客户端开关。普通构建默认 features 为空；`aec-speex` 挂载私有 C adapter 和 resampler。软件测试显式已知配对与真实设备资格分别验收。
 
 ## 固定源码和处理合同
 
@@ -10,7 +10,7 @@ Stage22A 引入可选 SpeexDSP 1.2.1 静态后端及真实 C 离线资格测试�
 
 Rust owner 唯一持有 C 状态，单次 Drop，不可 Clone、Send 或 Sync；必须在处理 worker 内构造、使用和销毁。epoch 是私有 Arc 身份，不是采集或发送许可。当前 epoch 的参考缺失、声道变化、非有限样本或处理失败销毁历史并逐 bit 复制原 near；旧 epoch 的 process/bypass 不清除后继状态。重建必须显式执行，不在下一块偷偷恢复。
 
-有效处理把有限 f32 限幅后按32768缩放、四舍五入并饱和为 i16，输出除32768。`Cancelled` 只表示实际执行一次 C cancellation；不证明设备配对、声学效果或对端收到。旁路保持原浮点位模式，包括负零和 NaN payload。当前没有每帧堆分配测量结论。
+有效处理把有限 f32 限幅后按32768缩放、四舍五入并饱和为 i16，输出除32768。`Cancelled` 只表示实际执行一次 C cancellation；不证明设备配对、声学效果或对端收到。旁路保持原浮点位模式，包括负零和 NaN payload。Stage22B 的既有 Rust allocator probe 测量了新增 reference writer 和 input metadata 的成功／环满／退休路径，未观察到新增 alloc、zeroed、realloc 或 dealloc，并包含正向 sanity；该范围不含既有 OutputCursor、完整 worker、C allocator 或 CPAL 内部。
 
 ## 内存与继承限制
 
@@ -30,6 +30,16 @@ wrapper 退休和重配使用 destroy→new，避免依赖上游多声道 reset 
 
 ## 后续输出参考与真实设备资格
 
-下一切片需从实际最终量化输出 buffer 记录参考，经原 binding、采集区间、权限段、连续性与 resampler 后进入真实 C，再接原 CaptureDsp／编解码；参考不能制造 CaptureStamp 或发送权限。参考 gap、退休或位置异常只禁用 AEC metadata，不能清空原麦克风 partial 或改变44.1 kHz插值轨迹。
+Stage22B 从实际最终量化输出 buffer 记录参考，经原 binding、采集区间、权限段、连续性与 resampler 后进入真实 C，再接原 CaptureDsp／编解码；参考不能制造 CaptureStamp 或发送权限。参考 gap、退休或位置异常只禁用 AEC metadata，不能清空原麦克风 partial 或改变44.1 kHz插值轨迹。
+
+每次 output callback 在填充 PCM 前预留完整原生范围，并发布 reserved end；新 capture segment 排除整个已在途的旧 callback。填充结束后将实际 T 格式样本 round-trip 到 f32，按240原生帧拆块，64槽环满时丢块并推进 gap，不重试或覆盖旧数据。实际输出的零是参考，缺失参考不补零。capture context 只携纯 Copy 原 binding ID、区间和连续性数据，callback 不读取 installed slot；worker 只从本 runtime 的单槽精确解析该原 ID。
+
+AudioProcessor 在处理 worker 内构造，ready channel 仅返回 channels 或初始化错误。prepare pending 不安装；成功换代先退役并 join 旧设备，再安装原 pending binding，最后 activate。停止和错误后的清理使用独立保存的原 ID，不通过“最新设备”重新命名旧数据。新增 C 状态不可跨线程搬移。
+
+worker 将20 ms拆为两次480样本实际 C 调用，全部成功且原 CaptureStamp、binding、gap 与安装身份复核通过，才提交整960样本结果；其它情况保留整帧原 f32 位模式。既有 enable_aec=false 也保真旁路。backlog trim、无 context、原权限换代和参考 discontinuity 仅销毁 AEC 消费／重采样／C 历史，原封包的 permits_encoded 检查继续执行。
+
+44.1 kHz参考使用唯一 worker owner 的真实 Speex resampler，输出48 kHz、quality5，按实际 consumed／produced frames保留未消费 suffix，使用 C latency getter。没有 skip-zeros、理想比率伪进度或将现 capture linear 轨迹当成相同滤波延迟。软件显式 pairing map 仅 cfg(test) 存在；生产只有 Unaligned 构造器。48 kHz整条链路声学验证与44.1 kHz格式／消费进度验证的覆盖范围分别记录。
 
 CPAL buffer 提交、Rust callback 入口和 WASAPI playback 估计均不证明 DAC／ADC 配对。真实设备在没有受验证的延迟、漂移和路由资格时必须保持 Unaligned／旁路。软件已知配对 fixture 与 Windows／Android 扬声器、麦克风、蓝牙、系统增强和双讲听感分别验收；不能从当前离线后端结果直接开放所有设备。
+
+当前最终输出 tap 位于 CPAL callback 内；WASAPI 的 ReleaseBuffer 在 callback 返回后执行，引用环中存在 PCM 不证明该 buffer 已成功提交。后续生产资格还需要同一输出流的实际提交确认边界，以及路由／格式变化时的同步撤销；不能用另开音频流取到的时钟替代。reserved end 只用于排除旧在途参考，不等于 committed end。

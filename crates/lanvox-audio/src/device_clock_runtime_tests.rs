@@ -25,6 +25,7 @@ fn no_worker_runtime(host: &LoopbackAudioHarness) -> AudioRuntime {
         worker: None,
         devices: None,
         active_selection: None,
+        reference_id: None,
     }
 }
 

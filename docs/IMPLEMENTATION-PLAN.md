@@ -370,7 +370,7 @@ Stage15 的 Windows CI 曾因 fixed-tick 播放断言 fixture 失败；本阶段
 1. **共享流生命周期闭环**：阶段 4 已实施首帧共享声明、停止/错误/panic、跨共享连续帧号及解码队列门禁，集中门槛和归档状态见后文；真实双端设备验收仍待执行。
 2. **Docker 数据面后续门槛**：阶段 5 认证 packet relay 本机门槛通过，继续执行真实容器、外网与手机验收；codec SFU、simulcast 与自动回落分别实施。若未来增加服务端 TLS，应新增对应证书 pin 消费链路，不能把当前 v2 的明确拒绝写成支持。
 3. **实际拓扑与带宽反馈**：阶段 6 已分离推荐与已选策略，阶段 9 已接入被动发送压力和保守策略恢复；继续实施 SuperNode/SFU 发送转发、断线回退和真正接收端反馈；当前策略不等于 GCC 闭环。
-4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器。阶段 15 已实现 Windows 全局 PTT，浏览器/Android 保留窗口内输入。阶段 17 进程 loopback、独立 stereo GameAudio、显式客户端授权已完成源码及自动门槛收口，完成项与缺口见下节及 [GAME-AUDIO.md](GAME-AUDIO.md)；AEC、真实 DeepFilterNet3 尚未实现。进程 loopback 专用 API 文档最低 Windows build 20348，旧 20H1 资格不能替代，运行时仍检查实际激活结果。
+4. **音频功能**：阶段 12/13 已接入按连接协商的 Opus 和 FEC，保留 IMA-ADPCM 兼容；当前降噪为 RNNoise/轻量扩展器。阶段 15 已实现 Windows 全局 PTT，浏览器/Android 保留窗口内输入。阶段 17 进程 loopback、独立 stereo GameAudio、显式客户端授权已完成源码及自动门槛收口，完成项与缺口见下节及 [GAME-AUDIO.md](GAME-AUDIO.md)；阶段22B已接入软件AEC与最终输出参考（真实设备仍Unaligned），真实 DeepFilterNet3 尚未实现。进程 loopback 专用 API 文档最低 Windows build 20348，旧 20H1 资格不能替代，运行时仍检查实际激活结果。
 5. **硬件媒体和平台客户端**：WGC CPU 源码接线后的真实窗口与清理设备验收、HDR/硬编硬解/D3D 显示、Android helper/共享和后台生命周期，以及 macOS/Linux/iOS 工具链与客户端实现分别推进；不能把共用 Rust 编译当完整客户端验收。
 6. **凭据与环境验收**：阶段 8 已实施 Windows／Android 系统凭据库迁移，阶段 10 已移除 SSE URL token；继续完善原生网络凭据所有权及 HTTP 资源边界，并执行 Keystore 实机、双真机跨运营商、网络切换、弱网、多屏 DPI、长时间资源与性能测量。继续遵守手机只读授权边界。
 
@@ -480,3 +480,16 @@ Android NDK 28.2.13676358 实际编译 feature-on 音频及 C 静态库，并将
 CI新增Windows可选后端全特性音频测试／严格Clippy门槛；本地actionlint、workspace fmt与diff检查通过。Stage21前端157项结果仍只属其源码版本，当前没有前端修改，未重复运行或冒充Stage22新增验收。上游OOM使用明确进程abort政策，未做OOM注入、sanitizer／fuzz或任意长期运行验证；同epoch内部reset和约248天counter继承边界保持记录。
 
 清理规则另纳入本项目Android `:app:clean --offline --no-daemon --max-workers=2`，先验证解析路径在本checkout且无重解析点，只清app生成输出，不操作其它项目daemon、SDK或签名。Stage21实际Gradle clean成功，额外清理307,721,413 bytes（约293.47 MiB）；此前Cargo清理14,884文件／约5.5 GiB，先前百余GiB清理不重复计入。本阶段归档与普通推送结果另行记录，不把全部文档路线图标为完成。
+
+
+## 2026-12-09 阶段22B：最终输出参考与处理 worker 接线（本地门槛通过）
+
+新增固定240原生帧×64槽引用环，从实际格式转换后的输出 buffer记录；新capture段在填充前取得reserved end，排除整个在途旧callback。原生输入始终推进独立绝对位置，reference gap／退休／溢出只失效AEC metadata，原near partial、插值phase和组帧边界不变。worker按原Copy context的binding ID精确解析runtime局部slot，pending prepare不安装，旧设备退休／join后才安装和激活新设备。AudioProcessor及不可Send的C owner在worker内部构造，初始化错误返回并join。
+
+真实C处理前保留原960浮点PCM，两次480样本全部成功并通过原权限／原binding／gap／slot后检查才提交；参考缺失不补零，显式enable_aec=false、Unaligned及失败均保真旁路。原permits_encoded仍负责发送许可。44.1k参考使用真实Speex resampler的实际消费／产出和latency，保留suffix；生产没有可伪造的Known配对开关。
+
+当前已执行：全特性Audio170 pass/3 ignored，关闭特性123 pass/3 ignored；两种all-target strict Clippy通过。完整48k final-buffer→ring→原InputFramer→AudioProcessor→真实C→原DSP/codec的固定16秒mono/stereo声学门槛通过，ERLE28.933/10.058dB，双讲和尾段固定窗口通过；原A fixture信号及断言未改，文本等价证据保留。立体声原门槛余量仍仅0.058dB，不能扩大鲁棒性结论。新增实际tick中途撤权/旧编码拒发及重新授权与fresh C实例逐bit相等回归通过。真实44.1k C resampler进度／延迟及声道隔离已测，未声称44.1k完整链路声学验收。
+
+已有allocator probe实际验证新增reference writer/input metadata成功、环满和退休路径零新增Rust alloc/zeroed/realloc/dealloc，含正向sanity；不包含C allocator、整个worker或既有CPAL/OutputCursor。实际build.rs再次在无cc extern、缺失编译器子环境和新空OUT_DIR运行exit0／无输出／无生成文件。根workspace 576 pass/6 ignored及严格Clippy通过（stage22-b-workspace.log、stage22-b-workspace-clippy.log）；Tauri 98 pass/6 ignored及all-target严格Clippy通过（stage22-b-tauri.log、stage22-b-tauri-clippy.log）。功能组合分别为legacy Audio123/Core124、voice-only Audio135/Core127、game-only Audio131/Core132，每组Audio另3 ignored，不与workspace重复累计。Android NDK28.2实际链接AEC三条及resampler四条ABI到ARM64 cdylib，AArch64与每个LOAD段0x4000对齐已核实（stage22-b-android-{build,link,elf}.log及对应result.json）；未在手机执行。Tauri Android ARM64兼容性cargo check --lib --locked也通过（stage22-b-android-rust.log）。最终workspace/Tauri fmt、清理脚本PowerShell parser、diff检查均通过，当前不借用历史SHA的结果。
+
+Stage22A源码4a98fe5a5f908e31e2d904237257e0dfc95fc809精确CI48186228708三个平台全部成功，ci-final已归档。阶段清理已删除1890构建文件、635MiB，仓库当时2.002GiB。Stage22B完成集中门槛后继续归档和清理；新增清理范围包含可再生成安装包、前端dist与测试输出。真实设备仍Unaligned／旁路；DFN3、GPU媒体、Android共享/helper、其它客户端、SFU等路线图保持未完成。

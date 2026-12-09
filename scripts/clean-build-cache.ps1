@@ -75,3 +75,14 @@ if ($androidOutput) {
     & $androidWrapper -p $androidProject --offline --no-daemon --max-workers=2 :app:clean
     if ($LASTEXITCODE -ne 0) { throw 'Android application clean failed; generated output was retained.' }
 }
+
+# Source/log archives live under .packaging/archives. These are reproducible
+# package, frontend and test outputs, not archive inputs or dependency stores.
+foreach ($relative in @('dist/releases', 'apps/desktop/dist', 'apps/desktop/test-results', 'apps/desktop/playwright-report')) {
+    $generatedOutput = Resolve-WorkspaceCache $relative
+    if (-not $generatedOutput) { continue }
+    $linkedChildren = @(Get-ChildItem -LiteralPath $generatedOutput -Recurse -Force -Attributes ReparsePoint)
+    if ($linkedChildren.Count -ne 0) { throw "Generated output contains a reparse point: $generatedOutput" }
+    Write-Host "Removing reproducible package/frontend/test output: $generatedOutput"
+    Remove-Item -LiteralPath $generatedOutput -Recurse -Force
+}

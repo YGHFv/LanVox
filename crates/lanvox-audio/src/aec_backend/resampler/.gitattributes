@@ -1,0 +1,3 @@
+# Project-owned shim bytes frozen with the source inventory.
+*.c -text
+*.h -text

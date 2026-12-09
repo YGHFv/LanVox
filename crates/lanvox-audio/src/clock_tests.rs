@@ -2,6 +2,9 @@ use super::*;
 use std::sync::{mpsc, Barrier};
 use std::thread;
 
+#[path = "render_reference_allocation_tests.rs"]
+mod render_reference_allocation_tests;
+
 // The wrapper is test-only and transparently forwards every allocation to
 // System. Only this thread's explicit measurement scopes enable counters, so
 // concurrently running audio/codec tests do not contaminate a measurement.

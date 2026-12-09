@@ -14,6 +14,10 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{BindingClock, ClockEvent, ClockTimestamp, ClockWriter};
+use crate::render_reference::{
+    CaptureSegment, LinearCaptureSpan, NativeCaptureContext, NativeDuplexFormat, NativeInputCursor,
+    NativeSupport, ReferenceBinding, ReferenceBindingId, ReferenceWriter,
+};
 use crate::{
     AudioChannels, AudioError, AudioFrame, AudioReceiveSource, FRAME_SAMPLES, SAMPLE_RATE_HZ,
 };
@@ -197,6 +201,11 @@ struct InputFramer {
     index: u64,
     next_output: f64,
     step: f64,
+    reference: Option<NativeInputCursor>,
+    segment: Option<CaptureSegment>,
+    native_origin: Option<u64>,
+    produced: u64,
+    span: Option<LinearCaptureSpan>,
 }
 
 impl InputFramer {
@@ -209,9 +218,33 @@ impl InputFramer {
             index: 0,
             next_output: 0.0,
             step: f64::from(rate) / f64::from(SAMPLE_RATE_HZ),
+            reference: None,
+            segment: None,
+            native_origin: None,
+            produced: 0,
+            span: None,
         }
     }
+    fn with_reference(rate: u32, reference: Option<NativeInputCursor>) -> Self {
+        Self {
+            reference,
+            ..Self::new(rate)
+        }
+    }
+    fn inactive(&mut self, complete_frames: usize) {
+        // Preserve the binding clock even when the original PCM path is closed.
+        if let Some(input) = &mut self.reference {
+            for _ in 0..complete_frames {
+                let _ = input.next_frame();
+            }
+        }
+        self.clear();
+    }
     fn clear(&mut self) {
+        self.segment = None;
+        self.native_origin = None;
+        self.produced = 0;
+        self.span = None;
         self.frame = AudioFrame::default();
         self.stamp = None;
         self.cursor = 0;
@@ -220,6 +253,30 @@ impl InputFramer {
         self.next_output = 0.0;
     }
     fn push(&mut self, sample: f32, channels: &AudioChannels) {
+        self.push_with(sample, channels, |frame, stamp, native| {
+            if let Some(context) = native {
+                channels.push_capture_native(frame, stamp, context);
+            } else {
+                channels.push_capture_stamped(frame, stamp);
+            }
+        });
+    }
+    fn push_with(
+        &mut self,
+        sample: f32,
+        channels: &AudioChannels,
+        mut emit: impl FnMut(AudioFrame, crate::pipeline::CaptureStamp, Option<NativeCaptureContext>),
+    ) {
+        // A reference error must never return early or reset the original PCM.
+        let position = self
+            .reference
+            .as_mut()
+            .and_then(NativeInputCursor::next_frame);
+        if position.is_none() {
+            if let Some(segment) = &mut self.segment {
+                segment.invalidate();
+            }
+        }
         let Some(stamp) = channels.controls().capture_stamp() else {
             self.clear();
             return;
@@ -231,14 +288,63 @@ impl InputFramer {
         let sample = if sample.is_finite() { sample } else { 0.0 };
         if self.index == 0 {
             self.previous = sample;
+            self.native_origin = position.map(|p| p.index());
         }
         while self.next_output <= self.index as f64 {
+            if self.cursor == 0 && self.segment.is_none() {
+                if let (Some(input), Some(position)) = (&mut self.reference, position) {
+                    self.segment = Some(input.begin_segment(&stamp, position));
+                }
+            }
+            let support = position.map(|p| NativeSupport {
+                first: if self.index == 0 {
+                    p.index()
+                } else {
+                    p.index().saturating_sub(1)
+                },
+                last: p.index(),
+            });
+            if let (Some(origin), Some(support), Some(end)) =
+                (self.native_origin, support, self.produced.checked_add(1))
+            {
+                if self.cursor == 0 {
+                    self.span = Some(LinearCaptureSpan {
+                        native_origin: origin,
+                        produced_48k_start: self.produced,
+                        produced_48k_end: end,
+                        support,
+                        first_phase: self.next_output,
+                        last_phase: self.next_output,
+                    });
+                } else if let Some(span) = &mut self.span {
+                    span.produced_48k_end = end;
+                    span.support.last = support.last;
+                    span.last_phase = self.next_output;
+                }
+                self.produced = end;
+            } else {
+                self.span = None;
+                if let Some(segment) = &mut self.segment {
+                    segment.invalidate();
+                }
+            }
             let fraction = (self.next_output - (self.index as f64 - 1.0)).clamp(0.0, 1.0) as f32;
             self.frame.samples[self.cursor] = self.previous + fraction * (sample - self.previous);
             self.cursor += 1;
             if self.cursor == FRAME_SAMPLES {
-                channels.push_capture_stamped(std::mem::take(&mut self.frame), stamp.clone());
+                let native = match (&self.segment, &self.reference, self.span) {
+                    (Some(segment), Some(input), Some(span)) => {
+                        segment.context_for_frame(input, span)
+                    }
+                    _ => None,
+                };
+                // Invalid metadata drops only the AEC proof, never microphone PCM.
+                if native.is_none() {
+                    self.segment = None;
+                }
+                emit(std::mem::take(&mut self.frame), stamp.clone(), native);
                 self.cursor = 0;
+                self.span = None;
             }
             self.next_output += self.step;
         }
@@ -360,12 +466,78 @@ impl OutputCursor {
     }
 }
 
+fn fill_output_data<T>(
+    data: &mut [T],
+    channels: &AudioChannels,
+    cursor: &mut OutputCursor,
+    native_channels: usize,
+    native_rate: u32,
+    active: bool,
+    deafened: bool,
+) where
+    T: SizedSample + FromSample<f32>,
+{
+    debug_assert!(native_channels > 0 && native_rate > 0);
+    let step = f64::from(SAMPLE_RATE_HZ) / f64::from(native_rate);
+    if !active {
+        cursor.clear();
+        data.fill(T::from_sample(0.0));
+    } else if deafened {
+        while channels.try_playback().is_some() {}
+        *cursor = OutputCursor::default();
+        data.fill(T::from_sample(0.0));
+    } else {
+        for frame in data.chunks_exact_mut(native_channels) {
+            let value = cursor.next(channels, step);
+            if native_channels == 1 {
+                frame[0] = T::from_sample((value[0] + value[1]) * 0.5);
+            } else {
+                frame.fill(T::from_sample(0.0));
+                frame[0] = T::from_sample(value[0]);
+                frame[1] = T::from_sample(value[1]);
+            }
+        }
+    }
+}
+
+// The single final-buffer path used by CPAL and the no-device fixtures.
+fn render_output_buffer<T>(
+    data: &mut [T],
+    channels: &AudioChannels,
+    cursor: &mut OutputCursor,
+    native_channels: u16,
+    native_rate: u32,
+    flags: [bool; 2],
+    mut reference: Option<&mut ReferenceWriter>,
+) where
+    T: SizedSample + FromSample<f32>,
+    f32: FromSample<T>,
+{
+    let reservation = reference
+        .as_mut()
+        .and_then(|writer| writer.begin_callback(data.len() / usize::from(native_channels)));
+    fill_output_data(
+        data,
+        channels,
+        cursor,
+        usize::from(native_channels),
+        native_rate,
+        flags[0],
+        flags[1],
+    );
+    if let (Some(writer), Some(reservation)) = (reference, reservation) {
+        writer.record_final(reservation, data, native_channels);
+    }
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     channels: AudioChannels,
     active: Arc<AtomicBool>,
     mut clock: ClockWriter,
+    reference: Option<NativeInputCursor>,
+    error_reference: Option<Arc<ReferenceBinding>>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample,
@@ -374,7 +546,7 @@ where
     let count = usize::from(config.channels);
     let channel_count = config.channels;
     let sample_rate_hz = config.sample_rate.0;
-    let mut framer = InputFramer::new(config.sample_rate.0);
+    let mut framer = InputFramer::with_reference(config.sample_rate.0, reference);
     let errors = channels.controls().clone();
     device
         .build_input_stream(
@@ -384,7 +556,7 @@ where
                 let callback_active = active.load(Ordering::Acquire);
                 let deafened = channels.controls().is_deafened();
                 if !callback_active {
-                    framer.clear();
+                    framer.inactive(data.len() / count);
                 } else {
                     for frame in data.chunks_exact(count) {
                         let sample =
@@ -403,7 +575,12 @@ where
                     deafened,
                 });
             },
-            move |error| errors.record_device_error(error.to_string()),
+            move |error| {
+                if let Some(binding) = &error_reference {
+                    binding.retire();
+                }
+                errors.record_device_error(error.to_string());
+            },
             None,
         )
         .map_err(device_error)
@@ -415,14 +592,15 @@ fn output_stream<T>(
     channels: AudioChannels,
     active: Arc<AtomicBool>,
     mut clock: ClockWriter,
+    mut reference: Option<ReferenceWriter>,
+    error_reference: Option<Arc<ReferenceBinding>>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
+    f32: FromSample<T>,
 {
-    let count = usize::from(config.channels);
     let channel_count = config.channels;
     let sample_rate_hz = config.sample_rate.0;
-    let step = f64::from(SAMPLE_RATE_HZ) / f64::from(config.sample_rate.0);
     let mut cursor = OutputCursor::default();
     let errors = channels.controls().clone();
     device
@@ -432,25 +610,15 @@ where
                 let entered = Instant::now();
                 let callback_active = active.load(Ordering::Acquire);
                 let deafened = channels.controls().is_deafened();
-                if !callback_active {
-                    cursor.clear();
-                    data.fill(T::from_sample(0.0));
-                } else if deafened {
-                    while channels.try_playback().is_some() {}
-                    cursor = OutputCursor::default();
-                    data.fill(T::from_sample(0.0));
-                } else {
-                    for frame in data.chunks_exact_mut(count) {
-                        let value = cursor.next(&channels, step);
-                        if count == 1 {
-                            frame[0] = T::from_sample((value[0] + value[1]) * 0.5);
-                        } else {
-                            frame.fill(T::from_sample(0.0));
-                            frame[0] = T::from_sample(value[0]);
-                            frame[1] = T::from_sample(value[1]);
-                        }
-                    }
-                }
+                render_output_buffer(
+                    data,
+                    &channels,
+                    &mut cursor,
+                    channel_count,
+                    sample_rate_hz,
+                    [callback_active, deafened],
+                    reference.as_mut(),
+                );
                 clock.record(ClockEvent {
                     entered,
                     exited: Instant::now(),
@@ -462,10 +630,45 @@ where
                     deafened,
                 });
             },
-            move |error| errors.record_device_error(error.to_string()),
+            move |error| {
+                if let Some(binding) = &error_reference {
+                    binding.retire();
+                }
+                errors.record_device_error(error.to_string());
+            },
             None,
         )
         .map_err(device_error)
+}
+
+enum StreamReference {
+    Input(Option<NativeInputCursor>),
+    Output(Option<ReferenceWriter>),
+}
+struct StreamReferences {
+    direction: StreamReference,
+    errors: Option<Arc<ReferenceBinding>>,
+}
+
+// Owner-thread guard also retires pending references on build/play failure.
+struct PendingReference(Option<Arc<ReferenceBinding>>);
+impl PendingReference {
+    fn retire(&self) {
+        if let Some(binding) = &self.0 {
+            binding.retire();
+        }
+    }
+    fn failed(&self, error: AudioError) -> AudioError {
+        self.retire();
+        error
+    }
+}
+impl Drop for PendingReference {
+    fn drop(&mut self) {
+        if let Some(binding) = &self.0 {
+            binding.retire();
+        }
+    }
 }
 
 fn build_stream(
@@ -475,9 +678,14 @@ fn build_stream(
     input: bool,
     active: Arc<AtomicBool>,
     clock: ClockWriter,
+    references: StreamReferences,
 ) -> Result<cpal::Stream, AudioError> {
     let format = config.sample_format();
     let config = config.config();
+    let StreamReferences {
+        direction: reference,
+        errors: error_reference,
+    } = references;
     if config.channels == 0 || config.sample_rate.0 == 0 {
         return Err(AudioError::Device(
             "invalid device stream configuration".into(),
@@ -486,9 +694,31 @@ fn build_stream(
     macro_rules! build {
         ($ty:ty) => {
             if input {
-                input_stream::<$ty>(device, &config, channels, active, clock)
+                let StreamReference::Input(reference) = reference else {
+                    unreachable!("input reference direction")
+                };
+                input_stream::<$ty>(
+                    device,
+                    &config,
+                    channels,
+                    active,
+                    clock,
+                    reference,
+                    error_reference,
+                )
             } else {
-                output_stream::<$ty>(device, &config, channels, active, clock)
+                let StreamReference::Output(reference) = reference else {
+                    unreachable!("output reference direction")
+                };
+                output_stream::<$ty>(
+                    device,
+                    &config,
+                    channels,
+                    active,
+                    clock,
+                    reference,
+                    error_reference,
+                )
             }
         };
     }
@@ -514,6 +744,11 @@ pub struct DeviceAudioStream {
     owner: Option<JoinHandle<()>>,
     active: Arc<AtomicBool>,
     clock: Arc<BindingClock>,
+    reference: Option<Arc<ReferenceBinding>>,
+    reference_id: Option<ReferenceBindingId>,
+    // Only standalone start owns installation. Runtime prepare/handoff manages
+    // its own slot and must not install a pending device pair.
+    installed_channels: Option<AudioChannels>,
 }
 
 impl DeviceAudioStream {
@@ -521,7 +756,13 @@ impl DeviceAudioStream {
         channels: AudioChannels,
         selection: AudioDeviceSelection,
     ) -> Result<Self, AudioError> {
-        let stream = Self::prepare(channels, selection)?;
+        let mut stream = Self::prepare(channels.clone(), selection)?;
+        if let Some(binding) = stream.reference_binding() {
+            if !channels.install_reference_binding(binding.clone()) {
+                binding.retire();
+            }
+            stream.installed_channels = Some(channels);
+        }
         stream.activate();
         Ok(stream)
     }
@@ -542,37 +783,72 @@ impl DeviceAudioStream {
         let owner = thread::Builder::new()
             .name("lanvox-devices".into())
             .spawn(move || {
-                let open = || -> Result<(cpal::Stream, cpal::Stream), AudioError> {
-                    let host = cpal::default_host();
-                    let input = select_device(&host, selection.input_device_id.as_deref(), true)?;
-                    let output =
-                        select_device(&host, selection.output_device_id.as_deref(), false)?;
-                    let input_config = stream_config(&input, true)?;
-                    let output_config = stream_config(&output, false)?;
-                    let capture = build_stream(
-                        &input,
-                        input_config,
-                        channels.clone(),
-                        true,
-                        callback_active.clone(),
-                        input_clock,
-                    )?;
-                    let playback = build_stream(
-                        &output,
-                        output_config,
-                        channels,
-                        false,
-                        callback_active,
-                        output_clock,
-                    )?;
-                    capture.play().map_err(device_error)?;
-                    playback.play().map_err(device_error)?;
-                    Ok((capture, playback))
-                };
+                let open =
+                    || -> Result<(cpal::Stream, cpal::Stream, PendingReference), AudioError> {
+                        let host = cpal::default_host();
+                        let input =
+                            select_device(&host, selection.input_device_id.as_deref(), true)?;
+                        let output =
+                            select_device(&host, selection.output_device_id.as_deref(), false)?;
+                        let input_config = stream_config(&input, true)?;
+                        let output_config = stream_config(&output, false)?;
+                        let endpoints = ReferenceBinding::new_unaligned(NativeDuplexFormat {
+                            input_rate_hz: input_config.sample_rate().0,
+                            input_channels: input_config.channels(),
+                            output_rate_hz: output_config.sample_rate().0,
+                            output_channels: output_config.channels(),
+                        });
+                        let (pending, input_reference, output_reference) = match endpoints {
+                            Some(endpoints) => (
+                                PendingReference(Some(endpoints.binding)),
+                                Some(endpoints.input),
+                                Some(endpoints.writer),
+                            ),
+                            None => (PendingReference(None), None, None),
+                        };
+                        let capture = build_stream(
+                            &input,
+                            input_config,
+                            channels.clone(),
+                            true,
+                            callback_active.clone(),
+                            input_clock,
+                            StreamReferences {
+                                direction: StreamReference::Input(input_reference),
+                                errors: pending.0.clone(),
+                            },
+                        )
+                        .map_err(|error| pending.failed(error))?;
+                        let playback = build_stream(
+                            &output,
+                            output_config,
+                            channels,
+                            false,
+                            callback_active,
+                            output_clock,
+                            StreamReferences {
+                                direction: StreamReference::Output(output_reference),
+                                errors: pending.0.clone(),
+                            },
+                        )
+                        .map_err(|error| pending.failed(error))?;
+                        capture
+                            .play()
+                            .map_err(|error| pending.failed(device_error(error)))?;
+                        playback
+                            .play()
+                            .map_err(|error| pending.failed(device_error(error)))?;
+                        Ok((capture, playback, pending))
+                    };
                 match open() {
                     Ok(streams) => {
-                        let _ = ready_tx.send(Ok(()));
-                        let _ = stopped.recv();
+                        if ready_tx.send(Ok(streams.2 .0.clone())).is_ok() {
+                            let _ = stopped.recv();
+                        }
+                        // Retire before callbacks/COM streams are destroyed.
+                        if let Some(binding) = &streams.2 .0 {
+                            binding.retire();
+                        }
                         drop(streams);
                     }
                     Err(error) => {
@@ -581,11 +857,14 @@ impl DeviceAudioStream {
                 }
             })?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(reference)) => Ok(Self {
                 stop: Some(stop),
                 owner: Some(owner),
                 active,
                 clock,
+                reference_id: reference.as_ref().map(|binding| binding.id()),
+                reference,
+                installed_channels: None,
             }),
             Ok(Err(error)) => {
                 clock.retire();
@@ -621,10 +900,24 @@ impl DeviceAudioStream {
                 owner: None,
                 active,
                 clock,
+                reference: None,
+                reference_id: None,
+                installed_channels: None,
             },
             input,
             output,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn virtual_stream_with_reference(
+        active: Arc<AtomicBool>,
+        reference: Arc<ReferenceBinding>,
+    ) -> Self {
+        let mut stream = Self::virtual_stream(active);
+        stream.reference_id = Some(reference.id());
+        stream.reference = Some(reference);
+        stream
     }
 
     /// Local callback observations only; called outside the data callbacks.
@@ -632,7 +925,24 @@ impl DeviceAudioStream {
         self.clock.snapshot()
     }
 
+    pub(crate) fn reference_binding(&self) -> Option<Arc<ReferenceBinding>> {
+        self.reference
+            .as_ref()
+            .filter(|binding| binding.is_current())
+            .cloned()
+    }
+
+    pub(crate) fn reference_id(&self) -> Option<ReferenceBindingId> {
+        self.reference_id
+    }
+
     pub fn stop(&mut self) {
+        if let Some(reference) = &self.reference {
+            reference.retire();
+        }
+        if let (Some(channels), Some(id)) = (&self.installed_channels, self.reference_id) {
+            channels.clear_reference_binding(id);
+        }
         self.clock.retire();
         self.active.store(false, Ordering::Release);
         if let Some(stop) = self.stop.take() {
@@ -851,3 +1161,11 @@ mod tests {
         assert_eq!(cursor.b, [0.0; 2]);
     }
 }
+
+#[cfg(test)]
+#[path = "device_reference_tests.rs"]
+mod device_reference_tests;
+
+#[cfg(all(test, feature = "aec-speex"))]
+#[path = "device_aec_e2e_tests.rs"]
+mod device_aec_e2e_tests;

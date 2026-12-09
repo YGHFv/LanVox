@@ -2,12 +2,15 @@
 //! codec and network work by bounded queues. Capture AGC and VAD-driven DTX are
 //! runtime-switchable. Opus in-band FEC is available when enabled by the voice
 //! session. Windows process-loopback supplies an independently authorized stereo
-//! track; AEC and native Opus DTX are not implemented.
+//! track. Software AEC requires an explicitly qualified reference; native
+//! devices remain unaligned. Native Opus DTX is not implemented.
 
-// Actual C backend qualification only. No runtime adapter/availability API is
-// exposed until the native reference/capture bridge is implemented and tested.
-#[cfg(all(test, feature = "aec-speex"))]
+// Construct and use the optional C owners on the processing worker only.
+// Reference identity/continuity never grants capture or transport permission.
+#[cfg(feature = "aec-speex")]
 mod aec_backend;
+#[cfg(all(test, feature = "aec-speex"))]
+mod aec_test_fixture;
 mod clock;
 pub mod codec;
 pub mod device;
@@ -17,6 +20,7 @@ mod game_jitter;
 pub mod jitter;
 pub mod process_loopback;
 mod render;
+mod render_reference;
 pub use process_loopback::{
     prepare_process_loopback, process_loopback_cleanup_confirmed, LoopbackCaptureMode,
     LoopbackError, LoopbackOwner, LoopbackPcmReceiver, LoopbackPhase, LoopbackSelection,

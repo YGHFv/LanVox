@@ -155,6 +155,14 @@
     {
       "path": "src/aec_backend/os_support_custom.h",
       "sha256": "7f616e9e43ef2a51d6b73d01903e339c22de5a68121016311e3144bbf1ddd404"
+    },
+    {
+      "path": "src/aec_backend/resampler/lanvox_resampler_shim.c",
+      "sha256": "3f21dd89cfacb483b8eebeb8128ba2f166ce24d772c184c26ec383f276712959"
+    },
+    {
+      "path": "src/aec_backend/resampler/lanvox_resampler_shim.h",
+      "sha256": "bff582af34dec0ee74901792b87d115b0d63dcc68420523a8e1e5f7005aa679b"
     }
   ],
   "build_dependency": {
@@ -166,8 +174,10 @@
   "configuration": {
     "feature": "aec-speex",
     "default_enabled": false,
-    "rust_mount": "cfg(all(test, feature=\"aec-speex\"))",
-    "runtime_adapter_connected": false,
+    "rust_mount": "cfg(feature=\"aec-speex\")",
+    "runtime_adapter_connected": true,
+    "production_device_qualification": "Unaligned; bit-preserving bypass",
+    "resampler": "worker-owned 44100/48000 mono/stereo to 48000, quality 5; actual C progress and latency",
     "microphone_channels": 1,
     "render_channels": [
       1,

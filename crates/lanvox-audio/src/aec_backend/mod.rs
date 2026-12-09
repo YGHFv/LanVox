@@ -1,5 +1,6 @@
 //! Private software AEC backend. No media authority or device qualification.
 //! Construct on the processing worker; this owner is neither Send nor Sync.
+pub(crate) mod resampler;
 use std::marker::PhantomData;
 #[cfg(feature = "aec-speex")]
 use std::ptr::NonNull;
@@ -7,7 +8,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) const FRAME_SAMPLES: usize = 480;
+#[cfg(test)]
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
+#[cfg(test)]
 pub(crate) const FILTER_SAMPLES: usize = 9_600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

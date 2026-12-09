@@ -34,7 +34,8 @@ fn build_speex() {
         .define("RELEASE", "1")
         // Explicit audit delta: project owned abort-on-OOM hooks, no source edit.
         .define("OS_SUPPORT_CUSTOM", "1")
-        .file(shim.join("lanvox_aec_shim.c"));
+        .file(shim.join("lanvox_aec_shim.c"))
+        .file(shim.join("resampler/lanvox_resampler_shim.c"));
     for file in ["mdf.c", "fftwrap.c", "smallft.c", "resample.c"] {
         let source = vendor.join("libspeexdsp").join(file);
         println!("cargo:rerun-if-changed={}", source.display());

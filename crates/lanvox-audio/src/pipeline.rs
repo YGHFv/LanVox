@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 use crossbeam_queue::ArrayQueue;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "aec-speex")]
+use crate::aec_backend::{
+    AecAdapter, AecEpoch, BypassReason, FloatRender, ProcessOutcome, RenderChannels,
+};
 use crate::dsp::{CaptureDsp, MicrophoneLevel};
 use crate::game_audio::{
     EncodedGameAudioFrame, GameAudioOpusCodec, GameAudioReceiveSource, RemoteGameFrame,
@@ -18,6 +22,12 @@ use crate::game_jitter::GameReceiver;
 use crate::jitter::{JitterBuffer, JitterOutput, JitterStats};
 use crate::mixer::AudioMixer;
 use crate::render::RenderBlock;
+#[cfg(feature = "aec-speex")]
+use crate::render_reference::Render20ms;
+use crate::render_reference::{
+    NativeCaptureContext, ReferenceBinding, ReferenceBindingId, ReferenceConsumer,
+    ReferenceInstallSlot,
+};
 use crate::{
     AudioDeviceSelection, AudioError, AudioFrame, AudioPipelineConfig, AudioTransmitGate,
     AudioTransmitStamp, CodecKind, DeviceAudioStream, EncodedAudioFrame, EncodedAudioVariants,
@@ -443,6 +453,7 @@ impl CaptureStamp {
 struct CapturedAudio {
     frame: AudioFrame,
     stamp: CaptureStamp,
+    native: Option<NativeCaptureContext>,
 }
 
 /// A codec result retains its original capture permission through every queue.
@@ -464,6 +475,7 @@ pub struct AudioChannels {
     opus_available: bool,
     game_available: bool,
     game_counters: Arc<Mutex<BTreeMap<String, Arc<crate::game_audio::GameCounters>>>>,
+    reference_install_slot: Arc<ReferenceInstallSlot>,
 }
 
 impl AudioChannels {
@@ -478,6 +490,7 @@ impl AudioChannels {
             opus_available,
             game_available: GameAudioOpusCodec::new(128).is_ok(),
             game_counters: Arc::new(Mutex::new(BTreeMap::new())),
+            reference_install_slot: Arc::new(ReferenceInstallSlot::new()),
         }
     }
 
@@ -488,8 +501,33 @@ impl AudioChannels {
     }
     pub(crate) fn push_capture_stamped(&self, frame: AudioFrame, stamp: CaptureStamp) {
         if self.controls.permits_capture(&stamp) {
-            self.capture.force_push(CapturedAudio { frame, stamp });
+            self.capture.force_push(CapturedAudio {
+                frame,
+                stamp,
+                native: None,
+            });
         }
+    }
+    pub(crate) fn push_capture_native(
+        &self,
+        frame: AudioFrame,
+        stamp: CaptureStamp,
+        context: NativeCaptureContext,
+    ) {
+        if self.controls.permits_capture(&stamp) {
+            self.capture.force_push(CapturedAudio {
+                frame,
+                stamp,
+                native: Some(context),
+            });
+        }
+    }
+    /// Control path only: callbacks carry their original context, never read this slot.
+    pub(crate) fn install_reference_binding(&self, binding: Arc<ReferenceBinding>) -> bool {
+        self.reference_install_slot.install(binding)
+    }
+    pub(crate) fn clear_reference_binding(&self, id: ReferenceBindingId) {
+        self.reference_install_slot.clear_exact(id);
     }
     pub fn try_playback(&self) -> Option<AudioFrame> {
         self.pop_render_guarded(false).map(|block| block.voice)
@@ -711,6 +749,26 @@ pub struct AudioProcessor {
     encoded_frames: u64,
     dtx_suppressed_frames: u64,
     dropped_outgoing: u64,
+    reference_consumer: ReferenceConsumer,
+    #[cfg(feature = "aec-speex")]
+    aec_adapter: AecAdapter,
+    #[cfg(feature = "aec-speex")]
+    aec_epoch: Option<AecEpoch>,
+    #[cfg(feature = "aec-speex")]
+    aec_context: Option<NativeCaptureContext>,
+    #[cfg(feature = "aec-speex")]
+    aec_enabled: bool,
+    #[cfg(test)]
+    aec_test_tap: Option<AecTestTap>,
+    #[cfg(all(test, feature = "aec-speex"))]
+    aec_after_first_half: Option<Box<dyn FnOnce()>>,
+}
+
+#[cfg(test)]
+pub(crate) struct AecTestTap {
+    pub(crate) original: [f32; FRAME_SAMPLES],
+    pub(crate) processed: [f32; FRAME_SAMPLES],
+    pub(crate) cancelled: bool,
 }
 
 impl AudioProcessor {
@@ -745,6 +803,19 @@ impl AudioProcessor {
             encoded_frames: 0,
             dtx_suppressed_frames: 0,
             dropped_outgoing: 0,
+            reference_consumer: ReferenceConsumer::new(),
+            #[cfg(feature = "aec-speex")]
+            aec_adapter: AecAdapter::default(),
+            #[cfg(feature = "aec-speex")]
+            aec_epoch: None,
+            #[cfg(feature = "aec-speex")]
+            aec_context: None,
+            #[cfg(feature = "aec-speex")]
+            aec_enabled: config.enable_aec,
+            #[cfg(test)]
+            aec_test_tap: None,
+            #[cfg(all(test, feature = "aec-speex"))]
+            aec_after_first_half: None,
         })
     }
 
@@ -752,9 +823,162 @@ impl AudioProcessor {
         self.channels.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_aec_test_tap(&mut self) -> Option<AecTestTap> {
+        self.aec_test_tap.take()
+    }
+
+    fn reset_reference_aec(&mut self) {
+        self.reference_consumer.reset();
+        #[cfg(feature = "aec-speex")]
+        {
+            self.aec_adapter.invalidate();
+            self.aec_epoch = None;
+            self.aec_context = None;
+        }
+    }
+
+    /// Tentative C output stays private until the entire 20 ms and its original
+    /// permission/reference fences have passed. Every failure leaves near bits intact.
+    fn apply_reference_aec(
+        &mut self,
+        frame: &mut AudioFrame,
+        stamp: &CaptureStamp,
+        native: Option<NativeCaptureContext>,
+    ) -> bool {
+        let Some(native) = native else {
+            self.reset_reference_aec();
+            return false;
+        };
+        let Some(binding) = self
+            .channels
+            .reference_install_slot
+            .resolve(native.binding_id())
+        else {
+            self.reset_reference_aec();
+            return false;
+        };
+        if !self.controls.permits_capture(stamp) {
+            self.reset_reference_aec();
+            return false;
+        }
+        let paired = match self.reference_consumer.pair(&binding, &native, stamp) {
+            Ok(paired) => paired,
+            Err(_) => {
+                self.reset_reference_aec();
+                return false;
+            }
+        };
+        #[cfg(not(feature = "aec-speex"))]
+        {
+            let _ = (frame, paired);
+            self.reset_reference_aec();
+            false
+        }
+        #[cfg(feature = "aec-speex")]
+        {
+            if !self.aec_enabled {
+                self.reset_reference_aec();
+                return false;
+            }
+            if self
+                .aec_context
+                .as_ref()
+                .is_none_or(|old| !old.same_segment(&native))
+            {
+                self.aec_adapter.invalidate();
+                self.aec_epoch = None;
+            }
+            if self.aec_epoch.is_none() {
+                let channels = match paired.render() {
+                    Render20ms::Mono(_) => RenderChannels::Mono,
+                    Render20ms::Stereo(_) => RenderChannels::Stereo,
+                };
+                match self.aec_adapter.begin_epoch(channels) {
+                    Ok(epoch) => self.aec_epoch = Some(epoch),
+                    Err(_) => {
+                        self.reset_reference_aec();
+                        return false;
+                    }
+                }
+            }
+            self.aec_context = Some(native);
+            let epoch = self
+                .aec_epoch
+                .as_ref()
+                .expect("initialized worker C history")
+                .clone();
+            let mut cleaned = [0.0; FRAME_SAMPLES];
+            for half in 0..2 {
+                let start = half * crate::aec_backend::FRAME_SAMPLES;
+                let end = start + crate::aec_backend::FRAME_SAMPLES;
+                let near = frame.samples[start..end]
+                    .try_into()
+                    .expect("fixed near half");
+                let render = match paired.render() {
+                    Render20ms::Mono(samples) => {
+                        FloatRender::Mono(samples[start..end].try_into().expect("fixed mono half"))
+                    }
+                    Render20ms::Stereo(samples) => FloatRender::Stereo(
+                        samples[start * 2..end * 2]
+                            .try_into()
+                            .expect("fixed stereo half"),
+                    ),
+                };
+                let output = (&mut cleaned[start..end])
+                    .try_into()
+                    .expect("fixed output half");
+                if self
+                    .aec_adapter
+                    .process_paired(&epoch, near, Some(render), output)
+                    != ProcessOutcome::Cancelled
+                {
+                    self.reset_reference_aec();
+                    return false;
+                }
+                #[cfg(test)]
+                if half == 0 {
+                    if let Some(hook) = self.aec_after_first_half.take() {
+                        hook();
+                    }
+                }
+            }
+            if !self.controls.permits_capture(stamp)
+                || !paired.reference_is_current(&binding)
+                || self
+                    .channels
+                    .reference_install_slot
+                    .resolve(native.binding_id())
+                    .is_none()
+            {
+                // Roll back using the exact history identity; an old event may
+                // never invalidate a successor through an unqualified bypass.
+                self.aec_adapter.bypass_for_epoch(
+                    &epoch,
+                    frame.samples[..crate::aec_backend::FRAME_SAMPLES]
+                        .try_into()
+                        .expect("fixed near half"),
+                    (&mut cleaned[..crate::aec_backend::FRAME_SAMPLES])
+                        .try_into()
+                        .expect("fixed output half"),
+                    BypassReason::MissingReference,
+                );
+                self.reset_reference_aec();
+                return false;
+            }
+            frame.samples = cleaned;
+            true
+        }
+    }
+
     /// Exactly one call per 20 ms playout tick. Public for deterministic hosts.
     pub fn process_tick(&mut self, now: Instant) {
+        #[cfg(test)]
+        {
+            self.aec_test_tap = None;
+        }
         if !self.controls.media_permitted() {
+            self.reset_reference_aec();
             while self.channels.capture.pop().is_some() {}
             while self.channels.playback.pop().is_some() {}
             while self.channels.encoded.pop().is_some() {}
@@ -785,14 +1009,20 @@ impl AudioProcessor {
                 break;
             }
             self.channels.capture.pop();
+            self.reset_reference_aec();
         }
         if self.controls.capture_stamp().is_none() {
             while self.channels.capture.pop().is_some() {}
             while self.channels.encoded.pop().is_some() {}
             self.transmit_stamp = None;
+            self.reset_reference_aec();
         }
         if let Some(captured) = self.channels.capture.pop() {
-            let CapturedAudio { mut frame, stamp } = captured;
+            let CapturedAudio {
+                mut frame,
+                stamp,
+                native,
+            } = captured;
             if self.controls.permits_capture(&stamp) {
                 if self
                     .transmit_stamp
@@ -803,6 +1033,7 @@ impl AudioProcessor {
                     // PCM. Rebuild only the send side before the first sample
                     // of each permission epoch. Receive state remains intact.
                     self.dsp = CaptureDsp::new(state.suppression);
+                    self.reset_reference_aec();
                     self.encoder = CodecKind::ImaAdpcm.create().expect("fixed legacy codec");
                     #[cfg(feature = "opus-voice")]
                     if self.opus_encoder.is_some() {
@@ -820,6 +1051,17 @@ impl AudioProcessor {
                         }
                     }
                     self.transmit_stamp = Some(stamp.clone());
+                }
+                #[cfg(test)]
+                let original = frame.samples;
+                let _cancelled = self.apply_reference_aec(&mut frame, &stamp, native);
+                #[cfg(test)]
+                {
+                    self.aec_test_tap = Some(AecTestTap {
+                        original,
+                        processed: frame.samples,
+                        cancelled: _cancelled,
+                    });
                 }
                 let level = self.dsp.process_with_options(
                     &mut frame,
@@ -876,9 +1118,12 @@ impl AudioProcessor {
                         self.encoded_frames += 1;
                     } else {
                         self.transmit_stamp = None;
+                        self.reset_reference_aec();
                         microphone = None;
                     }
                 }
+            } else {
+                self.reset_reference_aec();
             }
         }
         // Keep the sample/sequence clock advancing through short mute and input
@@ -1158,6 +1403,7 @@ pub struct AudioRuntime {
     worker: Option<JoinHandle<()>>,
     devices: Option<DeviceAudioStream>,
     active_selection: Option<AudioDeviceSelection>,
+    reference_id: Option<ReferenceBindingId>,
 }
 
 impl AudioRuntime {
@@ -1168,14 +1414,31 @@ impl AudioRuntime {
         if controls.operation_revoked() {
             return Err(AudioError::Device("voice operation revoked".into()));
         }
-        let mut processor = AudioProcessor::new(config, controls.clone())?;
-        let channels = processor.channels();
+        let config = config.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let worker = thread::Builder::new()
             .name("lanvox-audio".into())
             .spawn(move || {
+                // All C owners are born, used and destroyed on this worker.
+                let mut processor = match AudioProcessor::new(&config, controls.clone()) {
+                    Ok(processor) => processor,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if controls.operation_revoked() {
+                    let _ =
+                        ready_tx.send(Err(AudioError::Device("voice operation revoked".into())));
+                    return;
+                }
                 controls.telemetry.write().unwrap().running = true;
+                if ready_tx.send(Ok(processor.channels())).is_err() {
+                    controls.telemetry.write().unwrap().running = false;
+                    return;
+                }
                 let period = Duration::from_millis(u64::from(FRAME_DURATION_MS));
                 let mut deadline = Instant::now();
                 while !stop.load(Ordering::Acquire) {
@@ -1193,12 +1456,26 @@ impl AudioRuntime {
                 telemetry.microphone = MicrophoneLevel::default();
                 telemetry.peers.clear();
             })?;
+        let channels = match ready_rx.recv() {
+            Ok(Ok(channels)) => channels,
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = worker.join();
+                return Err(AudioError::Device(
+                    "audio worker initialization ended without readiness".into(),
+                ));
+            }
+        };
         Ok(Self {
             channels,
             stopped,
             worker: Some(worker),
             devices: None,
             active_selection: None,
+            reference_id: None,
         })
     }
 
@@ -1268,6 +1545,9 @@ impl AudioRuntime {
         }
         // Joining the old owner also waits out callbacks before the new pair can
         // consume the same queues. No overlapping playback/capture consumers.
+        if let Some(id) = self.reference_id.take() {
+            self.channels.clear_reference_binding(id);
+        }
         drop(self.devices.take());
         self.channels.controls.invalidate_playback();
         self.channels
@@ -1277,6 +1557,20 @@ impl AudioRuntime {
             .unwrap()
             .last_device_error = None;
         if let Some(stream) = &replacement {
+            // The old owner has joined. Install only this exact prepared Arc,
+            // before callbacks become active; failed bridge install keeps voice.
+            if let Some(id) = stream.reference_id() {
+                let installed = stream
+                    .reference_binding()
+                    .is_some_and(|binding| self.channels.install_reference_binding(binding));
+                if installed {
+                    self.reference_id = Some(id);
+                } else {
+                    // install may have stored the original Arc just before a
+                    // device error retired it. Keep no unreachable retired slot.
+                    self.channels.clear_reference_binding(id);
+                }
+            }
             stream.activate();
         }
         self.devices = replacement;
@@ -1286,6 +1580,9 @@ impl AudioRuntime {
 
     pub fn stop(&mut self) {
         self.channels.controls.invalidate_playback();
+        if let Some(id) = self.reference_id.take() {
+            self.channels.clear_reference_binding(id);
+        }
         drop(self.devices.take());
         self.active_selection = None;
         self.stopped.store(true, Ordering::Release);
@@ -1753,6 +2050,7 @@ mod tests {
             worker: None,
             devices: None,
             active_selection: None,
+            reference_id: None,
         }
     }
 
@@ -2056,3 +2354,7 @@ mod device_clock_runtime_tests;
 #[cfg(test)]
 #[path = "game_pipeline_tests.rs"]
 mod game_pipeline_tests;
+
+#[cfg(test)]
+#[path = "pipeline_aec_tests.rs"]
+mod pipeline_aec_tests;
