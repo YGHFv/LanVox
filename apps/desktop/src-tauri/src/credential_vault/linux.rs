@@ -50,7 +50,6 @@ fn service_error(error: secret_service::Error) -> String {
 
 async fn connect() -> Result<(zbus::Connection, SecretService<'static>), String> {
     let connection = zbus::connection::Builder::session()
-        .map_err(|_| UNAVAILABLE)?
         .method_timeout(OPERATION_TIMEOUT)
         .build()
         .await
