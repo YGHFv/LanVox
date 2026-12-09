@@ -82,6 +82,8 @@ Tauri product 名称与 Cargo binary 名称不同。首个成功 runner 的实�
 
 ## 验收记录与后续工作
 
+CPU / RSS 的可选只读前置工具及局限见 [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.md)。目前仅有合成进程 fixture 验证，没有真实运行数据；不能用它替代像素拷贝、IPC、编码、队列或长期设备验收。
+
 Stage24A 完成条件是新源码精确 SHA 的真实 Linux 桌面 job 通过，并归档平台版本、两工作区门槛、frontend、deb control/payload/ELF/依赖和 SHA 证据。Windows/Android/Docker 继续运行各自门槛，Docker server job 不能替代 Linux desktop job。失败日志保留，不能把未执行、忽略或草稿静态检查计为 Linux 编译通过。
 
 后续 headless launch 使用隔离 XDG_CONFIG_HOME/CACHE_HOME/DATA_HOME、自有 display/bus 和受控退出机制；它只证明 GTK/WebKit 启动，不证明真实 Wayland、portal 授权、麦克风/扬声器、双端音视频、功耗、长期性能或多发行版兼容。Linux vault 与 portal capture 各自实施并验证后，再更新能力描述。

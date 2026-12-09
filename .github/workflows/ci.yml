@@ -98,6 +98,7 @@ jobs:
           node scripts/check-release.mjs
           node --test scripts/prepare-android.test.mjs
           bash -n scripts/build-linux.sh
+          python3 -B scripts/test-measure-linux-process.py
       - name: Check Linux platform UI and credential fallback
         env:
           PLAYWRIGHT_CHANNEL: chromium
