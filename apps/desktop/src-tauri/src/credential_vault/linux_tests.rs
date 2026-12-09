@@ -141,7 +141,7 @@ async fn native_private_keyring_roundtrip_and_boundaries() {
         .await
         .is_ok_and(|value| value == b"synthetic-unrelated-secret"));
     assert!(unrelated.delete().await.is_ok());
-    assert!(linux::write(&target, &expected).await.is_ok());
+    assert_eq!(linux::write(&target, &expected).await, Ok(()));
     let restored = linux::read(&target)
         .await
         .ok()

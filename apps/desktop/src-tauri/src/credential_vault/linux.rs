@@ -79,6 +79,12 @@ async fn owned_items<'a>(
                 .iter()
                 .any(|(key, value)| actual.get(*key).map(String::as_str) != Some(*value))
         {
+            #[cfg(test)]
+            eprintln!(
+                "vault ownership rejected attributes_count={} expected_count={}",
+                actual.len(),
+                expected.len()
+            );
             return Err(CORRUPT.into());
         }
         owned.push(item);
@@ -174,20 +180,38 @@ where
 }
 
 pub(super) async fn write(target: &str, record: &StoredDockerCredential) -> Result<(), String> {
-    available(target)?;
-    record.validate_for_write()?;
+    available(target).inspect_err(|_| {
+        #[cfg(test)]
+        eprintln!("vault write preflight=available");
+    })?;
+    record.validate_for_write().inspect_err(|_| {
+        #[cfg(test)]
+        eprintln!("vault write preflight=record");
+    })?;
     let bytes = serde_json::to_vec(record).map_err(|_| INVALID)?;
     let attempted = AtomicBool::new(false);
-    mutation(&INDETERMINATE, &attempted, OPERATION_TIMEOUT, async {
+    #[cfg(test)]
+    let stage = std::sync::atomic::AtomicUsize::new(0);
+    let result = mutation(&INDETERMINATE, &attempted, OPERATION_TIMEOUT, async {
         let (_, service) = connect().await?;
+        #[cfg(test)]
+        stage.store(1, Ordering::Relaxed);
         let items = owned_items(&service, target).await?;
         if items.len() > 1 {
             return Err(CORRUPT.into());
         }
+        #[cfg(test)]
+        stage.store(2, Ordering::Relaxed);
         let collection = persistent_collection(&service).await?;
         if let Some(item) = items.first() {
+            #[cfg(test)]
+            stage.store(3, Ordering::Relaxed);
             ensure_persistent_item(&collection, item, target).await?;
+            #[cfg(test)]
+            stage.store(4, Ordering::Relaxed);
             item.ensure_unlocked().await.map_err(service_error)?;
+            #[cfg(test)]
+            stage.store(5, Ordering::Relaxed);
             attempted.store(true, Ordering::Release);
             item.set_secret(&bytes, "application/json")
                 .await
@@ -195,12 +219,16 @@ pub(super) async fn write(target: &str, record: &StoredDockerCredential) -> Resu
         } else {
             // Never create or unlock a collection, and never choose a session
             // collection that would falsely imply persistence across logins.
+            #[cfg(test)]
+            stage.store(6, Ordering::Relaxed);
             collection.ensure_unlocked().await.map_err(service_error)?;
             attempted.store(true, Ordering::Release);
             // Existing owned slots are replaced above. Creation deliberately
             // avoids replace=true: providers may apply subset matching and
             // replace an unrelated item carrying additional attributes. A race
             // that creates duplicate slots is detected by the post-search.
+            #[cfg(test)]
+            stage.store(7, Ordering::Relaxed);
             collection
                 .create_item(
                     "LanVox Docker session",
@@ -212,17 +240,45 @@ pub(super) async fn write(target: &str, record: &StoredDockerCredential) -> Resu
                 .await
                 .map_err(service_error)?;
         }
+        #[cfg(test)]
+        stage.store(8, Ordering::Relaxed);
         let current = owned_items(&service, target).await?;
         if current.len() != 1 {
+            #[cfg(test)]
+            eprintln!("vault verification rejected items_count={}", current.len());
             return Err(CORRUPT.into());
         }
+        #[cfg(test)]
+        stage.store(9, Ordering::Relaxed);
         let stored = current[0].get_secret().await.map_err(service_error)?;
         if stored != bytes {
             return Err(IO.into());
         }
         Ok(())
     })
-    .await
+    .await;
+    #[cfg(test)]
+    if let Err(error) = &result {
+        // Only static stages and our public error categories. Never include
+        // target, record, provider messages or D-Bus arguments in diagnostics.
+        let stages = [
+            "connect",
+            "search_owned",
+            "persistent_collection",
+            "existing_membership",
+            "existing_unlocked",
+            "set_secret",
+            "collection_unlocked",
+            "create_item",
+            "verify_owned",
+            "readback",
+        ];
+        eprintln!(
+            "vault write stage={} category={error}",
+            stages[stage.load(Ordering::Relaxed)]
+        );
+    }
+    result
 }
 
 pub(super) async fn delete(target: &str) -> Result<(), String> {
