@@ -14,7 +14,7 @@ const privateRoom = { roomId: "private-room", roomName: "私有旧房", mode: "e
 const session = (username = "alice") => ({ account: account(username), token: `login-${username}-token`, expiresAt: Date.now() + 3_600_000,
   assistEasyTierRelay: "", assistTailscaleControlUrl: "", sfuEndpoint: "", lobbyRooms: [privateRoom], simulated: false });
 
-async function fixture(page: Page, options: { os?: string; slot?: StoredDockerCredential | null; legacy?: boolean; native?: boolean; corrupt?: boolean; failSave?: boolean; failDelete?: boolean; denyCleanup?: boolean; failLogin?: boolean; loginStatus?: number; rejectOldToken?: boolean; observeMeAbort?: boolean; failRooms?: boolean; profileDraft?: string; hold?: string } = {}) {
+async function fixture(page: Page, options: { os?: string; unavailable?: boolean; slot?: StoredDockerCredential | null; legacy?: boolean; native?: boolean; corrupt?: boolean; failSave?: boolean; failDelete?: boolean; denyCleanup?: boolean; failLogin?: boolean; loginStatus?: number; rejectOldToken?: boolean; observeMeAbort?: boolean; failRooms?: boolean; profileDraft?: string; hold?: string } = {}) {
   const nativeCalls: string[] = [];
   const httpCalls: string[] = [];
   const meAuthorization: (string | undefined)[] = [];
@@ -50,13 +50,16 @@ async function fixture(page: Page, options: { os?: string; slot?: StoredDockerCr
     if (command === options.hold) await pending;
     if (command === "load_docker_credential") {
       if (options.corrupt) throw new Error("vault_corrupt");
-      return { supported: options.os !== "linux", credential: read };
+      if (options.unavailable) throw new Error("vault_unavailable");
+      return { supported: true, credential: read };
     }
     if (command === "save_docker_credential") {
+      if (options.unavailable) throw new Error("vault_unavailable");
       if (options.failSave) throw new Error("vault_io");
       slot = args.credential!;
     }
     if (command === "delete_docker_credential") {
+      if (options.unavailable) throw new Error("vault_unavailable");
       if (options.failDelete) throw new Error("vault_io");
       slot = null;
     }
@@ -548,13 +551,23 @@ test("browser exposes remembering as unavailable and persists no credentials", a
   await expectNoStoredSecrets(page);
 });
 
-test("Linux exposes memory-only login and disables credential remembering", async ({ page }) => {
+test("Linux remembers credentials only after successful native Secret Service save", async ({ page }) => {
   const backend = await fixture(page, { os: "linux" });
-  await expect(backend.dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true })).toBeDisabled();
-  await expect(backend.dialog.getByText("当前平台仅保留本次会话，系统安全存储尚不可用。", { exact: true })).toBeVisible();
-  await login(page);
+  await expect(backend.dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true })).toBeEnabled();
+  await login(page, "bob", "https://vault.example", true);
   await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
-  expect(backend.nativeCalls).not.toContain("save_docker_credential");
+  expect(backend.nativeCalls).toContain("save_docker_credential");
+  expect(backend.slot()).toMatchObject({ schema: 2, username: "bob", token: "login-bob-token" });
+  await expectNoStoredSecrets(page);
+});
+
+test("Linux locked or missing keyring keeps login usable and reports memory-only storage", async ({ page }) => {
+  const backend = await fixture(page, { os: "linux", unavailable: true });
+  await expect(backend.dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true })).toBeEnabled();
+  await login(page, "bob", "https://vault.example", true);
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
+  await expect(backend.dialog).toContainText("安全凭据存储暂不可用或已锁定，仅本次会话有效。");
+  expect(backend.slot()).toBeNull();
   await expectNoStoredSecrets(page);
 });
 

@@ -26,7 +26,7 @@ env:
   CARGO_BUILD_JOBS: 2
 
 jobs:
-  # Build/link/package evidence only; portal capture, keyring, real audio and
+  # Build/link/package and isolated keyring evidence; portal capture, real audio and
   # interactive Wayland/X11 acceptance remain separate gates.
   linux:
     name: Linux x64 quality checks and Debian package
@@ -63,7 +63,7 @@ jobs:
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
             cmake ninja-build nasm protobuf-compiler libprotobuf-dev patchelf xdg-utils \
-            binutils xvfb xauth dbus-x11
+            binutils xvfb xauth dbus-x11 gnome-keyring
           test -f /usr/include/google/protobuf/timestamp.proto
       - uses: arduino/setup-protoc@v3
         with:
@@ -138,6 +138,8 @@ jobs:
             cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
       - name: Lint Tauri application strictly
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Test Linux vault against a private bus and owned keyring
+        run: bash scripts/test-linux-vault.sh 2>&1 | tee .packaging/linux-logs/vault-tests.log
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.

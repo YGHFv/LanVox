@@ -20,7 +20,7 @@
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | 共享Rust/Tauri/React基础存在 | Linux无桌面CI/portal/keyring；macOS无完整CI/ScreenCaptureKit/Keychain；iOS尚无完整客户端 |
+| 其他平台 | 共享Rust/Tauri/React基础存在 | Linux桌面CI/`.deb`基线已通过、Secret Service源码待新门槛、portal未实现；macOS无完整CI/ScreenCaptureKit/Keychain；iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 
@@ -46,7 +46,7 @@ P0表示当前交付必须先收口；P1表示下一批产品功能；P2表示�
 | 11 | P2 账户与运维 | 原生HTTP凭据所有权、备份恢复/状态升级、管理可观测性、独立设备身份与应用层媒体E2EE分别设计 | JS不再持有bearer的真实调用链；取消/退出/重定向/错误体有界；恢复演练、协议兼容和密钥轮换证明 |
 | 12 | P2 iOS及可选TUN/WFP | iOS依赖macOS/Xcode与平台授权；TUN/WFP依赖明确的游戏端口与撤销规则，保持默认用户态路径 | 真机及对应OS API证据；TUN安装/系统网络修改须独立授权，退出完整撤销；不能通过枚举占位声称支持 |
 
-设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A独立CI、打包脚本和能力提示已进入源码验证，真实Ubuntu runner结果待记录；未获得成功结果前不标为完成，见 [LINUX.md](LINUX.md)。
+设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过；24B Secret Service已进入源码与隔离keyring验证，尚待新Linux结果；portal仍未实现，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
 
 顺序0的固定用例、版本核对、性能测量口径和逐次记录模板见 [DEVICE-ACCEPTANCE.md](DEVICE-ACCEPTANCE.md)。当前矩阵全部待设备验收。恢复维护首先修复缓存清理对 Gradle wrapper 文件的路径遍历；`clean-build-cache.ps1 -CheckOnly` 可在不启动清理工具的情况下核对清理计划。
 

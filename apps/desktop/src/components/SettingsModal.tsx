@@ -489,7 +489,7 @@ function DockerTab() {
   const [password, setPassword] = useState("");
   const [rememberCredentials, setRememberCredentials] = useState(false);
   const [validation, setValidation] = useState("");
-  const canRemember = isTauri && (platformInfo?.os === "windows" || platformInfo?.os === "android");
+  const canRemember = isTauri && (platformInfo?.os === "windows" || platformInfo?.os === "android" || platformInfo?.os === "linux");
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

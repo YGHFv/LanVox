@@ -103,7 +103,7 @@ export function vaultErrorMessage(error: unknown): string {
     case "vault_corrupt": return "安全凭据已损坏，请重新登录。";
     case "vault_key_unavailable": return "安全存储密钥不可用，请重新登录。";
     case "vault_invalid_record": return "登录凭据格式无效，未保存。";
-    case "vault_unavailable": return "当前平台不支持安全凭据存储，仅本次会话有效。";
+    case "vault_unavailable": return "安全凭据存储暂不可用或已锁定，仅本次会话有效。";
     default: return "无法访问安全凭据存储，仅本次会话有效。";
   }
 }

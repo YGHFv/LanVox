@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{Manager, Runtime};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;
 #[cfg(windows)]
 mod windows;
 
@@ -116,7 +120,7 @@ where
 {
     while let Some(request) = requests.recv().await {
         // An accepted request owns its operation. Losing the IPC receiver does
-        // not cancel an Android write and let a later Delete race past it.
+        // not cancel a native write and let a later Delete race past it.
         let result = backend(request.action).await;
         let _ = request.reply.send(result);
     }
@@ -138,7 +142,7 @@ pub fn init<R: Runtime>(app: &tauri::AppHandle<R>) {
 async fn perform<R: Runtime>(app: &tauri::AppHandle<R>, action: Action) -> Result<Reply, String> {
     match action {
         Action::Read => {
-            if !cfg!(any(windows, target_os = "android")) {
+            if !cfg!(any(windows, target_os = "android", target_os = "linux")) {
                 return Ok(Reply::Read(CredentialRead {
                     supported: false,
                     credential: None,
@@ -178,7 +182,11 @@ async fn platform_read<R: Runtime>(
     {
         crate::mobile::read_docker_credential(_app).await
     }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::read(linux::TARGET).await
+    }
+    #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
     Err(UNAVAILABLE.into())
 }
 
@@ -196,7 +204,11 @@ async fn platform_write<R: Runtime>(
     {
         crate::mobile::write_docker_credential(_app, &_record).await
     }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::write(linux::TARGET, &_record).await
+    }
+    #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
     Err(UNAVAILABLE.into())
 }
 
@@ -211,7 +223,11 @@ async fn platform_delete<R: Runtime>(_app: &tauri::AppHandle<R>) -> Result<(), S
     {
         crate::mobile::delete_docker_credential(_app).await
     }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::delete(linux::TARGET).await
+    }
+    #[cfg(not(any(windows, target_os = "android", target_os = "linux")))]
     Err(UNAVAILABLE.into())
 }
 

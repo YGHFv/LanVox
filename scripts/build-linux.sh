@@ -141,9 +141,8 @@ package=$(dpkg-deb --field "$deb" Package)
 arch=$(dpkg-deb --field "$deb" Architecture)
 deb_version=$(dpkg-deb --field "$deb" Version)
 depends=$(dpkg-deb --field "$deb" Depends)
-# Product/Cargo naming can differ: accept only the app's explicit name variants.
-# The first real runner must record the exact generated name in docs/LINUX.md.
-case "$package" in lan-vox|lanvox|lanvox-desktop) ;; *) die "Unexpected package name: $package" ;; esac
+# Frozen from Ubuntu22.04 CI48332953794's real Tauri Debian bundle.
+[[ "$package" == lan-vox ]] || die "Unexpected package name: $package"
 [[ "$arch" == amd64 && "$deb_version" == "$version" ]] || die 'Debian version/architecture mismatch.'
 [[ -n "$depends" ]] || die 'Missing Debian runtime dependencies.'
 for dependency in libasound2 libgtk-3-0 libwebkit2gtk-4.1-0; do
@@ -168,11 +167,12 @@ LC_ALL=C ldd "$binary" > "$scratch/ldd.txt" 2>&1 || die 'Runtime dependency insp
 
 mapfile -d '' desktops < <(find "$payload/usr/share/applications" -maxdepth 1 -type f -name '*.desktop' -print0)
 (( ${#desktops[@]} == 1 )) || die 'Expected exactly one application desktop entry.'
+[[ "${desktops[0]}" == "$payload/usr/share/applications/LanVox.desktop" ]] || die 'Unexpected desktop entry filename.'
 grep -qx 'Type=Application' "${desktops[0]}" || die 'Invalid desktop entry type.'
 grep -qx 'Name=LanVox' "${desktops[0]}" || die 'Desktop application name mismatch.'
 grep -Eq '^Exec=(/usr/bin/)?lanvox-desktop([[:space:]]|$)' "${desktops[0]}" || die 'Desktop Exec does not launch LanVox.'
 icon=$(sed -n 's/^Icon=//p' "${desktops[0]}")
-[[ "$icon" =~ ^[[:alnum:]_.-]+$ ]] || die 'Unexpected desktop icon name.'
+[[ "$icon" == lanvox-desktop ]] || die 'Unexpected desktop icon name.'
 [[ -n "$(find "$payload/usr/share/icons" -type f \( -name "$icon.png" -o -name "$icon.svg" \) -print -quit)" ]] ||
   die 'Desktop icon not present in package.'
 cp -- "${desktops[0]}" "$scratch/application.desktop"

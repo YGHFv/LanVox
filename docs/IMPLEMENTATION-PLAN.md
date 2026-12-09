@@ -20,6 +20,8 @@ Stage24A（进行中）：新增Ubuntu22.04 x64独立CI，串行执行两Rust工
 
 首轮源码 99813fb 的 CI 48326296755：Linux界面/格式检查通过，根workspace编译因 google/protobuf/timestamp.proto 缺失失败；Android与Docker成功，Windows被后续提交自动取消。修复提交 2efaa3f 增加 libprotobuf-dev 和标准导入预检，并隔离Release artifact收集；对应CI 48327897629进行中。保留首轮失败日志，不借用其它job成功作为Linux门槛。
 
+第三轮 `14135f7` 的 CI [48328692499](https://github.com/YGHFv/LanVox/actions/runs/48328692499)：Windows、Android、Docker 成功；Linux 根工作区测试/strict Clippy、legacy、可选 AEC 通过，Tauri 105 通过、1 失败。失败为 Android 发送双端真实 QUIC fixture 等待连接超时；另发现 HoldPolicy::reset 未被非 Windows 测试覆盖的 dead_code 警告。现将 fixture 的物理 UDP 绑定改为和核心集成测试一致的回环临时端口，保持逻辑 overlay 地址并隔离旧 socket 数据；补充有界失败诊断与 reset 后必须重新释放按键的回归。尚待新 runner 核验，不能据此声称 Linux 门槛通过。第二轮 `2efaa3f` 已确认因 Ubuntu protoc 3.12 不支持 proto3 optional 失败，第三轮使用 protoc29.3 后解除该阻塞；所有失败日志已归档。
+
 ## 执行约束
 
 - 仅在 `E:\MTool\Work\LanVox` 内修改项目；不删除、移动或重新初始化工作区根目录，不改外部项目、系统网络、防火墙或签名材料。
@@ -534,4 +536,8 @@ Stage22A源码4a98fe5a5f908e31e2d904237257e0dfc95fc809精确CI48186228708三个�
 
 用户要求在推送后重新梳理进度与计划，现新增 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)，按实际模块、平台能力、依赖和验收条件重新排序。Linux24A静态草稿保留本地，尚未作为Linux功能提交；其后Secret Service、portal捕获、Android Tailnet、macOS、弱网反馈、硬件媒体、AV调度和DSP/拓扑分别实施，不把全部路线图标为完成。
 
-第三轮 `14135f7` 的 CI [48328692499](https://github.com/YGHFv/LanVox/actions/runs/48328692499)：Windows、Android、Docker 成功；Linux 根工作区测试/strict Clippy、legacy、可选 AEC 通过，Tauri 105 通过、1 失败。失败为 Android 发送双端真实 QUIC fixture 等待连接超时；另发现 HoldPolicy::reset 未被非 Windows 测试覆盖的 dead_code 警告。现将 fixture 的物理 UDP 绑定改为和核心集成测试一致的回环临时端口，保持逻辑 overlay 地址并隔离旧 socket 数据；补充有界失败诊断与 reset 后必须重新释放按键的回归。尚待新 runner 核验，不能据此声称 Linux 门槛通过。第二轮 `2efaa3f` 已确认因 Ubuntu protoc 3.12 不支持 proto3 optional 失败，第三轮使用 protoc29.3 后解除该阻塞；所有失败日志已归档。
+## 2026-12-09 阶段24A成功与24B源码门槛
+
+精确源码 `234453f841685b2cd74921e2e9bfddda82425c28` 的 [CI 48332953794](https://github.com/YGHFv/LanVox/actions/runs/48332953794) **四job成功**。Linux真实Ubuntu22.04 x64完成根workspace/legacy/可选AEC/Tauri测试和strict Clippy、前端及`.deb`校验。此前Tauri真实QUIC超时在改用临时物理端口后通过；不放宽超时、不跳过回归。独立下载包解析确认Package=lan-vox、LanVox.desktop、Icon=lanvox-desktop、ELF64x86-64和runtime依赖，SHA256 `50c03021e65222bf619d1d8a2cc32000e660aec8100501163fc39ac139bf1eb4`匹配。打包脚本按实证收紧命名。Stage24A构建基线通过，headless启动、真桌面音视频、Wayland与设备矩阵仍未验收。
+
+Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源检查，schema记录1024字节解码上限，无明文回退。默认/session collection校验、精确归属/重复拒绝、保存回读、删除复查；被动读删无解锁prompt，显式保存可能要求provider确认。15秒变更结果不确定时关闭本进程后端，后续删除失败不能冒充清理成功。Linux界面开放记忆选项，服务锁定/缺失仍可内存登录。依赖仅新增23包，既有版本无升级。真实keyring测试默认ignored，专用脚本自有HOME/bus/foreground daemon/PID校验，涵盖创建替换删除、损坏/重复/歧义/session/锁定及取消接收端后的真实写删顺序。详见 [LINUX-VAULT.md](LINUX-VAULT.md)。本机37项凭据前端回归、TypeScript/Vite、fmt/脚本语法/actionlint通过；**尚未运行新Linux原生keyring门槛**，不从24A继承成功。未操作手机、用户凭据库或发布标签/Release。
