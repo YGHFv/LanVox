@@ -560,6 +560,10 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 
 `13259d1` 最终 Windows 也成功，整轮仍因 Linux 失败。发送 EPERM 修复提交 `2bc262c1c94fd62e0d84c6ca263b94daa956caf0` 的 [CI 48360807247](https://github.com/YGHFv/LanVox/actions/runs/48360807247) 最终 Windows、Android、Docker 成功；Linux 根 workspace、严格 lint、legacy、可选 AEC 及 Tauri 测试通过，其中 core 149 passed、Tauri 111 passed / 2 ignored，四项 Linux EPERM 回归全部实际执行通过。Linux 在 Tauri all-targets strict Clippy 因私有 fixture 的 HOME 比较临时构造 PathBuf（cmp_owned）失败；实际 keyring 和 deb 门槛仍未执行。后续只改为借用 Path 比较，保留相同隔离守卫；本机独立 clippy-driver 比较表达式 probe 与格式/空白检查通过，完整 Linux lint 与 keyring 仍待下一 SHA，不借用 Windows cfg 排除结果。
 
+借用路径修复 `0ab034d0a48ba8a65f8d2efccc19d149432a6530` 的 [CI 48365750758](https://github.com/YGHFv/LanVox/actions/runs/48365750758) 最终 Windows、Android、Docker 成功；Linux 根测试、lint、legacy 和 AEC 通过，Tauri 为 **110 passed / 1 failed / 2 ignored**。Android 合成像素真实 QUIC 用例等待 160×90 远端帧失败，远端 `active_stream=None / state_version=3 / decoder=None`；该日志未区分首次和重入后的同尺寸阶段，不能据此唯一认定根因。Tauri lint、keyring、deb 未执行。
+
+源码核查发现像素 fixture 原连接条件允许在首次成员确认前或重入端点替换前返回；原媒体上下文在重建时会合法撤销共享。后续 fixture 首次先等待双方 Fresh，再请求语音；重入先记录 Bob 原 bind 计数，双方 Fresh 后请求 Alice 语音，再等待 Bob 实际 bind 增加及两端 codec 状态。整个连接过程共用原 **12 秒**预算，像素各阶段 **8 秒**不变；核心受控首次确认回归继续覆盖即时启动与旧 connector 退役。新增阶段、帧提交接受/拒绝、管理器状态及双方有限日志诊断。本机定向 **1 passed（3.23秒）**，Tauri all-targets strict Clippy通过，日志 `stage24b-confirmed-pixels-{test,clippy}.log`；真实 Linux 新 SHA 验证仍待执行。
+
 ## 2026-12-10 阶段24C1：原始像素入口（本机门槛通过，原生集成待实施）
 
 新增 Linux raw slice→owned RGBA 入口与真实 CaptureGate 票据，RGBA/BGRA/RGBx/BGRx 转换、尺寸/stride/chunk 范围检查、单在途票/latest1、跨 resize 原 stamp 退役和回调后复核。每 epoch 绑定尺寸与格式，同尺寸格式变化仍需新 stamp；独立 Instant 原点跨 resize 保留，timing=None，不把 Linux 时间放入 QPC 字段。capturer Drop 关闭原 source，弱 slot 不保留 owner；没有把该关闭当作原生资源 join。详见 [LINUX-RAW-CAPTURE.md](LINUX-RAW-CAPTURE.md)。

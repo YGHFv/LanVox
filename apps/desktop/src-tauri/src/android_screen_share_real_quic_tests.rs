@@ -186,18 +186,88 @@ mod android_screen_share_tests {
         }
     }
 
-    async fn await_voice_peer(
-        engine: &LanVoxEngine,
-        peer: &str,
+    fn participant_diagnostics(
         participants: [(&LanVoxEngine, &LocalMediaAdapter); 2],
+    ) -> Vec<String> {
+        participants
+            .iter()
+            .map(|(engine, adapter)| {
+                let snapshot = engine.snapshot();
+                let messages: Vec<_> = snapshot
+                    .logs
+                    .iter()
+                    .rev()
+                    .take(24)
+                    .map(|entry| entry.message.as_str())
+                    .collect();
+                format!(
+                    "id={} media_binds={} freshness={:?} latest_messages={messages:?}",
+                    adapter.id,
+                    adapter.media_binds.load(Ordering::Acquire),
+                    snapshot.member_sync_status
+                )
+            })
+            .collect()
+    }
+
+    async fn establish_confirmed_voice(
+        alice: &Arc<LanVoxEngine>,
+        bob: &Arc<LanVoxEngine>,
+        participants: [(&LanVoxEngine, &LocalMediaAdapter); 2],
+        bob_binds_before_rejoin: Option<usize>,
     ) {
+        let mut phase = "confirm both member sessions";
+        // One total connection budget includes confirmation, actual rebuild,
+        // voice requests and both peer statuses. No stable-time sleep or retry
+        // conceals source retirement; core's controlled first-Response test
+        // separately covers immediate voice startup and old connector revoke.
         tokio::time::timeout(Duration::from_secs(12), async {
+            while alice.snapshot().member_sync_status.get(BOB)
+                != Some(&lanvox_core::MemberSyncStatus::Fresh)
+                || bob.snapshot().member_sync_status.get(ALICE)
+                    != Some(&lanvox_core::MemberSyncStatus::Fresh)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            phase = "request confirmed room voice";
+            alice
+                .start_room_voice(lanvox_core::VoiceSessionConfig {
+                    local_port: 19443,
+                    devices: None,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if bob_binds_before_rejoin.is_none() {
+                bob.start_room_voice(lanvox_core::VoiceSessionConfig {
+                    local_port: 19443,
+                    devices: None,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            }
+            if let Some(previous) = bob_binds_before_rejoin {
+                phase = "Bob replaces media for rejoined member session";
+                // Alice's voice request advertises its new media address.
+                // Presence-only announcements can have voice_addr=None, so
+                // Bob cannot be required to bind before that request exists.
+                while participants[1].1.media_binds.load(Ordering::Acquire) <= previous {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            phase = "both installed media instances connect";
             loop {
-                if engine
+                if alice
                     .voice_codec_status()
                     .await
                     .iter()
-                    .any(|status| status.peer_id == peer)
+                    .any(|status| status.peer_id == BOB)
+                    && bob
+                        .voice_codec_status()
+                        .await
+                        .iter()
+                        .any(|status| status.peer_id == ALICE)
                 {
                     return;
                 }
@@ -206,28 +276,9 @@ mod android_screen_share_tests {
         })
         .await
         .unwrap_or_else(|error| {
-            // Both sides are needed to distinguish a failed dial from a
-            // blocked peer rebuild. These synthetic fixtures expose only
-            // bounded messages and counters, never a snapshot/room ticket.
-            let diagnostics: Vec<_> = participants
-                .iter()
-                .map(|(engine, adapter)| {
-                    (
-                        &adapter.id,
-                        adapter.media_binds.load(Ordering::Acquire),
-                        engine
-                            .snapshot()
-                            .logs
-                            .iter()
-                            .rev()
-                            .take(24)
-                            .map(|entry| entry.message.clone())
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
             panic!(
-                "real authenticated QUIC peer {peer} did not connect: {error}; participants=(id, media_binds, latest_messages) {diagnostics:?}"
+                "confirmed media stage={phase} failed: {error}; participants={:?}",
+                participant_diagnostics(participants)
             )
         });
     }
@@ -280,11 +331,19 @@ mod android_screen_share_tests {
         .await;
         match result {
             Ok(frame) => frame,
-            Err(error) => panic!(
-                "peer {peer} did not decode/publish {width}x{height}: member={:?}, decoder={:?}, error={error}",
+            Err(error) => {
+                let status = driver.manager.status();
+                panic!(
+                "pixel stage={} peer {peer} did not decode/publish {width}x{height}: accepted={} rejected={} manager=(phase={}, publication={}, reason={:?}, cleanup={}, active={}, capture={}, encoded={}, last_error={:?}) member={:?}, decoder={:?}, participants={:?}, error={error}",
+                driver.stage, driver.accepted, driver.rejected,
+                status.phase, status.publication, status.reason, status.cleanup_confirmed,
+                status.telemetry.active, status.telemetry.capture_state,
+                status.telemetry.encoded_frames, status.telemetry.last_error,
                 engine.snapshot().room_state.members.get(peer),
-                engine.list_remote_video_peers().await.into_iter().find(|stats| stats.peer_id == peer)
-            ),
+                engine.list_remote_video_peers().await.into_iter().find(|stats| stats.peer_id == peer),
+                participant_diagnostics(driver.participants)
+            )
+            }
         }
     }
 
@@ -338,6 +397,10 @@ mod android_screen_share_tests {
     }
 
     struct FrameDriver<'a> {
+        participants: [(&'a LanVoxEngine, &'a LocalMediaAdapter); 2],
+        stage: &'static str,
+        accepted: u64,
+        rejected: u64,
         manager: &'a AndroidScreenShareManager,
         operation: &'a str,
         generation: u64,
@@ -356,6 +419,11 @@ mod android_screen_share_tests {
                 self.phase,
                 self.timestamp_ns,
             )?;
+            if admitted {
+                self.accepted += 1;
+            } else {
+                self.rejected += 1;
+            }
             self.phase = self.phase.wrapping_add(1);
             self.timestamp_ns = self
                 .timestamp_ns
@@ -408,24 +476,8 @@ mod android_screen_share_tests {
         bob.join_room(&room).await.unwrap();
         alice.start_room_presence().await.unwrap();
         bob.start_room_presence().await.unwrap();
-        alice
-            .start_room_voice(lanvox_core::VoiceSessionConfig {
-                local_port: 19443,
-                devices: None,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        bob.start_room_voice(lanvox_core::VoiceSessionConfig {
-            local_port: 19443,
-            devices: None,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
         let participants = [(&*alice, &*alice_net), (&*bob, &*bob_net)];
-        await_voice_peer(&alice, BOB, participants).await;
-        await_voice_peer(&bob, ALICE, participants).await;
+        establish_confirmed_voice(&alice, &bob, participants, None).await;
 
         let screen = Arc::new(Mutex::new(ScreenShareManager::default()));
         let manager = AndroidScreenShareManager::new(alice.clone(), screen);
@@ -456,6 +508,10 @@ mod android_screen_share_tests {
             height: 90,
         };
         let mut first_frames = FrameDriver {
+            participants,
+            stage: "initial",
+            accepted: 0,
+            rejected: 0,
             manager: &manager,
             operation: &first_id,
             generation: 1,
@@ -472,6 +528,7 @@ mod android_screen_share_tests {
             .find(|stats| stats.peer_id == ALICE)
             .unwrap()
             .frames_decoded;
+        first_frames.stage = "changed pixels";
         let changed = wait_remote_video(
             &bob,
             ALICE,
@@ -518,6 +575,7 @@ mod android_screen_share_tests {
         };
         // An authenticated metadata change replaces the receive decoder and its
         // counters, so this milestone is the new stream's first decoded frame.
+        first_frames.stage = "resized";
         let resized_frame = wait_remote_video(&bob, ALICE, 128, 72, 1, &mut first_frames).await;
         assert_ne!(changed.rgba, resized_frame.rgba);
 
@@ -533,18 +591,11 @@ mod android_screen_share_tests {
             .unwrap();
 
         cleanup_operation(&manager, &first_id, &mut stopped).await;
+        let bob_binds_before_rejoin = bob_net.media_binds.load(Ordering::Acquire);
         alice.leave_room().await.unwrap();
         alice.join_room(&room).await.unwrap();
         alice.start_room_presence().await.unwrap();
-        alice
-            .start_room_voice(lanvox_core::VoiceSessionConfig {
-                local_port: 19443,
-                devices: None,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        await_voice_peer(&alice, BOB, participants).await;
+        establish_confirmed_voice(&alice, &bob, participants, Some(bob_binds_before_rejoin)).await;
         let next_context = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(context) = manager.status().context_id {
@@ -570,6 +621,10 @@ mod android_screen_share_tests {
         assert_ne!(first_id, second_id);
         assert!(manager.ready(&second_id, 1, 160, 90).unwrap());
         let mut successor_frames = FrameDriver {
+            participants,
+            stage: "successor after rejoin",
+            accepted: 0,
+            rejected: 0,
             manager: &manager,
             operation: &second_id,
             generation: 1,
