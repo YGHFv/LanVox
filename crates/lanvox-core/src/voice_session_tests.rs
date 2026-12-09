@@ -3167,3 +3167,7 @@ fn codec_status_serialization_has_only_the_three_valid_choices() {
 }
 #[path = "game_audio_tests.rs"]
 mod game_audio_tests;
+
+#[cfg(target_os = "linux")]
+#[path = "linux_raw_quic_tests.rs"]
+mod linux_raw_quic_tests;
