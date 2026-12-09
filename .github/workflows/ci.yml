@@ -141,6 +141,11 @@ jobs:
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Test Linux vault against a private bus and owned keyring
         run: bash scripts/test-linux-vault.sh 2>&1 | tee .packaging/linux-logs/vault-tests.log
+      - name: Test Linux portal requests against an owned private bus
+        run: |
+          set -euo pipefail
+          mkdir -p .packaging/linux-logs
+          bash scripts/test-linux-portal-request.sh 2>&1 | tee .packaging/linux-logs/portal-request-tests.log
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.
