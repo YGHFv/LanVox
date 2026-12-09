@@ -134,10 +134,7 @@ impl OwnedScreenCast {
     }
     pub async fn stop_and_wait(mut self) -> CleanupOutcome {
         self.cancel();
-        match self.task.take().expect("owned cleanup task").await {
-            Ok(outcome) => outcome,
-            Err(_) => CleanupOutcome::default(),
-        }
+        (self.task.take().expect("owned cleanup task").await).unwrap_or_default()
     }
 }
 impl Drop for OwnedScreenCast {
