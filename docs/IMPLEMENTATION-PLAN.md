@@ -14,9 +14,13 @@
 
 发布配置检查、Android 准备脚本 **7 项**、全部 PowerShell parser、actionlint 与 `git diff --check` 通过。初次只读预检遇到 `Split-Path -LiteralPath -Parent` 参数集冲突，已改用 `IO.Path.GetDirectoryName` 后复验通过；此为本切片实现时的失败，不覆盖阶段23原清理失败记录。没有修改 Rust/前端生产代码或依赖锁文件，未重跑媒体构建和设备测试，未操作手机、签名或系统网络。源码/补丁/校验清单及验证摘要本地归档于 `.packaging/archives/20261209-baseline-recovery/`；提交、推送与新 CI 状态单独记录。Linux24A仍是下一源码阶段，真实 Linux runner 门槛尚未完成。
 
-## 执行约束
+## 2026-12-09 阶段24A：Linux 桌面构建基线（进行中）
 
-Stage24A（进行中）：新增Ubuntu22.04 x64独立CI，串行执行两Rust工作区test/strict Clippy、legacy与可选AEC、前端Linux能力回归、软件H.264/Opus原生依赖及`.deb`检查，保存包control/ELF/依赖/desktop/icon/SHA证据。打包使用锁文件、单target、jobs=2，Secret Service和portal不在此切片。前端禁用Linux发送与凭据记忆并保留观看；已报告不支持凭据库时登录不再尝试写入。本机相关Playwright **62项通过**（首次Linux新用例发现无效写入，修复后通过），含TypeScript/Vite生产构建；真实Ubuntu结果尚待执行，Windows结果不替代Linux。`f996a6d`精确CI [48321124541](https://github.com/YGHFv/LanVox/actions/runs/48321124541) 三job全部成功，收据已归档，不继承给本阶段。
+Stage24A（进行中）：新增Ubuntu22.04 x64独立CI，串行执行两Rust工作区test/strict Clippy、legacy与可选AEC、前端Linux能力回归、软件H.264/Opus原生依赖及`.deb`检查，保存包control/ELF/依赖/desktop/icon/SHA证据。打包使用锁文件、单target、jobs=2，Secret Service和portal不在此切片。前端禁用Linux发送与凭据记忆并保留观看；已报告不支持凭据库时登录不再尝试写入。本机全量Playwright **172项通过**（相关62项包含其中，不重复累计）（首次Linux新用例发现无效写入，修复后通过），含TypeScript/Vite生产构建；真实Ubuntu结果尚待执行，Windows结果不替代Linux。`f996a6d`精确CI [48321124541](https://github.com/YGHFv/LanVox/actions/runs/48321124541) 三job全部成功，收据已归档，不继承给本阶段。
+
+首轮源码 99813fb 的 CI 48326296755：Linux界面/格式检查通过，根workspace编译因 google/protobuf/timestamp.proto 缺失失败；Android与Docker成功，Windows被后续提交自动取消。修复提交 2efaa3f 增加 libprotobuf-dev 和标准导入预检，并隔离Release artifact收集；对应CI 48327897629进行中。保留首轮失败日志，不借用其它job成功作为Linux门槛。
+
+## 执行约束
 
 - 仅在 `E:\MTool\Work\LanVox` 内修改项目；不删除、移动或重新初始化工作区根目录，不改外部项目、系统网络、防火墙或签名材料。
 - 最多三个子代理，主线程分配互不重叠的文件、集中审查与验证。重型构建串行，Cargo 最多两个编译作业；低于 4 GiB 可用内存暂停新增重型构建。手机默认仅做只读诊断，不安装、不改系统设置。

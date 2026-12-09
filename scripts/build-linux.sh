@@ -86,6 +86,10 @@ for module in webkit2gtk-4.1 gtk+-3.0 alsa openssl ayatana-appindicator3-0.1 lib
   pkg-config --exists "$module" || die "Missing native development package: $module"
 done
 [[ -r /usr/include/google/protobuf/timestamp.proto ]] || die 'Install libprotobuf-dev for the standard protobuf imports.'
+protoc_version=$(protoc --version | awk '{print $2}')
+[[ "$protoc_version" =~ ^([0-9]+)\.([0-9]+) ]] || die 'Cannot determine protoc version.'
+(( BASH_REMATCH[1] > 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] >= 15) )) ||
+  die 'Use protoc 3.15 or newer for proto3 optional fields (CI uses 29.3).'
 node scripts/check-release.mjs
 printf 'Host: Ubuntu %s / %s\n' "$VERSION_ID" "$(uname -m)"
 rustc --version

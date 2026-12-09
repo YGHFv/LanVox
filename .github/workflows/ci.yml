@@ -65,12 +65,17 @@ jobs:
             cmake ninja-build nasm protobuf-compiler libprotobuf-dev patchelf xdg-utils \
             binutils xvfb xauth dbus-x11
           test -f /usr/include/google/protobuf/timestamp.proto
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '29.3'
+          repo-token: ${{ github.token }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> .packaging/build-target
             apps/desktop/src-tauri -> ../../../.packaging/build-target
           key: linux-desktop-22-04
+          cache-on-failure: true
       - name: Record Linux baseline and check build resources
         run: |
           set -euo pipefail
