@@ -4,6 +4,16 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
+## 2026-12-09 路线图顺序0：设备基线与恢复维护
+
+新增 [DEVICE-ACCEPTANCE.md](DEVICE-ACCEPTANCE.md)，固定 Windows↔Windows、Windows↔Android 及 Android 发送方向的 D01–D12 用例、来源校验、授权/停止/重入/旋转/后台/切网/伴音/反复启停/长期测量步骤和逐次记录模板。所有设备项目仍待验收；性能环节缺少计时或拷贝计数时明确记未测，不填入推算的优化收益。核对本地归档中 `a4e6541` 的精确 CI 48288673126 三 job 成功收据，以及远端 main 的文档基线 `cb71e93`；这些均为历史版本证据，不计为本切片的新 CI。
+
+修复恢复记录指出的 `scripts/clean-build-cache.ps1` 问题：原路径遍历使用 `FileInfo.Parent`，遇到 Gradle wrapper 文件会失败，且此前 Cargo 清理已经执行。现共用文件/目录路径校验，检查到卷根、工作区内边界和 reparse point（包括末端尚不存在的路径），并在首次清理前预检完整路径计划。新增 `-CheckOnly`，不启动 Cargo/Go/Gradle、不删除产物；实际清理仍遵守运行进程和工作区边界约束。
+
+本机 PowerShell 7 隔离回归 **15 项通过**，覆盖文件/目录/缺失路径、根目录与相邻目录越界、junction、junction 下缺失末端、含真实 wrapper 文件的完整预检，以及默认清理模式在 wrapper 缺失时提前失败并保留 Cargo/前端 sentinel。实际工作区 `-CheckOnly` 通过；另对当前生成工程真实 `gradlew.bat` 直接调用共用校验成功，没有运行 wrapper 或实际缓存清理。新增回归接入 Windows CI。
+
+发布配置检查、Android 准备脚本 **7 项**、全部 PowerShell parser、actionlint 与 `git diff --check` 通过。初次只读预检遇到 `Split-Path -LiteralPath -Parent` 参数集冲突，已改用 `IO.Path.GetDirectoryName` 后复验通过；此为本切片实现时的失败，不覆盖阶段23原清理失败记录。没有修改 Rust/前端生产代码或依赖锁文件，未重跑媒体构建和设备测试，未操作手机、签名或系统网络。源码/补丁/校验清单及验证摘要本地归档于 `.packaging/archives/20261209-baseline-recovery/`；提交、推送与新 CI 状态单独记录。Linux24A仍是下一源码阶段，真实 Linux runner 门槛尚未完成。
+
 ## 执行约束
 
 - 仅在 `E:\MTool\Work\LanVox` 内修改项目；不删除、移动或重新初始化工作区根目录，不改外部项目、系统网络、防火墙或签名材料。

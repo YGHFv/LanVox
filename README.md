@@ -6,6 +6,8 @@
 
 最新功能进度、客户端缺口、后续实施顺序与优化方案见：[docs/PROJECT-ROADMAP.md](docs/PROJECT-ROADMAP.md)。历史阶段验证证据保留在实施台账。
 
+当前版本 Windows/Android 设备验收步骤、性能测量口径和记录模板见：[docs/DEVICE-ACCEPTANCE.md](docs/DEVICE-ACCEPTANCE.md)。所有真机项目仍待执行。
+
 桌面窗口自适应、配置记忆与共享观看优化及 GitHub 参考见：[docs/DESKTOP-EXPERIENCE.md](docs/DESKTOP-EXPERIENCE.md)。
 
 Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[docs/RELEASING.md](docs/RELEASING.md)。Android 包名为 `com.ygvlive.lanvox`。
