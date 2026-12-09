@@ -294,7 +294,7 @@ IPv4/IPv6 本机双 engine 音视频门槛已通过。协议、配置、超时�
 
 ## 十、 分阶段落地路线图
 
-下表为产品目标；阶段 5 packet relay 不等于 Phase 3 中 codec SFU、simulcast 或自动拓扑完成。当前执行证据与未验收项统一见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。
+下表为原始产品目标，周次不作为当前交付承诺；阶段 5 packet relay 不等于 Phase 3 中 codec SFU、simulcast 或自动拓扑完成。当前重新拟定的功能顺序与优化方案见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)，执行证据与未验收项见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。
 
 | 阶段 | 周期 | 核心交付 | 验收标准（DoD） |
 |---|---|---|---|

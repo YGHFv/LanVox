@@ -4,6 +4,8 @@
 
 完整技术架构与落地执行方案见：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+最新功能进度、客户端缺口、后续实施顺序与优化方案见：[docs/PROJECT-ROADMAP.md](docs/PROJECT-ROADMAP.md)。历史阶段验证证据保留在实施台账。
+
 桌面窗口自适应、配置记忆与共享观看优化及 GitHub 参考见：[docs/DESKTOP-EXPERIENCE.md](docs/DESKTOP-EXPERIENCE.md)。
 
 Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[docs/RELEASING.md](docs/RELEASING.md)。Android 包名为 `com.ygvlive.lanvox`。

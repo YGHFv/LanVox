@@ -2,6 +2,8 @@
 
 更新日期：2026-12-09。此台账用于分段实施和恢复，不把设计目标、编译通过或单机测试写成双真机验收完成。
 
+当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
+
 ## 执行约束
 
 - 仅在 `E:\MTool\Work\LanVox` 内修改项目；不删除、移动或重新初始化工作区根目录，不改外部项目、系统网络、防火墙或签名材料。
@@ -511,3 +513,7 @@ Stage22A源码4a98fe5a5f908e31e2d904237257e0dfc95fc809精确CI48186228708三个�
 源码路径是 CPU RGBA 和软件编码，不是 HDR、GPU 零拷贝或硬件媒体。系统授权取消、旋转/分屏、受保护内容、OEM 后台和电池策略、真实跨设备 QUIC/帧率/长期资源仍待真机验收；编译、合成帧、IPC mock 和回环不能替代设备证据。该阶段源代码、测试、清单和必要日志归档于本地 `.packaging/archives/20261209-stage23-android-screen-share/`，只提交源码和文档。下一阶段按已归档的 `stage24-linux-design.md` 先做 Linux x64 桌面构建基线，再独立实施 Secret Service 与 XDG ScreenCast/PipeWire；DFN3、硬件媒体、SuperNode/SFU、macOS/iOS 和 Android Tailnet helper 仍未完成。
 
 兼容组合最终通过：legacy Audio127/Core136、voice-only Audio139/Core139、game-only Audio135/Core144，各组 Audio 另3 ignored；全特性 Audio174/3 ignored及严格 all-target Clippy通过。日志为 `stage23-{legacy,voice-only,game-only}.log`、`stage23-audio-all.log` 和 `stage23-audio-all-clippy.log`。这些为独立组合结果，不与根workspace重复累计。
+
+阶段23共55个源码、测试、清单与文档以 `a4e6541d3f022dcb6dd14eed012140835b78da09` 普通推送，远端main核对一致，同时推送此前本地阶段22B提交 `3c41064b421bcc81d074684baa4340993bbd46ba`。精确SHA Actions [48288673126](https://github.com/YGHFv/LanVox/actions/runs/48288673126) Windows、Android和Docker三个job全部成功，并产出对应workflow artifacts；没有创建标签或Release。`3c41064`没有独立CI，仅记录后继组合源码通过。最终实际ARM64库的八个JNI GLOBAL DEFAULT导出、所有LOAD段至少16KiB对齐已检查；本地归档保存最终源码zip、完整patch、文件清单、日志、ELF文本与 `push.json` / `ci-final.json`，不把二进制加入Git。
+
+用户要求在推送后重新梳理进度与计划，现新增 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)，按实际模块、平台能力、依赖和验收条件重新排序。Linux24A静态草稿保留本地，尚未作为Linux功能提交；其后Secret Service、portal捕获、Android Tailnet、macOS、弱网反馈、硬件媒体、AV调度和DSP/拓扑分别实施，不把全部路线图标为完成。

@@ -1,0 +1,99 @@
+# 项目现状、后续功能与优化计划
+
+更新日期：2026-12-09。源码基线为 [`a4e6541`](https://github.com/YGHFv/LanVox/commit/a4e6541d3f022dcb6dd14eed012140835b78da09)，包含阶段22B软件AEC接线和阶段23 Android屏幕共享。本文件替代旧文档中尚未执行的排期顺序；历史命令、失败、验收边界继续保存在 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)，架构目标保存在 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 当前交付判断
+
+项目已具备 Windows/Android 主路径的源码闭环和自动构建基础，距离全部客户端及性能目标完成仍有明显缺口。优先把现有两端做成可重复验收的产品，再补齐 Linux/macOS，随后扩展硬件媒体和多人拓扑。不用测试数量估算产品完成百分比。
+
+| 模块 | 当前实际实现 | 尚缺的交付证据或功能 |
+| --- | --- | --- |
+| 房间与服务端 | 账户登录、常驻房间、成员邀请/移除、公告、辅助节点管理、管理页面、header鉴权事件流、状态持久化 | 真实部署恢复、并发/长时间容量、备份恢复与升级演练；设备公钥账户绑定等架构目标未完成 |
+| 组网与传输 | EasyTier用户态组网；认证成员同步；客户端间pinned QUIC；Docker LVSF v2认证packet relay及有限双栈候选回退 | 跨运营商/网络切换矩阵；Confirm后的地址迁移；认证不等于始终可达 |
+| Tailscale | 桌面tsnet helper及有界UDP bridge | 真实Tailnet/DERP/ACL验收；Android原生helper尚未集成 |
+| 语音 | RNNoise、Opus/IMA兼容协商、PLC、协商式Opus in-band FEC、有界混音、音量/mute/deafen、Windows全局PTT | 实际设备听感/延迟/路由；原生DTX、接收端损失驱动的FEC自适应尚未实现 |
+| 共享伴音 | Windows进程树loopback、独立stereo GameAudio及显式授权、Android接收codec链接 | Windows↔Android实际播放、exclude范围、设备切换与统一音画调度 |
+| Windows屏幕 | 严格窗口WGC CPU读回；显示器DXGI/GDI；软件H.264；GDI独立观看、JPEG/Canvas观看 | 真实窗口/DPI/HDR/多屏矩阵；NVENC/AMF/QSV、硬解和D3D渲染尚未实现 |
+| Android屏幕 | MediaProjection、投影前台服务、ImageReader/JNI/RGBA、软件H.264/QUIC、独立共享UI、精确撤权与清理 | 系统picker、旋转/分屏/锁屏/OEM、物理双端画面及功耗；本地合成输入不代表手机采集已验 |
+| 客户端体验 | 配置记忆/导入导出、独立观看/全屏/置顶、窄屏布局、Windows只读HUD、Windows/Android系统凭据库 | 完整设备交互矩阵、Linux/macOS平台能力；HTTP bearer仍由JS内存持有 |
+| 软件AEC | 可选SpeexDSP真实C后端、最终输出参考环、重采样及处理worker；固定fixture已验证 | 默认特性关闭；真实设备为Unaligned并旁路，尚无设备延迟/漂移配对资格 |
+| DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
+| 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
+| 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
+| 其他平台 | 共享Rust/Tauri/React基础存在 | Linux无桌面CI/portal/keyring；macOS无完整CI/ScreenCaptureKit/Keychain；iOS尚无完整客户端 |
+
+阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
+
+上述基线已普通推送，精确SHA的 [CI 48288673126](https://github.com/YGHFv/LanVox/actions/runs/48288673126) **全部成功**：Windows质量检查与安装包、签名Android ARM64 APK/AAB、Docker smoke及对应artifacts均完成。该结果属于`a4e6541`，包含前一提交`3c41064`；`3c41064`没有单独CI，不为其补造独立运行结果。此后的路线图文档变更不等同新的功能构建验收。
+
+## 优先级与实施顺序
+
+P0表示当前交付必须先收口；P1表示下一批产品功能；P2表示依赖基础能力或测量后的扩展。以下是实施队列，不是承诺所有平台在同一日期完成。每个切片独立审查、验证、归档、普通源码推送。
+
+| 顺序 | 优先级 / 交付 | 实施边界与依赖 | 完成门槛 |
+| --- | --- | --- | --- |
+| 0 | P0 当前SHA与设备基线 | 核对Windows/Android/Docker CI和artifacts；整理Windows↔Android、Windows↔Windows可复用验收步骤；未获设备操作授权时继续源码工作 | 精确SHA各job结果；实际设备、系统版本、网络和失败现象独立记录，测试或构建成功不填写真机通过 |
+| 1 | P1 阶段24A Linux构建基线 | Ubuntu22.04 x64、GTK/WebKitGTK4.1/ALSA依赖、锁文件、Tauri测试/lint、`.deb`打包及平台缺失能力提示；不同时引入portal/keyring | 真实Linux runner测试/lint/打包通过，核对ELF/依赖/desktop/icon/SHA；隔离桌面启动与设备测试另列 |
+| 2 | P1 阶段24B Linux凭据 | 固定Secret Service槽，沿用串行写删和会话代门禁；缺失/锁定服务时使用内存会话 | 隔离D-Bus/keyring实际读写替换删除；取消写后删除顺序、损坏/重复记录/锁定回归；不访问用户现有凭据 |
+| 3 | P1 阶段24C Linux屏幕发送 | 显式portal授权、保留Session/Request/OwnedFd、单PipeWire owner、CPU像素→现有H.264/QUIC；先支持明确的raw格式 | 原始operation/epoch、resize/撤权/实际join；真实codec/双端QUIC像素测试；Wayland/X11 portal分别实测 |
+| 4 | P1 阶段25 Android Tailnet | 先比较受支持的Go库/JNI方案；独立进程/内嵌运行时所有权、私有认证IPC、前后台清理；保留EasyTier/Docker可用路径 | ARM64实际编译链接/打包；原操作停机及旧回调隔离；真实授权、Tailnet/DERP/ACL和切网验收 |
+| 5 | P1 阶段26 macOS客户端 | 先macOS ARM64真实CI/测试/未签名测试包，再Keychain、TCC、ScreenCaptureKit和音频生命周期；签名公证单列 | 对应OS实际编译/包检查；用户授权采集→codec/QUIC→停止；钥匙串隔离测试；签名材料缺失不能阻止无签名源码门槛 |
+| 6 | P1 质量反馈与弱网闭环 | 在已认证控制链路新增有界接收报告，区分语音/视频、连接/流代；在现有压力控制上渐进接入，不直接命名GCC | 丢包/乱序/限速/反馈迟到或缺失下仍优先语音；码率下降与恢复有量化证据；旧端兼容且资源有界 |
+| 7 | P1 Windows媒体效率 | 分为原生接收呈现、硬解、单一硬编后端三个切片；先测CPU/拷贝/IPC成本再选择首个后端，不同时做三家GPU | 实际编码输出与解码像素、色彩/resize/设备丢失/停止门禁；与同分辨率软件基线对比；不可用时正确回退 |
+| 8 | P2 音画调度 | 基于反馈和实际输出观察建立发送时钟映射/漂移估计；接收端有界调度、晚帧丢弃、重新锚定 | 长时间音画偏差与队列延迟可测；不能直接相减两台设备未校准时钟；没有伴音时不引入多余等待 |
+| 9 | P2 音频增强 | AEC设备配对资格、DFN3真实推理、DTX/FEC自适应分别交付；不合为一次DSP替换 | AEC参考对齐/失配立即旁路；DFN3模型与三图真实执行/质量/CPU/延迟；DTX与序号、talkspurt、FEC历史兼容 |
+| 10 | P2 多人媒体拓扑 | 先冻结转发信任模型和独立身份需求，再做单路包转发；之后SuperNode或服务端选路、自动切流、simulcast逐个实现 | 真实1推多收、节点退出/替换/拥塞/旧代门禁；带宽实测证明收益；自动切流不重复播放或恢复旧授权 |
+| 11 | P2 账户与运维 | 原生HTTP凭据所有权、备份恢复/状态升级、管理可观测性、独立设备身份与应用层媒体E2EE分别设计 | JS不再持有bearer的真实调用链；取消/退出/重定向/错误体有界；恢复演练、协议兼容和密钥轮换证明 |
+| 12 | P2 iOS及可选TUN/WFP | iOS依赖macOS/Xcode与平台授权；TUN/WFP依赖明确的游戏端口与撤销规则，保持默认用户态路径 | 真机及对应OS API证据；TUN安装/系统网络修改须独立授权，退出完整撤销；不能通过枚举占位声称支持 |
+
+设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A已有本地CI、打包脚本和文档草稿，只有静态检查；尚未进入生产源码，也没有真实Linux成功结果。
+
+## 下一批三个实施单元
+
+### 单元A：交付闭环与Linux24A
+
+1. 保存阶段23提交/远端SHA、精确CI结果、源码补丁/哈希及成功和失败日志；清理可重建缓存。
+2. 审查现有Linux草稿，加入独立CI job和`build-linux.sh`，冻结Ubuntu22.04 x64与`.deb`范围。文件范围优先为`.github/workflows/ci.yml`、新脚本和`docs/LINUX.md`；Rust修改只针对真实Linux编译失败。
+3. 在真实runner跑两套workspace门槛、生产包校验；不把Docker服务端Linux通过记录当桌面成功。能力UI明确无portal、无keyring、无Windows全局PTT/HUD。
+4. 固定Windows/Android回归清单：显式启动、拒绝/取消、应用/通知停止、离房重入、旋转resize、旧回调、网络中断；手机执行仍遵守现有只读边界。
+
+### 单元B：Linux24B/24C完成用户路径
+
+先凭据槽，再portal捕获，避免一次加入两套D-Bus生命周期。portal Session必须由原始操作保留到实际关闭；PipeWire借用buffer在回调内校验并复制，绝不把借用指针送到编码线程。复用已有core绑定、发送fence与codec，抽取通用RGBA入口需单独回归Android，不能直接改名复用Android专用模块。
+
+### 单元C：现有两端的性能和弱网优化
+
+先获得同一固定场景的CPU、内存、码率、队列、丢帧与呈现数据，再决定优先优化JPEG IPC、CPU转换还是编码。接收报告与控制政策分开交付；保留旧端协商、反馈缺失的保守行为、单调时钟与流代隔离。此单元可在Linux实机验收等待期间独立推进，不并行运行本地重型构建。
+
+## 优化方案与测量方法
+
+| 方向 | 具体改动候选 | 测量与退出条件 |
+| --- | --- | --- |
+| 视频CPU/内存 | 复用尺寸受检的RGBA/YUV缓冲，减少格式转换与JPEG/base64往返；先实现原生观看再验证硬解；保留latest-frame有界队列 | 固定720p30及1080p60合成/真实场景分别记录采集、转换、编码、IPC、解码、呈现p50/p95与CPU/RSS；必须有像素证据，不能仅看帧计数 |
+| 语音优先与弱网 | 分离媒体类型统计；限制视频提交/重传的年龄与队列；报告按连接/流代授权并限频；反馈未知时不激进恢复 | 0/3/8%丢包、20ms抖动、50ms RTT及2Mbps突降的受控adapter实验；不修改宿主防火墙/网络；记录语音间断、有效视频帧与恢复时间 |
+| Android资源 | 统计实际图像copy/encode耗时与丢弃；保留maxImages=2、单ticket和owner串行；仅在真实数据支持时调整15/30fps默认或引入MediaCodec | 竖横屏、resize、后台和锁屏的设备CPU/电量/温度/内存；启动服务不是首帧成功，编码成功不是远端显示 |
+| 生命周期与恢复 | 精确撤权、终止原因、owner join/清理事实统一契约；只抽取已稳定的共同政策；设备切换采用prepare→替换→退休原资源 | 每次修复补有意义的交错回归；100次启停合成循环和退出端口释放；4小时设备运行另行验收，不能用循环次数替代 |
+| AEC/DFN3 | AEC只有配对参考有效才提交处理结果；DFN3在worker内推理、固定模型校验、状态随授权代重置；保留RNNoise和旧扩展器 | 固定混合语音/噪声/双讲fixture、盲听与实时预算；记录算法/队列/设备延迟各自来源；当前stereo AEC离线门槛余量仅约0.058dB，先扩充信号矩阵再提升默认能力 |
+| 可观测性 | 区分采集、首帧、IDR发布、认证连接、远端解码和实际呈现；诊断仅导出允许字段、schema与相对时间 | 无token/房票/用户内容；旧DTO/未知后端不崩溃；p95必须说明样本数、设备和测量窗口 |
+| 构建与发布效率 | 两Rust workspace共用target；关闭本地增量/debug，阶段缓存清理；影响范围内验证后再做必要全量 | 本地Cargo jobs≤2、可用RAM≥4GiB/磁盘≥20GiB；归档源码/日志而非target；CI包只作artifact，不自动发Release |
+
+架构原有“<50ms屏幕、<80ms语音、4小时内存增长<20MB、音画漂移<30ms、1推6看”继续作为目标，尚无完整设备证据。各优化先提交基线与测量方法，再报告改善幅度；达不到目标时记录结果及瓶颈，不移动阈值掩盖问题。
+
+## 参考项目与采用边界
+
+以下为已核对的GitHub参考，使用固定提交审查API、生命周期或设计；不会整体搬入外部仓库或据其功能宣称LanVox已实现。
+
+| 参考 | 固定版本 | 用途 / 必须审查的边界 |
+| --- | --- | --- |
+| [Tauri官方文档](https://github.com/tauri-apps/tauri-docs/tree/8c73094ea62c9075448905e672101bf50eae13ca) | `8c73094e` | Linux原生依赖、旧glibc打包基线；编译和运行资格分开 |
+| [ashpd](https://github.com/bilelmoussaoui/ashpd/tree/a9b715eb09d7381fa94efbc9de0e24a76526ed02) / [portal协议](https://github.com/flatpak/xdg-desktop-portal/tree/68809391ea1b66937d932661449a9019ac2fb575) | `a9b715eb` / `68809391` | ScreenCast授权、Session关闭、PipeWire fd；示例返回fd/stream不代表已保留完整生产owner |
+| [Secret Service Rust](https://github.com/open-source-cooperative/secret-service-rs/tree/f308f62e8507fc905dc94a845b6b338520c19c93) | `f308f62e` | Linux系统凭据；核对锁定/提示/超时及取消后的串行写删语义 |
+| [Moonlight Qt](https://github.com/moonlight-stream/moonlight-qt/tree/cd84021db2e90466214fe25859ccdaca91dafc58) | `cd84021d` | 候选参考：原生呈现、解码器选择和会话恢复；进入媒体阶段前逐文件/license审查，当前仅固定参考版本 |
+| [OBS Studio](https://github.com/obsproject/obs-studio/tree/d6101e1a8a38447f10eddc434c30f347ea827452) | `d6101e1a` | 候选参考：捕获、色彩与编码后端分离；当前未移植代码，不能照搬其依赖与许可 |
+| [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet/tree/978576aa8400552a4ce9730838c635aa30db5e61) | `v0.5.6 / 978576aa` | 真实libDF/DfTract三图和STFT状态；标准模型SHA256 `c94d91f70911001c946e0fabb4aa9adc37045f45a03b56008cb0c8244cb63616`已本地审计，未推理。权重许可澄清见上游`7b14b895`；30ms算法延迟须进入产品预算 |
+
+## 每个阶段的提交条件
+
+完成一条可使用的功能路径，再验证实现和异常路径；保持源码、自动门槛、目标OS构建、设备验收四种事实独立。最多三个子代理只按明确文件边界实施，主控审查与串行验证。需要设备/签名/系统网络的步骤单独标明依赖，不用超时伪造清理确认，不改根目录或外部项目。
+
+提交前明确列举文件、审查暂存内容、核对依赖/锁文件与许可证；源码/完整补丁/校验清单/必要日志只在本地归档，二进制、截图、配置和密钥不进Git。普通push后核对远端SHA及对应CI；未通过只记录失败和修复，不借用旧SHA成功。已完成阶段不因下轮源码变化自动继承全部验收。
