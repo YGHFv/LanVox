@@ -546,6 +546,12 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 
 `c2baa37` 将该自动语音 fixture 的逻辑 19443/19444 映射到每次绑定的新临时 loopback 端口，精确清理路由并拒绝退休物理来源；新增确定性验证未绑定目的丢包、旧源丢弃及旧 Drop 不删除新路由。原自动发现/认证、双向 PCM、H.264、恢复、停止及 12 秒连接门槛保持。日志只证明 closed/timeout，尚不能唯一认定旧端口复用是本轮根因，真实 CI 结果另记。没有为绕过失败跳过用例或增大超时。
 
+`c2baa37` 的 [CI 48346500987](https://github.com/YGHFv/LanVox/actions/runs/48346500987) 最终 Windows、Android、Docker 成功；Linux 根 workspace 测试与严格 lint、legacy 和可选 AEC 通过，但 Tauri **109 passed / 1 failed / 2 ignored**。失败为 Android 屏幕共享真实 QUIC 回环用例的首次语音连接等待，尚未进入投影、resize 或离房重入；Alice 日志只有一次语音启动与 `QUIC error: closed`。Tauri lint、私有 keyring 和 `.deb` 未执行，阶段24B仍未通过真实凭据库门槛。首次新版成员确认会触发媒体重建，但 `closed` 也可能由 Quinn 的底层发送 I/O 失败引起；当前证据不足以断定是哪条路径，不能把之前的端口隔离当作已确认根因修复。
+
+后续补充 connect 的四阶段、显式关闭标记、首次 I/O 失败阶段/类别/errno，以及 Tauri fixture 双方有限日志与媒体绑定计数；不增加地址、载荷或后端错误正文，未改变重试策略。新增核心回归暂存真实首次 v2 Response，保留 legacy/State/Challenge，先建立双方第一代语音再释放确认，持旧 connector 验证第二次绑定、真实重连、旧 connector 退休、双向 PCM 和离房释放。默认和 legacy 定向各 **1 passed**（2.22/2.25秒），传输层全量 **33 passed**，Tauri 原失败用例本机定向 **1 passed**（2.55秒），core/transport all-targets 严格 Clippy通过。日志为 `stage24b-{first-confirm-core,first-confirm-core-legacy,transport-diagnostics-tests,tauri-quic-diagnostics-final,core-transport-diagnostics-clippy}.log`；这些结果不能替代后续 Linux 精确 SHA 验证。原 12 秒门槛和即时语音启动路径保持。
+
+私有 keyring fixture 另补 PID/starttime/直属子进程身份、pidfd 定向终止及 exec 等待；清理未确认时保留 fixture 并返回失败。脚本语法和八项模拟身份分支通过；新增 Linux 原生身份解析测试与真实 provider 读写仍须 Linux gate 执行。没有访问用户 bus 或操作用户凭据。
+
 独立提交 `f1de4ea` 新增可选 Linux CPU/RSS 进程树采样器、18 项合成 fixture 回归和 CI 入口，使用方法见 [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.md)。本机合成测试、帮助入口、diff/actionlint 通过，没有真实采样。工具保守处理 PID 复用、祖先链、读取间隙与扫描时间；100% CPU 为一个逻辑核，RSS 汇总重复计算共享页。最长单轮 1 小时，不满足连续 4 小时验收；拷贝、IPC、编码、队列和实际性能仍未测。
 
 ## 2026-12-10 阶段24C1：原始像素入口（本机门槛通过，原生集成待实施）

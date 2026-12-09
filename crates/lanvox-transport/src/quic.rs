@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -58,6 +58,7 @@ fn quic_error(error: impl std::fmt::Display) -> TransportError {
 pub struct QuicMediaEndpoint {
     endpoint: quinn::Endpoint,
     io: Arc<DatagramIo>,
+    explicit_close: AtomicBool,
 }
 
 impl QuicMediaEndpoint {
@@ -93,7 +94,11 @@ impl QuicMediaEndpoint {
             Arc::new(quinn::TokioRuntime),
         )?;
         endpoint.set_default_client_config(client);
-        Ok(Self { endpoint, io })
+        Ok(Self {
+            endpoint,
+            io,
+            explicit_close: AtomicBool::new(false),
+        })
     }
 
     /// Direct Docker/LAN UDP uses exactly the same abstract socket and QUIC code.
@@ -118,13 +123,18 @@ impl QuicMediaEndpoint {
             let connection = self
                 .endpoint
                 .connect(remote, tls::SERVER_NAME)
-                .map_err(quic_error)?
+                .map_err(|error| self.connect_error("connect_create", error))?
                 .await
-                .map_err(quic_error)?;
-            let (mut send, recv) = connection.open_bi().await.map_err(quic_error)?;
+                .map_err(|error| self.connect_error("handshake", error))?;
+            let (mut send, recv) = connection
+                .open_bi()
+                .await
+                .map_err(|error| self.connect_error("open_control", error))?;
             // Opening alone is lazy in Quinn; write a preface so accept_bi wakes
             // without requiring the application to send Hello concurrently.
-            send.write_all(CONTROL_PREFACE).await.map_err(quic_error)?;
+            send.write_all(CONTROL_PREFACE)
+                .await
+                .map_err(|error| self.connect_error("write_preface", error))?;
             Ok(QuicPeerSession::start(connection, send, recv))
         })
         .await
@@ -151,7 +161,20 @@ impl QuicMediaEndpoint {
     }
 
     pub fn close(&self) {
+        self.explicit_close.store(true, Ordering::Release);
         self.endpoint.close(0u32.into(), b"endpoint closed");
+    }
+
+    fn connect_error(&self, stage: &'static str, error: impl std::fmt::Display) -> TransportError {
+        let io = self.io.snapshot();
+        let first_failure = io
+            .first_failure
+            .map(|failure| (failure.stage, failure.kind, failure.raw_os_error));
+        TransportError::Quic(format!(
+            "{stage}: {error}; explicit_close={}; io_closed={}; first_io_failure={first_failure:?}",
+            self.explicit_close.load(Ordering::Acquire),
+            io.closed,
+        ))
     }
     pub async fn wait_idle(&self) {
         self.endpoint.wait_idle().await;
@@ -906,6 +929,74 @@ mod tests {
         media::MEDIA_PROTO_VERSION, MediaFlags, MediaPacketType, NetworkMode, RoomTicket,
     };
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn connect_diagnostics_distinguish_fatal_send_from_explicit_close() {
+        struct SendDeniedSocket;
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for SendDeniedSocket {
+            fn local_addr(&self) -> Result<SocketAddr, lanvox_net::NetError> {
+                Ok("127.0.0.1:12345".parse().unwrap())
+            }
+            async fn send_to(
+                &self,
+                _: &[u8],
+                _: SocketAddr,
+            ) -> Result<usize, lanvox_net::NetError> {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            }
+            async fn recv_from(
+                &self,
+                _: &mut [u8],
+            ) -> Result<(usize, SocketAddr), lanvox_net::NetError> {
+                std::future::pending().await
+            }
+        }
+        let identity = QuicIdentity::generate().unwrap();
+        let peer = QuicIdentity::generate().unwrap();
+        let endpoint = QuicMediaEndpoint::from_socket(
+            Arc::new(SendDeniedSocket),
+            &identity,
+            vec![peer.fingerprint()],
+        )
+        .unwrap();
+        let result = timeout(
+            Duration::from_secs(2),
+            endpoint.connect("127.0.0.1:12346".parse().unwrap()),
+        )
+        .await
+        .expect("fatal send wakes Quinn handshake");
+        let error = match result {
+            Err(TransportError::Quic(error)) => error,
+            _ => panic!("expected a diagnosed QUIC handshake failure"),
+        };
+        assert!(error.starts_with("handshake:"), "{error}");
+        assert!(error.contains("explicit_close=false"), "{error}");
+        assert!(error.contains("SendBackend"), "{error}");
+        assert!(error.contains("PermissionDenied"), "{error}");
+        assert!(
+            !error.contains("12346"),
+            "diagnostics do not add remote addresses"
+        );
+        endpoint.shutdown_io().await;
+
+        let endpoint = QuicMediaEndpoint::from_socket(
+            Arc::new(SendDeniedSocket),
+            &identity,
+            vec![peer.fingerprint()],
+        )
+        .unwrap();
+        endpoint.close_io();
+        let error = match endpoint.connect("127.0.0.1:12346".parse().unwrap()).await {
+            Err(TransportError::Quic(error)) => error,
+            _ => panic!("expected an explicitly closed endpoint to reject connect"),
+        };
+        assert!(error.starts_with("connect_create:"), "{error}");
+        assert!(error.contains("explicit_close=true"), "{error}");
+        assert!(error.contains("io_closed=true"), "{error}");
+        assert!(error.contains("first_io_failure=None"), "{error}");
+        endpoint.shutdown_io().await;
+    }
 
     fn header(kind: MediaPacketType, seq: u16) -> MediaPacketHeader {
         MediaPacketHeader {

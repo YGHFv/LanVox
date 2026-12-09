@@ -13,7 +13,7 @@ mod android_screen_share_tests {
     use lanvox_proto::{NetworkMode, RoomTicket};
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, RwLock};
     use std::time::Duration;
 
@@ -66,6 +66,7 @@ mod android_screen_share_tests {
         events: tokio::sync::broadcast::Sender<lanvox_net::PeerTopologyEvent>,
         routes: Routes,
         connected: AtomicBool,
+        media_binds: AtomicUsize,
     }
 
     impl LocalMediaAdapter {
@@ -87,6 +88,7 @@ mod android_screen_share_tests {
                 events: tokio::sync::broadcast::channel(16).0,
                 routes,
                 connected: AtomicBool::new(false),
+                media_binds: AtomicUsize::new(0),
             })
         }
 
@@ -152,6 +154,9 @@ mod android_screen_share_tests {
                 .write()
                 .unwrap()
                 .insert(logical, socket.local_addr()?);
+            if port == 19443 {
+                self.media_binds.fetch_add(1, Ordering::AcqRel);
+            }
             Ok(Arc::new(RoutedSocket {
                 socket,
                 logical,
@@ -181,7 +186,11 @@ mod android_screen_share_tests {
         }
     }
 
-    async fn await_voice_peer(engine: &LanVoxEngine, peer: &str) {
+    async fn await_voice_peer(
+        engine: &LanVoxEngine,
+        peer: &str,
+        participants: [(&LanVoxEngine, &LocalMediaAdapter); 2],
+    ) {
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 if engine
@@ -197,16 +206,28 @@ mod android_screen_share_tests {
         })
         .await
         .unwrap_or_else(|error| {
-            // This fixture uses synthetic identities. Print only its bounded
-            // messages, never the complete snapshot containing a room ticket.
+            // Both sides are needed to distinguish a failed dial from a
+            // blocked peer rebuild. These synthetic fixtures expose only
+            // bounded messages and counters, never a snapshot/room ticket.
+            let diagnostics: Vec<_> = participants
+                .iter()
+                .map(|(engine, adapter)| {
+                    (
+                        &adapter.id,
+                        adapter.media_binds.load(Ordering::Acquire),
+                        engine
+                            .snapshot()
+                            .logs
+                            .iter()
+                            .rev()
+                            .take(24)
+                            .map(|entry| entry.message.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
             panic!(
-                "real authenticated QUIC peer {peer} did not connect: {error}; messages={:?}",
-                engine
-                    .snapshot()
-                    .logs
-                    .iter()
-                    .map(|entry| &entry.message)
-                    .collect::<Vec<_>>()
+                "real authenticated QUIC peer {peer} did not connect: {error}; participants=(id, media_binds, latest_messages) {diagnostics:?}"
             )
         });
     }
@@ -402,8 +423,9 @@ mod android_screen_share_tests {
         })
         .await
         .unwrap();
-        await_voice_peer(&alice, BOB).await;
-        await_voice_peer(&bob, ALICE).await;
+        let participants = [(&*alice, &*alice_net), (&*bob, &*bob_net)];
+        await_voice_peer(&alice, BOB, participants).await;
+        await_voice_peer(&bob, ALICE, participants).await;
 
         let screen = Arc::new(Mutex::new(ScreenShareManager::default()));
         let manager = AndroidScreenShareManager::new(alice.clone(), screen);
@@ -522,7 +544,7 @@ mod android_screen_share_tests {
             })
             .await
             .unwrap();
-        await_voice_peer(&alice, BOB).await;
+        await_voice_peer(&alice, BOB, participants).await;
         let next_context = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(context) = manager.status().context_id {

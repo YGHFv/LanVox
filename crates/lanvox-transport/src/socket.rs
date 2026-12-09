@@ -25,6 +25,29 @@ struct Datagram {
     address: SocketAddr,
 }
 
+/// Diagnostic metadata only: never contains backend error text or addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IoFailureStage {
+    ReceiveBackend,
+    SendBackend,
+    PartialSend,
+    TransmitLayout,
+    ReceiveBuffer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IoFailure {
+    pub(crate) stage: IoFailureStage,
+    pub(crate) kind: io::ErrorKind,
+    pub(crate) raw_os_error: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IoSnapshot {
+    pub(crate) closed: bool,
+    pub(crate) first_failure: Option<IoFailure>,
+}
+
 #[derive(Default)]
 struct Queues {
     closed: bool,
@@ -33,6 +56,7 @@ struct Queues {
     read_waker: Option<Waker>,
     write_waiters: Vec<Weak<WriteWaiter>>,
     error: Option<(io::ErrorKind, String)>,
+    first_failure: Option<IoFailure>,
 }
 
 impl Queues {
@@ -59,8 +83,21 @@ impl Queues {
         });
     }
 
-    fn fail(&mut self, error: io::Error) {
+    fn record_failure(&mut self, stage: IoFailureStage, error: &io::Error) {
+        self.first_failure.get_or_insert(IoFailure {
+            stage,
+            kind: error.kind(),
+            raw_os_error: error.raw_os_error(),
+        });
+    }
+
+    fn fail(&mut self, stage: IoFailureStage, error: io::Error) {
+        self.record_failure(stage, &error);
         self.error = Some((error.kind(), error.to_string()));
+        self.wake_all();
+    }
+
+    fn wake_all(&mut self) {
         if let Some(waker) = self.read_waker.take() {
             waker.wake();
         }
@@ -159,7 +196,10 @@ impl DatagramIo {
                                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                                 continue;
                             }
-                            queues.lock().unwrap().fail(error);
+                            queues
+                                .lock()
+                                .unwrap()
+                                .fail(IoFailureStage::ReceiveBackend, error);
                             break;
                         }
                     }
@@ -202,10 +242,10 @@ impl DatagramIo {
                                 }
                             }
                             Ok(_) => {
-                                queues.lock().unwrap().fail(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "partial UDP send",
-                                ));
+                                queues.lock().unwrap().fail(
+                                    IoFailureStage::PartialSend,
+                                    io::Error::new(io::ErrorKind::WriteZero, "partial UDP send"),
+                                );
                                 return;
                             }
                             Err(error) => {
@@ -217,7 +257,10 @@ impl DatagramIo {
                                     tokio::task::yield_now().await;
                                     continue;
                                 }
-                                queues.lock().unwrap().fail(error);
+                                queues
+                                    .lock()
+                                    .unwrap()
+                                    .fail(IoFailureStage::SendBackend, error);
                                 return;
                             }
                         }
@@ -241,7 +284,9 @@ impl DatagramIo {
                 queues.closed = true;
                 queues.outgoing.clear();
                 queues.incoming.clear();
-                queues.fail(io::ErrorKind::NotConnected.into());
+                // Owner shutdown is not an I/O failure and cannot erase the
+                // original diagnostic that caused a Quinn driver to stop.
+                queues.wake_all();
             }
         }
         // Never hold a queue/poller lock while canceling or awaiting workers.
@@ -257,6 +302,14 @@ impl DatagramIo {
             .wait_for(|released| *released)
             .await
             .expect("pump guard publishes release before dropping its sender");
+    }
+
+    pub(crate) fn snapshot(&self) -> IoSnapshot {
+        let queues = self.queues.lock().unwrap();
+        IoSnapshot {
+            closed: queues.closed,
+            first_failure: queues.first_failure,
+        }
     }
 }
 
@@ -282,10 +335,15 @@ impl AsyncUdpSocket for DatagramIo {
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         if transmit.segment_size.is_some() || transmit.contents.len() > UDP_MTU {
-            return Err(io::Error::new(
+            let error = io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "QUIC UDP payload exceeds 1200 bytes or uses GSO",
-            ));
+            );
+            self.queues
+                .lock()
+                .unwrap()
+                .record_failure(IoFailureStage::TransmitLayout, &error);
+            return Err(error);
         }
         let mut queues = self.queues.lock().unwrap();
         queues.check()?;
@@ -312,14 +370,16 @@ impl AsyncUdpSocket for DatagramIo {
             return Poll::Ready(Err(error));
         }
         if bufs.is_empty() || meta.is_empty() {
-            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+            let error = io::ErrorKind::InvalidInput.into();
+            queues.record_failure(IoFailureStage::ReceiveBuffer, &error);
+            return Poll::Ready(Err(error));
         }
         if let Some(packet) = queues.incoming.pop_front() {
             if packet.data.len() > bufs[0].len() {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "short QUIC receive buffer",
-                )));
+                let error =
+                    io::Error::new(io::ErrorKind::InvalidInput, "short QUIC receive buffer");
+                queues.record_failure(IoFailureStage::ReceiveBuffer, &error);
+                return Poll::Ready(Err(error));
             }
             bufs[0][..packet.data.len()].copy_from_slice(&packet.data);
             meta[0] = RecvMeta {
@@ -426,6 +486,111 @@ mod tests {
         }
     }
 
+    #[test]
+    fn first_io_failure_preserves_raw_os_error_and_ignores_later_failures() {
+        let mut queues = Queues::default();
+        let original = io::Error::from_raw_os_error(12345);
+        queues.fail(IoFailureStage::ReceiveBackend, original);
+        queues.fail(
+            IoFailureStage::SendBackend,
+            io::ErrorKind::BrokenPipe.into(),
+        );
+        assert_eq!(
+            queues.first_failure,
+            Some(IoFailure {
+                stage: IoFailureStage::ReceiveBackend,
+                kind: io::Error::from_raw_os_error(12345).kind(),
+                raw_os_error: Some(12345),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_pump_diagnostics_survive_owner_shutdown() {
+        #[derive(Clone, Copy)]
+        enum Fault {
+            Receive,
+            Send,
+            Partial,
+        }
+        struct FaultSocket(Fault);
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for FaultSocket {
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok("127.0.0.1:12345".parse().unwrap())
+            }
+            async fn send_to(&self, buf: &[u8], _: SocketAddr) -> Result<usize, NetError> {
+                match self.0 {
+                    Fault::Send => Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+                    Fault::Partial => Ok(buf.len() - 1),
+                    Fault::Receive => std::future::pending().await,
+                }
+            }
+            async fn recv_from(&self, _: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+                match self.0 {
+                    Fault::Receive => Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+                    _ => std::future::pending().await,
+                }
+            }
+        }
+        for (fault, stage, kind) in [
+            (
+                Fault::Receive,
+                IoFailureStage::ReceiveBackend,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                Fault::Send,
+                IoFailureStage::SendBackend,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                Fault::Partial,
+                IoFailureStage::PartialSend,
+                io::ErrorKind::WriteZero,
+            ),
+        ] {
+            let io = DatagramIo::new(Arc::new(FaultSocket(fault))).unwrap();
+            io.try_send(&Transmit {
+                destination: "127.0.0.1:12346".parse().unwrap(),
+                ecn: None,
+                contents: b"fault injection",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+            let first = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if let Some(failure) = io.snapshot().first_failure {
+                        break failure;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("injected pump failure is recorded");
+            assert_eq!(
+                first,
+                IoFailure {
+                    stage,
+                    kind,
+                    raw_os_error: None
+                }
+            );
+            assert!(!io.snapshot().closed);
+            tokio::time::timeout(std::time::Duration::from_secs(2), io.shutdown())
+                .await
+                .unwrap();
+            assert_eq!(
+                io.snapshot(),
+                IoSnapshot {
+                    closed: true,
+                    first_failure: Some(first)
+                }
+            );
+        }
+    }
+
     #[tokio::test]
     async fn failed_destination_does_not_poison_shared_quic_socket() {
         struct FlakySocket {
@@ -496,6 +661,11 @@ mod tests {
         .unwrap();
         assert_eq!(count, 1);
         assert_eq!(&reply[..meta[0].len], b"reply");
+        assert_eq!(
+            io.snapshot().first_failure,
+            None,
+            "recoverable packet errors are not fatal diagnostics"
+        );
     }
 
     #[tokio::test]
@@ -548,6 +718,10 @@ mod tests {
                 ..transmit
             })
             .is_err());
+        assert_eq!(
+            io.snapshot().first_failure.unwrap().stage,
+            IoFailureStage::TransmitLayout
+        );
         let mut incoming = [0u8; 32];
         target
             .send_to(b"reply", io.local_addr().unwrap())
@@ -620,6 +794,13 @@ mod tests {
             .is_pending());
         io.close();
         io.close();
+        assert_eq!(
+            io.snapshot(),
+            IoSnapshot {
+                closed: true,
+                first_failure: None
+            }
+        );
         assert_eq!(writes.0.load(Ordering::Relaxed), 1);
         assert_eq!(reads.0.load(Ordering::Relaxed), 1);
         assert_eq!(

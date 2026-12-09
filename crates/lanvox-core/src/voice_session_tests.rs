@@ -17,6 +17,7 @@ use lanvox_proto::{NetworkMode, RoomTicket};
 use lanvox_video::{
     FrameCapturer, LanVoxScreenCodec, SyntheticCapturer, VideoEncoder, VideoPacketizer,
 };
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::broadcast;
 
@@ -25,8 +26,81 @@ struct UdpAdapter {
     ip: std::net::Ipv4Addr,
     events: broadcast::Sender<PeerTopologyEvent>,
     binds: AtomicUsize,
+    media_binds: AtomicUsize,
     disconnects: AtomicUsize,
     routes: Option<VoiceTestRoutes>,
+    response_gate: Option<Arc<FirstMemberResponseGate>>,
+}
+
+struct FirstMemberResponseGate {
+    released: tokio::sync::watch::Sender<bool>,
+    held: AtomicUsize,
+    delivered: AtomicUsize,
+}
+
+impl FirstMemberResponseGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            released: tokio::sync::watch::channel(false).0,
+            held: AtomicUsize::new(0),
+            delivered: AtomicUsize::new(0),
+        })
+    }
+}
+
+// Gate only real v2 Response packets at receive. State, Challenge, and legacy
+// announcements continue flowing, so media can start before first confirmation.
+// Keep bytes across recv cancellation; never block a presence send on its own
+// response or depend on dropping a challenge and waiting for a protocol retry.
+struct FirstMemberResponseSocket {
+    inner: Arc<dyn AsyncDatagramSocket>,
+    gate: Arc<FirstMemberResponseGate>,
+    pending: Mutex<VecDeque<(Vec<u8>, SocketAddr)>>,
+}
+
+#[async_trait]
+impl AsyncDatagramSocket for FirstMemberResponseSocket {
+    fn local_addr(&self) -> Result<SocketAddr, NetError> {
+        self.inner.local_addr()
+    }
+
+    async fn send_to(&self, bytes: &[u8], target: SocketAddr) -> Result<usize, NetError> {
+        self.inner.send_to(bytes, target).await
+    }
+
+    async fn recv_from(&self, bytes: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+        let mut released = self.gate.released.subscribe();
+        loop {
+            let is_released = *released.borrow_and_update();
+            if is_released {
+                if let Some((packet, source)) = self.pending.lock().unwrap().pop_front() {
+                    assert!(packet.len() <= bytes.len());
+                    bytes[..packet.len()].copy_from_slice(&packet);
+                    self.gate.delivered.fetch_add(1, Ordering::Relaxed);
+                    return Ok((packet.len(), source));
+                }
+                return self.inner.recv_from(bytes).await;
+            }
+            tokio::select! {
+                result = released.changed() => {
+                    result.expect("fixture owns the durable response release sender");
+                }
+                result = self.inner.recv_from(bytes) => {
+                    let (length, source) = result?;
+                    let response = lanvox_proto::MemberPacket::decode(&bytes[..length])
+                        .is_ok_and(|packet| matches!(packet.message, lanvox_proto::MemberMessage::Response { .. }));
+                    if response {
+                        let mut pending = self.pending.lock().unwrap();
+                        assert!(pending.len() < 16, "bounded fixture response queue");
+                        pending.push_back((bytes[..length].to_vec(), source));
+                        self.gate.held.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        return Ok((length, source));
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Managed room voice requires logical 19443/19444 ports. Give each actual
@@ -108,8 +182,10 @@ impl UdpAdapter {
             ip: std::net::Ipv4Addr::LOCALHOST,
             events: broadcast::channel(16).0,
             binds: AtomicUsize::new(0),
+            media_binds: AtomicUsize::new(0),
             disconnects: AtomicUsize::new(0),
             routes: None,
+            response_gate: None,
         })
     }
 }
@@ -140,10 +216,20 @@ impl NetworkAdapter for UdpAdapter {
         port: u16,
     ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
         self.binds.fetch_add(1, Ordering::Relaxed);
+        if port == 19443 {
+            self.media_binds.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(routes) = &self.routes {
-            return Ok(
-                routed_voice_test_socket(SocketAddr::from((self.ip, port)), routes.clone()).await?,
-            );
+            let socket =
+                routed_voice_test_socket(SocketAddr::from((self.ip, port)), routes.clone()).await?;
+            if let Some(gate) = self.response_gate.as_ref().filter(|_| port == 19444) {
+                return Ok(Arc::new(FirstMemberResponseSocket {
+                    inner: socket,
+                    gate: gate.clone(),
+                    pending: Mutex::new(VecDeque::new()),
+                }));
+            }
+            return Ok(socket);
         }
         Ok(Arc::new(
             StdUdpDatagramSocket::bind(SocketAddr::from((self.ip, port))).await?,
@@ -681,6 +767,147 @@ fn last_mean(levels: &[f32]) -> f32 {
     let mut tail: Vec<f32> = levels[levels.len() - 3..].to_vec();
     tail.sort_by(|a, b| a.total_cmp(b));
     tail[1]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_member_confirmation_rebuilds_running_room_voice_and_retires_held_connectors() {
+    let mut aa = UdpAdapter::new("confirm-alice");
+    let mut ba = UdpAdapter::new("confirm-bob");
+    let routes = VoiceTestRoutes::default();
+    let ag = FirstMemberResponseGate::new();
+    let bg = FirstMemberResponseGate::new();
+    for (adapter, ip, gate) in [
+        (&mut aa, "127.0.0.2", ag.clone()),
+        (&mut ba, "127.0.0.3", bg.clone()),
+    ] {
+        let adapter = Arc::get_mut(adapter).unwrap();
+        adapter.ip = ip.parse().unwrap();
+        adapter.routes = Some(routes.clone());
+        adapter.response_gate = Some(gate);
+    }
+    let a = Arc::new(crate::LanVoxEngine::new(aa.clone(), Default::default()));
+    let b = Arc::new(crate::LanVoxEngine::new(ba.clone(), Default::default()));
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
+        let ticket = RoomTicket::generate(NetworkMode::EasyTier, "first confirmation");
+        let uri = ticket.to_uri().unwrap();
+        a.join_room_uri(&uri, "Confirmed Alice".into()).await.unwrap();
+        b.join_room_uri(&uri, "Confirmed Bob".into()).await.unwrap();
+        for (adapter, peer) in [(&aa, &ba), (&ba, &aa)] {
+            adapter
+                .events
+                .send(PeerTopologyEvent::PeerJoined(lanvox_net::PeerNodeInfo {
+                    peer_id: peer.id.clone(),
+                    virtual_addr: SocketAddr::from((peer.ip, 19443)),
+                    is_direct_p2p: true,
+                    rtt_ms: 1.0,
+                    route_cost: 1,
+                    next_hop_peer_id: None,
+                }))
+                .unwrap();
+        }
+        // Deliberately start media immediately, before v2 confirms either peer.
+        // Only the actual challenge Response is held; legacy authenticated pins
+        // must be enough to create the first real immutable QUIC endpoints.
+        for engine in [&a, &b] {
+            engine.update_audio_state(false, false, NoiseSuppressionMode::Off);
+            engine.set_audio_dsp_options(false, false);
+            engine
+                .start_room_voice(VoiceSessionConfig {
+                    local_port: 19443,
+                    ..config()
+                })
+                .await
+                .unwrap();
+        }
+        let (old_a, old_b) = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let first = aa.media_binds.load(Ordering::Relaxed) == 1
+                    && ba.media_binds.load(Ordering::Relaxed) == 1
+                    && ag.held.load(Ordering::Relaxed) > 0
+                    && bg.held.load(Ordering::Relaxed) > 0;
+                if first {
+                    let ac = a.session.lock().await.as_ref().unwrap().voice.as_ref()
+                        .map(|voice| voice.peer_connector().unwrap());
+                    let bc = b.session.lock().await.as_ref().unwrap().voice.as_ref()
+                        .map(|voice| voice.peer_connector().unwrap());
+                    if let (Some(ac), Some(bc)) = (ac, bc) {
+                        break (ac, bc);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| panic!(
+            "both first media instances must exist with genuine Responses held before challenge expiry: {error}; A={:?}; B={:?}",
+            room_voice_fixture_messages(&a), room_voice_fixture_messages(&b)));
+        assert_eq!(ag.delivered.load(Ordering::Relaxed), 0);
+        assert_eq!(bg.delivered.load(Ordering::Relaxed), 0);
+        assert!(!old_a.stopped.load(Ordering::Acquire));
+        assert!(!old_b.stopped.load(Ordering::Acquire));
+
+        // Release the original authenticated bytes, without re-signing, replay,
+        // sleeps, another config write, or bypassing the production run loop.
+        ag.released.send_replace(true);
+        bg.released.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if aa.media_binds.load(Ordering::Relaxed) == 2
+                    && ba.media_binds.load(Ordering::Relaxed) == 2
+                    && a.voice_codec_status().await.iter().any(|peer| peer.peer_id == ba.id)
+                    && b.voice_codec_status().await.iter().any(|peer| peer.peer_id == aa.id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| panic!(
+            "first confirmation must replace both real QUIC endpoints and reconnect: {error}; media binds A={}, B={}; A={:?}; B={:?}",
+            aa.media_binds.load(Ordering::Relaxed), ba.media_binds.load(Ordering::Relaxed),
+            room_voice_fixture_messages(&a), room_voice_fixture_messages(&b)));
+        assert!(ag.delivered.load(Ordering::Relaxed) > 0);
+        assert!(bg.delivered.load(Ordering::Relaxed) > 0);
+        assert_eq!(a.snapshot().room_state.members[&ba.id].display_name, "Confirmed Bob");
+        assert_eq!(b.snapshot().room_state.members[&aa.id].display_name, "Confirmed Alice");
+        assert!(matches!(old_a.connect_peer(&ba.id, SocketAddr::from((ba.ip, 19443))).await,
+            Err(VoiceSessionError::Stopped)));
+        assert!(matches!(old_b.connect_peer(&aa.id, SocketAddr::from((aa.ip, 19443))).await,
+            Err(VoiceSessionError::Stopped)));
+        // Held old connectors must neither block shutdown's socket release nor
+        // close the replacement when dropped after it is already connected.
+        drop(old_a);
+        drop(old_b);
+        let ac = a.voice_audio_channels().await.unwrap();
+        let bc = b.voice_audio_channels().await.unwrap();
+        assert!(last_mean(&pump(&ac, &bc, 18, 0.2).await) > 0.1);
+        assert!(last_mean(&pump(&bc, &ac, 18, 0.2).await) > 0.1);
+        assert_eq!(aa.media_binds.load(Ordering::Relaxed), 2);
+        assert_eq!(ba.media_binds.load(Ordering::Relaxed), 2);
+        a.leave_room().await.unwrap();
+        b.leave_room().await.unwrap();
+        assert!(!a.audio_telemetry().running && !b.audio_telemetry().running);
+        assert_eq!(aa.disconnects.load(Ordering::Relaxed), 1);
+        assert_eq!(ba.disconnects.load(Ordering::Relaxed), 1);
+        assert!(routes.read().unwrap().is_empty());
+    })
+    .await;
+    assert!(result.is_ok(),
+        "bounded first-confirmation rebuild: media binds A={}, B={}, held A={}, B={}, delivered A={}, B={}; A messages={:?}; B messages={:?}",
+        aa.media_binds.load(Ordering::Relaxed), ba.media_binds.load(Ordering::Relaxed),
+        ag.held.load(Ordering::Relaxed), bg.held.load(Ordering::Relaxed),
+        ag.delivered.load(Ordering::Relaxed), bg.delivered.load(Ordering::Relaxed),
+        room_voice_fixture_messages(&a), room_voice_fixture_messages(&b));
+}
+
+fn room_voice_fixture_messages(engine: &crate::LanVoxEngine) -> Vec<String> {
+    engine
+        .snapshot()
+        .logs
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
