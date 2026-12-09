@@ -87,7 +87,7 @@ run_native_test() {
   test_log=$(mktemp "$fixture/test-XXXXXXXX.log")
   timeout --signal=TERM --kill-after=5s 300s \
     cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
-      "$1" -- --ignored --exact --test-threads=1 2>&1 | tee "$test_log"
+      "$1" -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$test_log"
   grep -Eq 'test result: ok\. 1 passed; 0 failed;' "$test_log" || die 'Native test filter did not run exactly one passing test.'
 }
 run_native_test credential_vault::linux_tests::native_missing_service_is_unavailable

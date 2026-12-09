@@ -140,7 +140,14 @@ jobs:
       - name: Lint Tauri application strictly
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Test Linux vault against a private bus and owned keyring
-        run: bash scripts/test-linux-vault.sh 2>&1 | tee .packaging/linux-logs/vault-tests.log
+        run: |
+          set -euo pipefail
+          mkdir -p .packaging/linux-logs
+          # Ten independent qualifications; any failure ends the step.
+          for iteration in {1..10}; do
+            printf 'Linux vault qualification %s/10\n' "$iteration"
+            bash scripts/test-linux-vault.sh 2>&1 | tee ".packaging/linux-logs/vault-tests-${iteration}.log"
+          done
       - name: Test Linux portal requests against an owned private bus
         run: |
           set -euo pipefail
