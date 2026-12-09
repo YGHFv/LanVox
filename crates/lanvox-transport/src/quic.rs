@@ -930,6 +930,81 @@ mod tests {
     };
     use tokio::time::timeout;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_send_eperm_loses_one_packet_then_same_backend_completes_real_quic() {
+        struct FirstSendDenied {
+            inner: StdUdpDatagramSocket,
+            sends: AtomicU64,
+        }
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for FirstSendDenied {
+            fn local_addr(&self) -> Result<SocketAddr, lanvox_net::NetError> {
+                self.inner.local_addr()
+            }
+            async fn send_to(
+                &self,
+                buf: &[u8],
+                target: SocketAddr,
+            ) -> Result<usize, lanvox_net::NetError> {
+                if self.sends.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(std::io::Error::from_raw_os_error(1).into());
+                }
+                self.inner.send_to(buf, target).await
+            }
+            async fn recv_from(
+                &self,
+                buf: &mut [u8],
+            ) -> Result<(usize, SocketAddr), lanvox_net::NetError> {
+                self.inner.recv_from(buf).await
+            }
+        }
+        let alice_id = QuicIdentity::generate().unwrap();
+        let bob_id = QuicIdentity::generate().unwrap();
+        let backend = Arc::new(FirstSendDenied {
+            inner: StdUdpDatagramSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap(),
+            sends: AtomicU64::new(0),
+        });
+        let weak = Arc::downgrade(&backend);
+        let alice =
+            QuicMediaEndpoint::from_socket(backend.clone(), &alice_id, vec![bob_id.fingerprint()])
+                .unwrap();
+        drop(backend);
+        let bob = QuicMediaEndpoint::bind_udp(
+            "127.0.0.1:0".parse().unwrap(),
+            &bob_id,
+            vec![alice_id.fingerprint()],
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(5), async {
+            let (outgoing, incoming) =
+                tokio::join!(alice.connect(bob.local_addr().unwrap()), bob.accept());
+            let outgoing = outgoing.unwrap();
+            let incoming = incoming.unwrap();
+            let ping = SignalingMessage::Ping {
+                seq: 7,
+                sent_at_ms: 42,
+            };
+            outgoing.send_control(ping.clone()).await.unwrap();
+            assert_eq!(incoming.recv_control().await.unwrap(), ping);
+            assert!(weak.upgrade().unwrap().sends.load(Ordering::Relaxed) > 1);
+            assert_eq!(alice.io.snapshot().first_failure, None);
+            assert!(!alice.io.snapshot().closed);
+            outgoing.close();
+            incoming.close();
+            tokio::join!(alice.shutdown_io(), bob.shutdown_io());
+        })
+        .await
+        .expect("one EPERM is packet loss, not a dead shared endpoint");
+        assert!(
+            weak.upgrade().is_none(),
+            "shutdown releases the original backend"
+        );
+    }
+
     #[tokio::test]
     async fn connect_diagnostics_distinguish_fatal_send_from_explicit_close() {
         struct SendDeniedSocket;

@@ -552,6 +552,10 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 
 私有 keyring fixture 另补 PID/starttime/直属子进程身份、pidfd 定向终止及 exec 等待；清理未确认时保留 fixture 并返回失败。脚本语法和八项模拟身份分支通过；新增 Linux 原生身份解析测试与真实 provider 读写仍须 Linux gate 执行。没有访问用户 bus 或操作用户凭据。
 
+`13259d1` 的 [CI 48357258959](https://github.com/YGHFv/LanVox/actions/runs/48357258959) Linux 在根 core 的普通自动语音用例再次失败（148 passed / 1 failed），受控首次确认回归通过。新增诊断明确 Bob 握手失败前出现 `SendBackend / PermissionDenied / errno 1`，且 `explicit_close=false / io_closed=false`；Alice 随后握手超时。Tauri、私有 keyring、`.deb` 尚未执行。Android、Docker 已成功；Windows 结果仍待结束。本机补跑完整 core 149 passed、Tauri 118 passed / 6 ignored，不能代替 Linux 结果。
+
+依据 Linux v6.8 `nf_hook_slow` 的逐 skb `NF_DROP → -EPERM` 及 `ip_local_out → ip_send_skb → udp_sendmsg` 错误传播，后续修复只把 Linux **发送路径原始 errno 1** 当作当前数据报丢失，保留共享端点供 QUIC 重传或超时；接收 EPERM、发送 EACCES(13)、无 errno 的 PermissionDenied 及非 Linux 分类不放宽。持续拒绝仍不能传输，不更改系统策略。Runner 的实际拒绝机制尚未确认，不能宣称已证实某条防火墙规则。四项 Linux 专属回归覆盖分类边界、实际 pump 失败、持续拒绝的队列/退出有界性，以及首次拒绝后同一后端完成真实 QUIC；这些新增用例待 Linux 执行。本机既有传输层 33 passed 与严格 lint 通过。
+
 独立提交 `f1de4ea` 新增可选 Linux CPU/RSS 进程树采样器、18 项合成 fixture 回归和 CI 入口，使用方法见 [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.md)。本机合成测试、帮助入口、diff/actionlint 通过，没有真实采样。工具保守处理 PID 复用、祖先链、读取间隙与扫描时间；100% CPU 为一个逻辑核，RSS 汇总重复计算共享页。最长单轮 1 小时，不满足连续 4 小时验收；拷贝、IPC、编码、队列和实际性能仍未测。
 
 ## 2026-12-10 阶段24C1：原始像素入口（本机门槛通过，原生集成待实施）

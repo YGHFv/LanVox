@@ -250,7 +250,7 @@ impl DatagramIo {
                             }
                             Err(error) => {
                                 let error = net_io(error);
-                                if recoverable_datagram_error(&error) {
+                                if recoverable_send_datagram_error(&error) {
                                     // A lost route/address during Wi-Fi handover
                                     // affects this datagram. QUIC owns recovery
                                     // and per-connection timeouts, not the pump.
@@ -449,6 +449,16 @@ fn recoverable_datagram_error(error: &io::Error) -> bool {
     )
 }
 
+fn recoverable_send_datagram_error(error: &io::Error) -> bool {
+    // Linux netfilter NF_DROP can return EPERM for this outgoing skb without
+    // invalidating the UDP socket. Lose that datagram and let QUIC retransmit or
+    // time out; do not kill every peer sharing this endpoint. This exception is
+    // send-only and raw-errno-specific: EACCES and generic PermissionDenied from
+    // other backends remain fatal. A persistent policy still prevents delivery.
+    (cfg!(target_os = "linux") && error.raw_os_error() == Some(1))
+        || recoverable_datagram_error(error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,7 +493,146 @@ mod tests {
             io::ErrorKind::InvalidInput,
         ] {
             assert!(!recoverable_datagram_error(&kind.into()));
+            assert!(!recoverable_send_datagram_error(&kind.into()));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_eperm_is_send_only_packet_loss_but_eacces_remains_fatal() {
+        let eperm = io::Error::from_raw_os_error(1);
+        let eacces = io::Error::from_raw_os_error(13);
+        assert!(recoverable_send_datagram_error(&eperm));
+        assert!(!recoverable_datagram_error(&eperm));
+        assert!(!recoverable_send_datagram_error(&eacces));
+        assert!(!recoverable_datagram_error(&eacces));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_raw_permission_errors_keep_fatal_receive_and_send_boundaries() {
+        struct DeniedSocket {
+            receive: bool,
+        }
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for DeniedSocket {
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok("127.0.0.1:12345".parse().unwrap())
+            }
+            async fn send_to(&self, _: &[u8], _: SocketAddr) -> Result<usize, NetError> {
+                if self.receive {
+                    std::future::pending().await
+                } else {
+                    Err(io::Error::from_raw_os_error(13).into())
+                }
+            }
+            async fn recv_from(&self, _: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+                if self.receive {
+                    Err(io::Error::from_raw_os_error(1).into())
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }
+        for (receive, errno, stage) in [
+            (true, 1, IoFailureStage::ReceiveBackend),
+            (false, 13, IoFailureStage::SendBackend),
+        ] {
+            let io = DatagramIo::new(Arc::new(DeniedSocket { receive })).unwrap();
+            io.try_send(&Transmit {
+                destination: "127.0.0.1:12346".parse().unwrap(),
+                ecn: None,
+                contents: b"denied",
+                segment_size: None,
+                src_ip: None,
+            })
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while io.snapshot().first_failure.is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                io.snapshot().first_failure,
+                Some(IoFailure {
+                    stage,
+                    kind: io::ErrorKind::PermissionDenied,
+                    raw_os_error: Some(errno),
+                })
+            );
+            let mut poller = io.clone().create_io_poller();
+            assert_eq!(
+                poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(2), io.shutdown())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn persistent_linux_send_eperm_stays_bounded_and_shutdown_releases_backend() {
+        struct DeniedSocket(AtomicUsize);
+        #[async_trait::async_trait]
+        impl AsyncDatagramSocket for DeniedSocket {
+            fn local_addr(&self) -> Result<SocketAddr, NetError> {
+                Ok("127.0.0.1:12345".parse().unwrap())
+            }
+            async fn send_to(&self, _: &[u8], _: SocketAddr) -> Result<usize, NetError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::from_raw_os_error(1).into())
+            }
+            async fn recv_from(&self, _: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+                std::future::pending().await
+            }
+        }
+        let backend = Arc::new(DeniedSocket(AtomicUsize::new(0)));
+        let weak = Arc::downgrade(&backend);
+        let io = DatagramIo::new(backend.clone()).unwrap();
+        let transmit = Transmit {
+            destination: "127.0.0.1:12346".parse().unwrap(),
+            ecn: None,
+            contents: b"denied",
+            segment_size: None,
+            src_ip: None,
+        };
+        // No yield: the existing bounded queue must still apply before pumps run.
+        for _ in 0..CAPACITY {
+            io.try_send(&transmit).unwrap();
+        }
+        assert_eq!(
+            io.try_send(&transmit).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while backend.0.load(Ordering::Relaxed) < CAPACITY {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(io.snapshot().first_failure, None);
+        assert_eq!(
+            backend.0.load(Ordering::Relaxed),
+            CAPACITY,
+            "no unbounded in-pump retry"
+        );
+        drop(backend);
+        tokio::time::timeout(std::time::Duration::from_secs(2), io.shutdown())
+            .await
+            .unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            io.try_send(&transmit).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
     }
 
     #[test]
