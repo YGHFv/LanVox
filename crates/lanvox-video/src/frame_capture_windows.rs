@@ -298,6 +298,7 @@ struct SourceGeometry {
 
 fn source_geometry(source: &CaptureSource) -> Result<SourceGeometry, VideoError> {
     let geometry = match source {
+        CaptureSource::AndroidProjection { .. } => return Err(VideoError::UnsupportedPlatform),
         CaptureSource::Window { hwnd, .. } => {
             let hwnd = usize::try_from(*hwnd)
                 .map_err(|_| VideoError::CaptureFailed("HWND does not fit this platform".into()))?

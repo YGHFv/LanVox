@@ -493,3 +493,21 @@ CI新增Windows可选后端全特性音频测试／严格Clippy门槛；本地ac
 已有allocator probe实际验证新增reference writer/input metadata成功、环满和退休路径零新增Rust alloc/zeroed/realloc/dealloc，含正向sanity；不包含C allocator、整个worker或既有CPAL/OutputCursor。实际build.rs再次在无cc extern、缺失编译器子环境和新空OUT_DIR运行exit0／无输出／无生成文件。根workspace 576 pass/6 ignored及严格Clippy通过（stage22-b-workspace.log、stage22-b-workspace-clippy.log）；Tauri 98 pass/6 ignored及all-target严格Clippy通过（stage22-b-tauri.log、stage22-b-tauri-clippy.log）。功能组合分别为legacy Audio123/Core124、voice-only Audio135/Core127、game-only Audio131/Core132，每组Audio另3 ignored，不与workspace重复累计。Android NDK28.2实际链接AEC三条及resampler四条ABI到ARM64 cdylib，AArch64与每个LOAD段0x4000对齐已核实（stage22-b-android-{build,link,elf}.log及对应result.json）；未在手机执行。Tauri Android ARM64兼容性cargo check --lib --locked也通过（stage22-b-android-rust.log）。最终workspace/Tauri fmt、清理脚本PowerShell parser、diff检查均通过，当前不借用历史SHA的结果。
 
 Stage22A源码4a98fe5a5f908e31e2d904237257e0dfc95fc809精确CI48186228708三个平台全部成功，ci-final已归档。阶段清理已删除1890构建文件、635MiB，仓库当时2.002GiB。Stage22B完成集中门槛后继续归档和清理；新增清理范围包含可再生成安装包、前端dist与测试输出。真实设备仍Unaligned／旁路；DFN3、GPU媒体、Android共享/helper、其它客户端、SFU等路线图保持未完成。
+
+## 2026-12-09 阶段23：Android MediaProjection 屏幕共享（源码门槛通过，真机待验收）
+
+已接通 Android 可见 Activity 的 MediaProjection 授权、媒体投影前台服务、单一 owner 线程、ImageReader RGBA 读取、严格 stride/容量检查、JNI 有界复制、原始 operation/generation/ticket 门禁，以及现有软件 H.264/认证 QUIC 发送和前端状态页面。共享不会自动申请麦克风、启动语音或采集系统声音。旋转/尺寸变化先退休旧 generation，停止、系统撤销、房间或 voice 重建先同步撤销原发送 root；Java picker/service/owner 与 Rust worker 分别确认清理后才允许重新开始。显式停止在异步 Java 回调到达前冻结停止意图，迟到的 context/owner 错误不会把正常停止改写为失败；此前已记录的真实错误仍保留。
+
+| 检查 | 本阶段本机证据 |
+| --- | --- |
+| 根 workspace | `stage23-workspace-tests.log`：Audio 147/3 ignored、Core 147、Net 66、Proto 14、Server 23、HTTP 47、Transport 30、Video 128/3 ignored；最终日志对应本阶段源码，未把分项重复累计 |
+| Tauri | `stage23-tauri-final-checked.log`：118 passed、6 ignored；`stage23-tauri-clippy-final-checked.log` 严格 all-targets Clippy 通过，含显式停止与通知停止交错回归 |
+| 实际媒体 | `stage23-real-quic-rerun.log`：Android RGBA→软件 H.264→双端真实 QUIC 回环、resize/旧 ticket/context fence 通过；无物理 Android 设备 |
+| 前端 | `stage23-frontend-build.log` 生产构建通过；`stage23-frontend-tests.log` Playwright 170 项通过（2 workers），含 `stage23-android-sharing.spec.ts` |
+| Android/Kotlin | `stage23-android-kotlin-retry.log` SDK36 `:app:compileArm64DebugKotlin` 成功；`stage23-kotlin-policy-retry.log` 15 项纯 JVM ProjectionLifecyclePolicy 通过；未安装 APK 或操作手机 |
+| ARM64/JNI | `stage23-android-link-final.log` 最终 Tauri cdylib ARM64 实际链接成功且无新增 Rust 警告；`stage23-native-verifier.log` 15 类 native verifier 通过，含八个 Projection JNI 导出逐项缺失及 hidden 导出拒绝；`stage23-android-scripts.log` Android 准备脚本 7 项通过 |
+| 静态与工作流 | 两工作区 fmt/diff-check、PowerShell parser、actionlint 通过；CI/release 在 Android 包构建后运行 15 项 Kotlin policy。 |
+
+源码路径是 CPU RGBA 和软件编码，不是 HDR、GPU 零拷贝或硬件媒体。系统授权取消、旋转/分屏、受保护内容、OEM 后台和电池策略、真实跨设备 QUIC/帧率/长期资源仍待真机验收；编译、合成帧、IPC mock 和回环不能替代设备证据。该阶段源代码、测试、清单和必要日志归档于本地 `.packaging/archives/20261209-stage23-android-screen-share/`，只提交源码和文档。下一阶段按已归档的 `stage24-linux-design.md` 先做 Linux x64 桌面构建基线，再独立实施 Secret Service 与 XDG ScreenCast/PipeWire；DFN3、硬件媒体、SuperNode/SFU、macOS/iOS 和 Android Tailnet helper 仍未完成。
+
+兼容组合最终通过：legacy Audio127/Core136、voice-only Audio139/Core139、game-only Audio135/Core144，各组 Audio 另3 ignored；全特性 Audio174/3 ignored及严格 all-target Clippy通过。日志为 `stage23-{legacy,voice-only,game-only}.log`、`stage23-audio-all.log` 和 `stage23-audio-all-clippy.log`。这些为独立组合结果，不与根workspace重复累计。

@@ -339,7 +339,7 @@ function normalizeVideoStageTiming(value: Partial<VideoStageTiming> | null | und
 export interface VideoTelemetry {
   active: boolean;
   capture_state?: "unknown" | "stopped" | "waiting_frame" | "active" | "resize_pending" | "failed";
-  capture_backend?: "unknown" | "wgc_cpu" | "desktop_compatible" | "synthetic";
+  capture_backend?: "unknown" | "wgc_cpu" | "desktop_compatible" | "synthetic" | "android_mediaprojection_cpu";
   /** Presentation identity only; never a capture permission. */
   source_generation?: string | null;
   preview_valid?: boolean;
@@ -412,7 +412,7 @@ export function normalizeVideoTelemetry(telemetry: VideoTelemetry): VideoTelemet
     ...telemetry,
     capture_state: ["stopped", "waiting_frame", "active", "resize_pending", "failed"].includes(telemetry.capture_state ?? "")
       ? telemetry.capture_state : "unknown",
-    capture_backend: ["wgc_cpu", "desktop_compatible", "synthetic"].includes(telemetry.capture_backend ?? "")
+    capture_backend: ["wgc_cpu", "desktop_compatible", "synthetic", "android_mediaprojection_cpu"].includes(telemetry.capture_backend ?? "")
       ? telemetry.capture_backend : "unknown",
     source_generation: typeof telemetry.source_generation === "string" && /^(0|[1-9]\d{0,19})$/.test(telemetry.source_generation)
       ? telemetry.source_generation : null,

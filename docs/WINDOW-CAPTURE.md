@@ -36,7 +36,7 @@ stop 先撤发送许可和捕获 gate，再请求 owner 释放事件 token、ses
 
 ## 阶段验证事实
 
-本阶段本地源码集中门槛已完成。原始日志保留在 ignored `.packaging/validation/`；新提交 CI 与真实窗口、音频设备和手机验收分别记录，不从本地结果推定通过。
+阶段 16 本地源码集中门槛、归档推送及精确提交 CI 已收口。下表保留阶段 16 的原始自动门槛；真实窗口、音频设备和手机验收独立记录，不从本地或 CI 结果推定通过。
 
 | 门槛 | 当前事实 | 证据 |
 | --- | --- | --- |
@@ -51,15 +51,15 @@ stop 先撤发送许可和捕获 gate，再请求 owner 释放事件 token、ses
 | Android ARM64 | Tauri Rust check **通过**；不等于 APK 打包、安装或手机音视频验收 | `stage16-android-rust.log` |
 | 真实窗口及设备 | **未验收**；没有用本阶段合成或编译证据替代 | 待独立设备记录 |
 
-源码与必要日志正在归档至本地 ignored `.packaging/archives/20261209-strict-window-capture/`；普通源码推送及对应新 SHA 的 CI 状态以实际记录为准。Stage15 的 Windows CI 曾失败，相关 fixed-tick 播放测试 fixture 已修复，本地门槛通过不追溯改变该次 CI 失败结论。详见 [实施台账](IMPLEMENTATION-PLAN.md)。
+源码与必要日志已归档至本地 ignored `.packaging/archives/20261209-strict-window-capture/`；源码提交 `cac5da7e97dc11d2a2245c57ec12b4efa00f9480` 已普通推送，CI run `48114774532` 三 job 均成功，证据见该归档的 `push.json` 与 `ci-final.json`。Stage15 的 Windows CI 曾失败，相关 fixed-tick 播放测试 fixture 已修复，本地门槛通过不追溯改变该次 CI 失败结论。详见 [实施台账](IMPLEMENTATION-PLAN.md)。
 
 ## 仍需完成
 
-- 完成本地源码归档、显式源文件审查与普通推送，核对新 SHA 的 CI；不推送构建产物或本地证据目录。
+- 后续阶段继续按各自源码 SHA 核对自动门槛与 CI，不借用阶段 16 的成功；不推送构建产物或本地证据目录。
 - 在明确选定的测试窗口上验证实际 WGC 像素、遮挡、移动、跨屏、缩放/resize、最小化、关闭、身份变化、取消和替换；记录源后端、线程/句柄、工作集和真实清理确认。
 - 验证多屏 DPI、HDR/SDR、双 GPU、受保护内容、游戏、锁屏/休眠/恢复及驱动设备丢失。当前 BGRA8 软件路径不保证 HDR 色彩，不做 HDR→SDR tone map。
 - 分段实施 GPU 缩放、NVENC/AMF/QSV、硬件解码与 D3D/wgpu 显示；60/120 FPS、端到端低于 50ms 和游戏资源占用均需真实测量。
-- 阶段 17 源码与自动化门槛已收口并归档推送，远端 `main` SHA 为 `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba`；CI `48137988577` 的 Windows、Android signed APK/AAB、Docker 三个 job 均成功。manager 用例包含合成视频帧，不证明真实 WGC；receiver PCM 不证明物理扬声器输出。Android codec 已链接，但设备解码与实际输出仍待验证，不能把 OS 资格标志写成正在录音。AEC 与真实 DeepFilterNet3 仍未实现，详见 [GAME-AUDIO.md](GAME-AUDIO.md)。
+- 阶段 17 源码与自动化门槛已收口并归档推送，远端 `main` SHA 为 `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba`；CI `48137988577` 的 Windows、Android signed APK/AAB、Docker 三个 job 均成功。manager 用例包含合成视频帧，不证明真实 WGC；receiver PCM 不证明物理扬声器输出。Android codec 已链接，但设备解码与实际输出仍待验证，不能把 OS 资格标志写成正在录音。Stage22B 已接入可选 SpeexDSP 软件 AEC worker 与最终输出参考；普通构建默认关闭，真实设备保持 Unaligned／旁路。真实 DeepFilterNet3 仍未实现，详见 [GAME-AUDIO.md](GAME-AUDIO.md) 与 [ECHO-CANCELLATION.md](ECHO-CANCELLATION.md)。
 
 ## 阶段 17 伴音联动（源码与自动化门槛已收口）
 

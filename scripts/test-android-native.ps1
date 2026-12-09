@@ -44,6 +44,11 @@ function Assert-Rejected {
 try {
     New-Item -ItemType Directory -Force -Path $scratch | Out-Null
     $source = 'extern void __cxa_pure_virtual(void); void fixture(void) { __cxa_pure_virtual(); }'
+    $projectionMethods = @('nativeOperationCurrent', 'nativeSurfaceReady', 'nativeReserveImage',
+        'nativeSubmitImage', 'nativeDropImage', 'nativeBeginResize', 'nativeRevoke', 'nativeOwnerClosed')
+    $projectionExports = ($projectionMethods | ForEach-Object {
+        "void Java_com_ygvlive_lanvox_ProjectionNativeBridge_$_(void) {}"
+    }) -join "`n"
     $legacy = New-Fixture -Name 'missing-needed' -Source $source
     Assert-Rejected $legacy 'must declare DT_NEEDED libc++_shared.so'
     $missingRuntime = New-Fixture -Name 'missing-runtime' -Source $source -Shared
@@ -53,10 +58,20 @@ try {
     $unaligned = New-Fixture -Name 'unaligned' -Source $source -Shared -BundleRuntime -Alignment 4096
     Assert-Rejected $unaligned 'ELF LOAD segment is not 16 KB aligned'
     foreach ($aab in @($false, $true)) {
-        $good = New-Fixture -Name "valid-$aab" -Source $source -Shared -BundleRuntime -Aab:$aab
+        $good = New-Fixture -Name "valid-$aab" -Source ($source + "`n" + $projectionExports) -Shared -BundleRuntime -Aab:$aab
         & $verifier -Package $good -NdkDirectory $NdkDirectory
     }
-    Write-Host 'All six Android native verification regression cases passed.'
+    foreach ($method in $projectionMethods) {
+        $symbol = "Java_com_ygvlive_lanvox_ProjectionNativeBridge_$method"
+        $remaining = $projectionExports.Replace("void $symbol(void) {}", '')
+        $missingJni = New-Fixture -Name "missing-$method" -Source ($source + "`n" + $remaining) -Shared -BundleRuntime
+        Assert-Rejected $missingJni "missing required Projection JNI export: $symbol"
+    }
+    $hidden = $projectionExports.Replace('void Java_com_ygvlive_lanvox_ProjectionNativeBridge_nativeSubmitImage',
+        '__attribute__((visibility("hidden"))) void Java_com_ygvlive_lanvox_ProjectionNativeBridge_nativeSubmitImage')
+    $hiddenJni = New-Fixture -Name 'hidden-projection-export' -Source ($source + "`n" + $hidden) -Shared -BundleRuntime
+    Assert-Rejected $hiddenJni 'missing required Projection JNI export: Java_com_ygvlive_lanvox_ProjectionNativeBridge_nativeSubmitImage'
+    Write-Host 'All fifteen Android native verification regression cases passed.'
 } finally {
     $resolvedScratch = [IO.Path]::GetFullPath($scratch)
     if (-not $resolvedScratch.StartsWith($scratchRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {

@@ -62,7 +62,7 @@ PTT 和麦克风 manual mute 只控制人声；实际 voice 停止或重建会�
 
 ## 当前验证证据与未完成项
 
-Stage20A 已接入原生 input/output callback 的本机观测，并通过本地集中门槛。每次设备绑定各有独立、可永久退役的 input/output 队列，`AudioRuntime::device_clock_snapshot` 只读取当前原生设备；虚拟输入输出、detach 和 stop 不产生 native callback 观测。队列满丢观测并显式计数，不影响原 PCM、音量、授权或播放调度。计数是观察到的原生完整帧，包含合法静音，不表示声学播放，也不替代本节的 receiver PCM 门槛。WASAPI 关系只是 CPAL 报告估计；Android 不对不同时间域相减。该快照没有进入前端 DTO，音画统一时钟、调度与 AEC 尚未实现。Stage20 验证结果以实施台账收口记录为准。
+Stage20A 已接入原生 input/output callback 的本机观测，并通过本地集中门槛。每次设备绑定各有独立、可永久退役的 input/output 队列，`AudioRuntime::device_clock_snapshot` 只读取当前原生设备；虚拟输入输出、detach 和 stop 不产生 native callback 观测。队列满丢观测并显式计数，不影响原 PCM、音量、授权或播放调度。计数是观察到的原生完整帧，包含合法静音，不表示声学播放，也不替代本节的 receiver PCM 门槛。WASAPI 关系只是 CPAL 报告估计；Android 不对不同时间域相减。该快照没有进入前端 DTO，音画统一时钟与调度尚未实现。Stage22B 已接入可选 SpeexDSP AEC worker 和最终输出参考，但真实设备保持 Unaligned／保真旁路，不开放通用设备开关。Stage20 验证结果以实施台账收口记录为准。
 
 日志位于本地 ignored `.packaging/validation/`，不随源码推送：
 

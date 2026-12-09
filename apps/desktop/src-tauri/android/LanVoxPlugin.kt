@@ -199,6 +199,38 @@ class LanVoxPlugin(private val host: Activity) : Plugin(host) {
         voice.stop(id, invoke)
     }
 
+    @Command
+    fun prepareProjection(invoke: Invoke) {
+        var original: ProjectionOperation? = null
+        try {
+            val args = invoke.getArgs()
+            val id = ProjectionOperation.parse(args.opt("operation")) ?: throw IllegalArgumentException()
+            original = id
+            if (args.length() != 4) throw IllegalArgumentException()
+            val width = args.opt("max_width") as? Int ?: throw IllegalArgumentException()
+            val height = args.opt("max_height") as? Int ?: throw IllegalArgumentException()
+            val fps = args.opt("target_fps") as? Int ?: throw IllegalArgumentException()
+            val bounds = ProjectionBounds(width, height, fps)
+            val activity = host as? MainActivity ?: throw IllegalArgumentException()
+            if (!bounds.valid()) throw IllegalArgumentException()
+            ProjectionController.get(host.applicationContext).prepare(activity, id, bounds, invoke)
+        } catch (_: Exception) {
+            original?.let { ProjectionController.get(host.applicationContext).rejectPreparation(it) }
+            invoke.reject("projection_invalid_args", "projection_invalid_args")
+        }
+    }
+
+    @Command
+    fun stopProjection(invoke: Invoke) {
+        try {
+            val args = invoke.getArgs()
+            if (args.length() != 1) throw IllegalArgumentException()
+            val id = ProjectionOperation.parse(args.opt("operation")) ?: throw IllegalArgumentException()
+            ProjectionController.get(host.applicationContext).stop(id)
+            invoke.resolve(JSObject().put("requested", true))
+        } catch (_: Exception) { invoke.reject("projection_invalid_args", "projection_invalid_args") }
+    }
+
     override fun onDestroy(activity: AppCompatActivity) {
         voice.activityDestroyed(host)
         webView = null

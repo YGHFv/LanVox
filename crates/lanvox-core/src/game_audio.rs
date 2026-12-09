@@ -11,6 +11,33 @@ use lanvox_transport::MediaSendFence;
 
 use crate::{LanVoxEngine, LocalStreamLease};
 
+/// One original native video operation. Independent of the game-audio slot.
+/// The hook may run while core state is locked and must only close its original
+/// capture gate/clear a weak slot/wake a worker. No engine or foreign calls.
+pub(crate) struct NativeScreenSource {
+    root: MediaSendFence,
+    on_retired: Arc<dyn Fn() + Send + Sync>,
+}
+impl std::fmt::Debug for NativeScreenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NativeScreenSource(<local>)")
+    }
+}
+impl NativeScreenSource {
+    pub(crate) fn new(root: MediaSendFence, on_retired: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self { root, on_retired }
+    }
+    pub(crate) fn is_current(&self) -> bool {
+        self.root.is_current()
+    }
+    pub(crate) fn retire(&self) {
+        self.root.retire();
+        // Each concurrent caller invokes the idempotent hook synchronously.
+        // It cannot return before another first-closer finishes revoking a gate.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.on_retired)()));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalGameAudioLease {
     share: LocalStreamLease,
@@ -43,6 +70,7 @@ pub(crate) struct GameVoiceLifetime {
     closed: AtomicBool,
     alive: Arc<AtomicBool>,
     sources: Mutex<Vec<(GameAudioSourceGate, MediaSendFence)>>,
+    native_screen_source: Mutex<Option<Arc<NativeScreenSource>>>,
 }
 
 impl GameVoiceLifetime {
@@ -52,11 +80,27 @@ impl GameVoiceLifetime {
             closed: AtomicBool::new(false),
             alive,
             sources: Mutex::new(Vec::new()),
+            native_screen_source: Mutex::new(None),
         })
     }
 
     pub(crate) fn is_current(&self) -> bool {
         !self.closed.load(Ordering::Acquire) && self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn attach_native_screen_source(&self, source: Arc<NativeScreenSource>) -> bool {
+        let mut slot = self
+            .native_screen_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.is_current()
+            || !source.is_current()
+            || slot.as_ref().is_some_and(|old| old.is_current())
+        {
+            return false;
+        }
+        *slot = Some(source);
+        true
     }
 
     fn attach(&self, source: &GameAudioSourceGate, fence: &MediaSendFence) -> bool {
@@ -74,6 +118,14 @@ impl GameVoiceLifetime {
 
     pub(crate) fn retire(&self) {
         self.closed.store(true, Ordering::Release);
+        let native = self
+            .native_screen_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(source) = native {
+            source.retire();
+        }
         let sources = {
             let sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
             for (_, fence) in sources.iter() {

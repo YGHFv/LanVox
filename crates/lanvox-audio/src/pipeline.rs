@@ -1406,10 +1406,30 @@ pub struct AudioRuntime {
     reference_id: Option<ReferenceBindingId>,
 }
 
+/// Installed before worker initialization: every actual worker exit permanently
+/// retires only its own voice incarnation, including constructor errors/unwind.
+struct WorkerTransmitRetirement(AudioControls);
+
+impl Drop for WorkerTransmitRetirement {
+    fn drop(&mut self) {
+        self.0.retire_transmit();
+    }
+}
+
 impl AudioRuntime {
     pub fn start(
         config: &AudioPipelineConfig,
         controls: AudioControls,
+    ) -> Result<Self, AudioError> {
+        Self::start_with_initializer(config, controls, AudioProcessor::new)
+    }
+
+    fn start_with_initializer(
+        config: &AudioPipelineConfig,
+        controls: AudioControls,
+        initialize: impl FnOnce(&AudioPipelineConfig, AudioControls) -> Result<AudioProcessor, AudioError>
+            + Send
+            + 'static,
     ) -> Result<Self, AudioError> {
         if controls.operation_revoked() {
             return Err(AudioError::Device("voice operation revoked".into()));
@@ -1421,8 +1441,9 @@ impl AudioRuntime {
         let worker = thread::Builder::new()
             .name("lanvox-audio".into())
             .spawn(move || {
+                let _retire_transmit = WorkerTransmitRetirement(controls.clone());
                 // All C owners are born, used and destroyed on this worker.
-                let mut processor = match AudioProcessor::new(&config, controls.clone()) {
+                let mut processor = match initialize(&config, controls.clone()) {
                     Ok(processor) => processor,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -1633,6 +1654,158 @@ mod negotiated_audio_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retirement_observation(controls: &AudioControls) -> Arc<std::sync::atomic::AtomicUsize> {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = count.clone();
+        let lifetime = controls.transmit_lifetime().unwrap();
+        assert!(
+            controls.install_voice_retirement_observer(Arc::new(move || {
+                assert!(
+                    !lifetime.load(Ordering::Acquire),
+                    "alive closes before observer"
+                );
+                observed.fetch_add(1, Ordering::SeqCst);
+            }))
+        );
+        count
+    }
+
+    #[test]
+    fn actual_worker_constructor_error_retires_original_lifetime_and_observer() {
+        let config = AudioPipelineConfig {
+            sample_rate_hz: 44_100,
+            ..Default::default()
+        };
+        let controls = AudioControls::new(&config).for_voice_instance();
+        let old_stamp = controls.capture_stamp().unwrap();
+        let count = retirement_observation(&controls);
+        assert!(matches!(
+            AudioRuntime::start(&config, controls.clone()),
+            Err(AudioError::UnsupportedConfiguration)
+        ));
+        assert!(!controls
+            .transmit_lifetime()
+            .unwrap()
+            .load(Ordering::Acquire));
+        assert!(!controls.permits_capture(&old_stamp));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        controls.retire_transmit();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn actual_worker_revoked_after_constructor_early_return_retires_instance() {
+        let config = AudioPipelineConfig::default();
+        let operation = AudioOperationGate::new();
+        assert!(operation.enable());
+        let controls = AudioControls::new(&config)
+            .for_operation(operation.clone())
+            .for_voice_instance();
+        let count = retirement_observation(&controls);
+        let result = AudioRuntime::start_with_initializer(
+            &config,
+            controls.clone(),
+            move |config, controls| {
+                let processor = AudioProcessor::new(config, controls)?;
+                operation.revoke();
+                Ok(processor)
+            },
+        );
+        assert!(matches!(result, Err(AudioError::Device(_))));
+        assert!(!controls
+            .transmit_lifetime()
+            .unwrap()
+            .load(Ordering::Acquire));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn actual_worker_panic_retires_original_while_successor_remains_live() {
+        let config = AudioPipelineConfig::default();
+        let desired = AudioControls::new(&config);
+        let original = desired.for_voice_instance();
+        let successor = desired.for_voice_instance();
+        let old_stamp = original.capture_stamp().unwrap();
+        let next_stamp = successor.capture_stamp().unwrap();
+        let old_count = retirement_observation(&original);
+        let next_count = retirement_observation(&successor);
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let failed_controls = original.clone();
+        let failed_config = config.clone();
+        let starter = thread::spawn(move || {
+            AudioRuntime::start_with_initializer(&failed_config, failed_controls, move |_, _| {
+                arrived_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                panic!("injected actual worker initializer panic")
+            })
+        });
+        arrived_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut replacement = AudioRuntime::start(&config, successor.clone()).unwrap();
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            starter.join().unwrap(),
+            Err(AudioError::Device(_))
+        ));
+        assert!(!original.permits_capture(&old_stamp));
+        assert_eq!(old_count.load(Ordering::SeqCst), 1);
+        assert!(successor.permits_capture(&next_stamp));
+        assert_eq!(next_count.load(Ordering::SeqCst), 0);
+        replacement.stop();
+        assert_eq!(next_count.load(Ordering::SeqCst), 1);
+        assert!(!successor.permits_capture(&next_stamp));
+    }
+
+    #[test]
+    fn worker_exit_retires_taken_encoded_stamp_but_mute_and_hold_release_do_not_retire_voice() {
+        let config = AudioPipelineConfig {
+            noise_suppression: NoiseSuppressionMode::Off,
+            agc_enabled: false,
+            dtx_enabled: false,
+            ..Default::default()
+        };
+        let (gate, mut writer) = AudioTransmitGate::new_closed(Instant::now());
+        let controls = AudioControls::new(&config)
+            .with_transmit_gate(gate)
+            .for_voice_instance();
+        let count = retirement_observation(&controls);
+        let mut runtime = AudioRuntime::start(&config, controls.clone()).unwrap();
+        let hold = writer.begin_hold_at(Instant::now()).unwrap();
+        controls.set_audio_state(true, false, NoiseSuppressionMode::Off);
+        controls.set_audio_state(false, false, NoiseSuppressionMode::Off);
+        assert!(writer.end_hold(&hold));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(controls
+            .transmit_lifetime()
+            .unwrap()
+            .load(Ordering::Acquire));
+        // Continuous epoch avoids making this worker-exit test depend on a
+        // 100ms native key TTL while waiting for actual encoding progress.
+        let _fresh_hold = writer.begin_continuous().unwrap();
+        let channels = runtime.channels();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let taken = loop {
+            channels.push_capture(AudioFrame {
+                samples: [0.2; FRAME_SAMPLES],
+            });
+            if let Some(frame) = channels.try_encoded_authorized() {
+                break frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "actual worker must encode before stop"
+            );
+            thread::park_timeout(Duration::from_millis(2));
+        };
+        assert!(channels.permits_encoded(&taken));
+        runtime.stop();
+        assert!(!channels.permits_encoded(&taken));
+        assert!(controls.capture_stamp().is_none());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        runtime.stop();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn operation_gate_discards_real_queues_and_user_unmute_cannot_revive_it() {

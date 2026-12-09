@@ -4,7 +4,9 @@ mod hud_projection;
 pub use hud_projection::{DesktopHudBinding, DesktopHudProjection};
 mod member_bridge;
 mod member_sync;
+mod native_screen_share;
 mod network_feedback;
+pub use native_screen_share::NativeScreenShareBinding;
 mod ptt;
 pub use ptt::{GlobalPttBinding, GlobalPttHold, PttStatus};
 #[cfg(test)]

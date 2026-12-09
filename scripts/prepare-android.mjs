@@ -40,7 +40,7 @@ export function patchGradle(source) {
 
 export function patchManifest(source) {
   if (!source.includes('android.permission.INTERNET')) throw new Error('Unexpected Android manifest template.');
-  for (const permission of ['ACCESS_NETWORK_STATE', 'RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MICROPHONE']) {
+  for (const permission of ['ACCESS_NETWORK_STATE', 'RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MICROPHONE', 'FOREGROUND_SERVICE_MEDIA_PROJECTION']) {
     if (!source.includes(`android.permission.${permission}`)) {
       source = source.replace(/(<uses-permission android:name="android.permission.INTERNET"\s*\/?>)/,
         `$1\n    <uses-permission android:name="android.permission.${permission}" />`);
@@ -49,6 +49,11 @@ export function patchManifest(source) {
   if (!source.includes('android:name=".LanVoxAudioService"')) {
     source = source.replace(/<application\b[^>]*\/>/, (tag) => tag.replace(/\/>$/, '></application>'));
     source = source.replace('</application>', '    <service android:name=".LanVoxAudioService" android:exported="false" android:stopWithTask="true" android:foregroundServiceType="microphone" />\n    </application>');
+  }
+  if (!source.includes('android:name=".LanVoxProjectionService"')) {
+    source = source.replace(/<application\b[^>]*\/>/, (tag) => tag.replace(/\/>$/, '></application>'));
+    if (!source.includes('</application>')) throw new Error('Missing Android application element.');
+    source = source.replace('</application>', '    <service android:name=".LanVoxProjectionService" android:exported="false" android:stopWithTask="true" android:foregroundServiceType="mediaProjection" />\n    </application>');
   }
   return source;
 }
@@ -59,6 +64,26 @@ export function patchProperties(source) {
   return /^org\.gradle\.configuration-cache=.*$/m.test(source)
     ? source.replace(/^org\.gradle\.configuration-cache=.*$/m, property)
     : `${source.trimEnd()}\n${property}\n`;
+}
+
+const projectionBridgeMethods = [
+  'nativeOperationCurrent', 'nativeSurfaceReady', 'nativeReserveImage', 'nativeSubmitImage',
+  'nativeDropImage', 'nativeBeginResize', 'nativeRevoke', 'nativeOwnerClosed',
+];
+export function assertProjectionBridgeContract(source) {
+  if (!source.includes('import androidx.annotation.Keep') ||
+      !/^@Keep\s+internal object ProjectionNativeBridge\b/m.test(source)) {
+    throw new Error('Projection JNI bridge class must retain its exact name for native lookup.');
+  }
+  for (const method of projectionBridgeMethods) {
+    const escaped = method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`@Keep\\s+external\\s+fun\\s+${escaped}\\s*\\(`).test(source)) {
+      throw new Error(`Projection JNI method must retain its exact name: ${method}`);
+    }
+  }
+  if ((source.match(/\bexternal\s+fun\s+native\w+/g) || []).length !== projectionBridgeMethods.length) {
+    throw new Error('Projection JNI bridge method set changed; review native symbol mapping.');
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -73,5 +98,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     resolve(root, 'app/src/main/res'), { recursive: true });
   cpSync(fileURLToPath(new URL('../apps/desktop/src-tauri/android/', import.meta.url)),
     resolve(root, 'app/src/main/java/com/ygvlive/lanvox'), { recursive: true });
+  assertProjectionBridgeContract(readFileSync(fileURLToPath(new URL(
+    '../apps/desktop/src-tauri/android/ProjectionNativeBridge.kt', import.meta.url)), 'utf8'));
   console.log('Applied Android SDK 36 / NDK 28.2 / environment-only release signing configuration.');
 }

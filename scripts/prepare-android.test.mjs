@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { patchGradle, patchManifest, patchProperties } from './prepare-android.mjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { assertProjectionBridgeContract, patchGradle, patchManifest, patchProperties } from './prepare-android.mjs';
 
 const template = `android {
  compileSdk = 37
@@ -34,6 +36,22 @@ test('network permission patch preserves other manifest declarations and is repe
   assert.match(result, /android.permission.RECORD_AUDIO/);
   assert.match(result, /android.permission.FOREGROUND_SERVICE_MICROPHONE/);
   assert.match(result, /android.permission.ACCESS_NETWORK_STATE/);
+  assert.match(result, /android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION/);
+  assert.match(result, /<service android:name="\.LanVoxProjectionService" android:exported="false" android:stopWithTask="true" android:foregroundServiceType="mediaProjection"/);
+});
+test('projection declaration preserves the existing microphone service and permissions', () => {
+  const source = '<manifest><uses-permission android:name="android.permission.INTERNET" />' +
+    '<application><service android:name=".LanVoxAudioService" android:exported="false" android:stopWithTask="true" android:foregroundServiceType="microphone" /></application></manifest>';
+  const result = patchManifest(source);
+  assert.equal(patchManifest(result), result);
+  assert.equal((result.match(/android:name="\.LanVoxAudioService"/g) || []).length, 1);
+  assert.equal((result.match(/android:name="\.LanVoxProjectionService"/g) || []).length, 1);
+  assert.equal((result.match(/android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION/g) || []).length, 1);
+  assert.match(result, /android:foregroundServiceType="microphone"/);
+  assert.doesNotMatch(result, /microphone\|mediaProjection|mediaProjection\|microphone/);
+});
+test('projection patch rejects a manifest without an application close target', () => {
+  assert.throws(() => patchManifest('<manifest><uses-permission android:name="android.permission.INTERNET" /></manifest>'));
 });
 test('signing credentials cannot be serialized into Gradle configuration cache', () => {
   for (const source of ['org.gradle.configuration-cache=true\nother=value\n', 'other=value\n']) {
@@ -42,4 +60,14 @@ test('signing credentials cannot be serialized into Gradle configuration cache',
     assert.equal(patchProperties(result), result);
     assert.match(result, /other=value/);
   }
+});
+
+test('projection JNI entry points remain exact under release shrinking', () => {
+  const path = fileURLToPath(new URL('../apps/desktop/src-tauri/android/ProjectionNativeBridge.kt', import.meta.url));
+  const source = readFileSync(path, 'utf8');
+  assert.doesNotThrow(() => assertProjectionBridgeContract(source));
+  assert.throws(() => assertProjectionBridgeContract(source.replace('@Keep external fun nativeSubmitImage', 'external fun nativeSubmitImage')),
+    /retain its exact name/);
+  assert.throws(() => assertProjectionBridgeContract(source.replace('nativeOwnerClosed', 'nativeOwnerFinished')),
+    /retain its exact name|method set changed/);
 });

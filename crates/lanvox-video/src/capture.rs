@@ -9,6 +9,8 @@ use crate::CaptureSource;
 pub enum CaptureSourceKind {
     Window,
     Monitor,
+    /// Only instantiated for a native, consented Android projection operation.
+    AndroidProjection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

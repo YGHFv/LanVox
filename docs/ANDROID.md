@@ -119,6 +119,7 @@ CLI 会执行配置中的 `pnpm build`，把前端静态产物打包进 App；re
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <!-- Android 13+ 通知体验需要单独处理授权，不是启动 FGS 的硬前提。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -128,6 +129,11 @@ CLI 会执行配置中的 `pnpm build`，把前端静态产物打包进 App；re
             android:name=".LanVoxAudioService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+        <service
+            android:name=".LanVoxProjectionService"
+            android:exported="false"
+            android:stopWithTask="true"
+            android:foregroundServiceType="mediaProjection" />
     </application>
 </manifest>
 ```
@@ -139,6 +145,7 @@ CLI 会执行配置中的 `pnpm build`，把前端静态产物打包进 App；re
 | `ACCESS_NETWORK_STATE` | 观察连接与网络切换；普通权限。 |
 | `FOREGROUND_SERVICE` | 启动前台服务的基础声明，不授予录音权限。 |
 | `FOREGROUND_SERVICE_MICROPHONE` | 面向 Android 14+ 的麦克风前台服务类型权限；与 `microphone` service type、已获准的 `RECORD_AUDIO` 一起使用。 |
+| `FOREGROUND_SERVICE_MEDIA_PROJECTION` | 面向 Android 14+ 的屏幕共享前台服务类型权限；与 `mediaProjection` service type 和当次系统 MediaProjection 授权一起使用，不授予麦克风或系统声音权限。 |
 
 Android 13+ 应在合适时机请求 `POST_NOTIFICATIONS`，提供明确的房间状态与“退出房间”通知入口；用户拒绝通知时仍须遵守 FGS 的通知 / 系统任务管理显示规则，不能省略 `startForeground()`。
 
@@ -154,6 +161,12 @@ Android 13+ 应在合适时机请求 `POST_NOTIFICATIONS`，提供明确的房�
 6. 若实测确需 CPU / Wi-Fi 锁，按最小权限单独评估 `WAKE_LOCK` 等能力，严格配对 acquire / release；不要以“免 Root”为由默认申请所有后台或电池白名单权限。
 
 cpal Android 后端上线前还需验证 Android 上下文初始化、实际录音数据与回放、实时回调不阻塞、设备路由与 AEC 策略。桌面进程内录 / 系统音频捕获不能直接迁移为 Android 功能。
+
+### 5.3 Android MediaProjection 屏幕共享
+
+Android 屏幕发送使用独立的 [ANDROID-PROJECTION.md](ANDROID-PROJECTION.md) 路径：用户在可见 Activity 中主动授权 MediaProjection，前台服务和单一 owner 线程管理 VirtualDisplay/ImageReader；Rust manager 绑定当前 room/voice 身份、原始 operation 和发送撤权 root。ImageReader 图像经过严格 stride/容量检查后，以有界 RGBA ingress 进入现有软件 H.264/QUIC 媒体路径。共享不会自动申请麦克风、启动语音或采集系统声音。
+
+状态中的采集 `active` 需要当前原始身份、真实 preview 和 capture telemetry，首个 IDR 的 `publication=committed` 单独报告；停止、系统撤销、Activity/Service 销毁、房间或 voice 重建会先撤销原始发送许可，Java owner/picker/service 与 Rust worker 均确认清理后才允许重新开始。旋转和尺寸变化退休旧 generation，等待实际新帧和关键帧，不重新使用旧 ticket。当前实现是 CPU RGBA 和软件编码，不是 GPU 零拷贝、HDR 或硬件编码。Android 系统授权、受保护内容、OEM 后台策略、旋转/锁屏、功耗、跨设备 QUIC 与真实帧率仍需真机验收；编译、合成帧和 IPC mock 不替代设备证据。
 
 ## 6. 自建 Docker 协同服务器的网络边界
 

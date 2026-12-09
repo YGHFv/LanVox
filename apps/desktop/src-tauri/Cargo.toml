@@ -49,6 +49,10 @@ tauri-plugin-window-state = "=2.4.1"
 [dev-dependencies]
 async-trait = "0.1"
 lanvox-video = { path = "../../../crates/lanvox-video", features = ["capture-test-support"] }
+jni = "=0.21.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "=0.21.1"
 
 # Keep this excluded Tauri package standalone, including in nested git worktrees.
 [workspace]

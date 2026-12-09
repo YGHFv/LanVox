@@ -3,6 +3,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(any(target_os = "android", test, feature = "capture-test-support"))]
+pub mod android_capture;
 pub mod capture;
 pub mod capture_gate;
 #[cfg(feature = "capture-test-support")]
@@ -21,6 +23,11 @@ pub mod registry;
 pub mod session;
 pub mod timeline;
 
+#[cfg(any(target_os = "android", test, feature = "capture-test-support"))]
+pub use android_capture::{
+    prepare_android_capture, AndroidCaptureIngress, AndroidCaptureOptions, AndroidCaptureSlot,
+    AndroidFrameCapturer, AndroidImageTicket, AndroidRgbaLayout,
+};
 pub use capture::{list_capture_sources, CaptureSourceDescriptor, CaptureSourceKind};
 pub use capture_gate::{
     CaptureCloseReason, CaptureControl, CaptureEvent, CaptureGate, CaptureObserver, CapturePoll,
@@ -107,6 +114,8 @@ pub enum HardwareEncoderBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureSource {
+    /// Opaque operation telemetry, never a persisted source or MediaProjection grant.
+    AndroidProjection { operation_id: String },
     /// Native HWND. Strict production window sharing uses WGC without desktop fallback.
     Window { hwnd: u64, title: String },
     /// DXGI adapter/output identity; desktop duplication with GDI fallback.

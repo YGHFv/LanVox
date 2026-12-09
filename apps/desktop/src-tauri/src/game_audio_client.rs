@@ -430,6 +430,7 @@ impl GameAudioManager {
         };
         let descriptor = binding.descriptor.clone();
         let candidates = match &descriptor.source {
+            CaptureSource::AndroidProjection { .. } => return Err("unsupported_platform".into()),
             // A HWND may be reused while the original WGC item's Closed event
             // is still pending. Never re-pin it after video start.
             CaptureSource::Window { .. } => vec![(

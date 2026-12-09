@@ -35,6 +35,7 @@ import {
 import { useLanVoxStore, usePreference, type Preferences } from "../store/useLanVoxStore";
 import { VideoCanvas } from "./VideoCanvas";
 import { GameAudioPanel } from "./GameAudioPanel";
+import { RoomStageAndroid } from "./RoomStageAndroid";
 import { openViewerWindow } from "../lib/viewerWindow";
 import { useViewerFullscreen } from "../lib/useViewerFullscreen";
 import { measuredRttLabel, recommendationLabel, selectedMediaLabel } from "../lib/mediaPath";
@@ -779,7 +780,9 @@ export function RoomStage() {
             >{voicePending ? "启动中…" : voiceButton}</button>}
           </div>
         )}
-        <ScreenStage />
+        {isTauri && !platformInfo
+          ? <section className="panel stage-panel" aria-label="屏幕共享"><p role="status">正在检查屏幕共享支持…</p></section>
+          : nativeAndroidVoice ? <RoomStageAndroid /> : <ScreenStage />}
 
         <section className="panel participants-panel" aria-label="语音频道成员">
           <div className="panel-head">

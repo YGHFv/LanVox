@@ -74,11 +74,11 @@
 
 | 功能 | 当前实际边界 |
 | --- | --- |
-| Windows 采集与编码 | 阶段 16 源码已接 WindowStrict WGC → CPU RGBA → OpenH264；MonitorCompatible 保留 DXGI/GDI。窗口失败或关闭不回退桌面裁剪；WGC 系统资格仍不等于运行时成功，本地源码门槛已完成，新提交 CI 与真实窗口、设备验收边界见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。60／120 FPS 选项不是实测链路帧率承诺 |
+| Windows 采集与编码 | 阶段 16 源码已接 WindowStrict WGC → CPU RGBA → OpenH264；MonitorCompatible 保留 DXGI/GDI。窗口失败或关闭不回退桌面裁剪；WGC 系统资格仍不等于运行时成功，源码、自动门槛、归档推送及对应 CI 已完成，真实窗口、设备验收边界见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。60／120 FPS 选项不是实测链路帧率承诺 |
 | Windows 独立观看 | 已接入 GDI CPU 子窗口路径及 Canvas 回退，D3D11／wgpu swapchain、GPU 硬解与零拷贝仍待实现 |
 | 桌面透明 HUD | 阶段 21 已接入 Windows 原生只读状态悬浮层与设置显式入口，默认关闭；独占全屏、反作弊环境及物理输入兼容仍未验收。未提供游戏注入或图形 hook，详见 [GAME-OVERLAY.md](GAME-OVERLAY.md) |
 | 进程 loopback | 阶段 17 源码与自动化门槛已收口并归档推送；SHA `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba` 对应的 Windows、Android signed APK/AAB、Docker CI 三 job 均成功。Android codec 已链接，设备输出仍待验。manager 用例使用任务自有音源和合成视频，不证明真实 WGC 或物理扬声器；默认关闭，运行时能力及生命周期 gate 未确认则禁止开启。专用 API 文档最低 build 20348，不能以 20H1 代替。详见 [GAME-AUDIO.md](GAME-AUDIO.md) |
-| AEC／语音 FEC | AEC 尚未接入；Opus in-band FEC 已在阶段 13 按认证连接协商并检查真实 LBRR，无冗余时执行 PLC。FEC 丢包恢复不等于回声消除 |
+| AEC／语音 FEC | Stage22B 已接入可选 SpeexDSP 软件 AEC worker 与最终输出参考；普通构建默认关闭，真实设备保持 Unaligned／保真旁路。Opus in-band FEC 按认证连接协商并检查真实 LBRR，无冗余时执行 PLC。FEC 丢包恢复不等于回声消除 |
 | 降噪与静音省包 | RNNoise 已接入；兼容旧 `DeepFilterNet3` 选项的实现是轻量扩展器，未加载 DFN3 模型；静音省包采用 VAD，不等于编码器原生 DTX 或 FEC |
 | 视频码率 | OpenH264 允许正常码率跳帧；跳帧不消耗传输帧号，不作为编码故障触发 IDR 重试。阶段 9 已接入真实发送压力及保守策略恢复，桌面满队列时采集前跳帧；详见 [NETWORK-FEEDBACK.md](NETWORK-FEEDBACK.md)，仍不等于 GCC 或可用带宽估算 |
 
@@ -101,13 +101,13 @@
 
 ## 后续优化顺序
 
-阶段 17 的独立“共享伴音”面板已接入，保留视频和人声操作的各自生命周期。用户显式选择“该应用及子进程”或“除 LanVox 外的系统声音”，刷新原生选择后开启；缓存、导入、重入房和恢复不自动开启。界面区分首 PCM 的本地采集 live 与共享事务 committed，不把它们标为对端已听到。状态缺失或旧 DTO 显示未知并禁止开启，清理未确认禁止重试；停止携带精确 operation ID，旧响应不能停止或重放新操作。接收来源、伴音音量 0..200% 和 mute 独立于人声，deafen 提示已授权上行仍可能继续。浏览器不伪造系统伴音活动，Android 发送不可用；接收 codec 已链接，但 Android 真机输出尚未验证。
+阶段 17 的独立“共享伴音”面板已接入，保留视频和人声操作的各自生命周期。用户显式选择“该应用及子进程”或“除 LanVox 外的系统声音”，刷新原生选择后开启；缓存、导入、重入房和恢复不自动开启。界面区分首 PCM 的本地采集 live 与共享事务 committed，不把它们标为对端已听到。状态缺失或旧 DTO 显示未知并禁止开启，清理未确认禁止重试；停止携带精确 operation ID，旧响应不能停止或重放新操作。接收来源、伴音音量 0..200% 和 mute 独立于人声，deafen 提示已授权上行仍可能继续。浏览器不伪造系统伴音活动，Android 不发送进程 loopback；接收 codec 已链接，但 Android 真机输出尚未验证。
 
 提交前取消仅撤匹配的 pending 伴音，保留原 `has_game_audio=false` 视频；已提交后的停止才等待新 IDR 发布 false。精确取消与过期关闭由原生 publication 锁事务处理，旧操作不能关闭后继共享。界面仅在原生报告 `can_retry=true` 且当前支持/选择有效时允许重试：除清理和 worker 结束外，还要求当前 publication ready，不能只见 `cleanup_confirmed` 就启用按钮。
 
-阶段 17 自动门槛已完成：生产前端构建和 **124 项 Playwright** 通过。根工作区 **503 pass/6 ignored**（Core 126、Audio 93、Video 104）及根严格 lint通过；无默认 feature Audio 73/Core 115；game-only Audio **81 pass/3 ignored**、Core **123 pass**，见 `stage17-game-only-final.log`；voice-only Audio **85 pass/3 ignored**、Core **118 pass**，见 `stage17-voice-only.log`。Tauri 常规 **75 pass/4 ignored**、native COM/FTM 和任务自有 include 捕获各 **1 pass**，Tauri 严格 lint及 Android ARM64 Rust check 通过。manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；记录 L400、L800、R400、R800 四个频率能量值；至少四帧同时满足 L400>10、R800>10、L400>4×L800、R800>4×R400，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。Stage17 已归档并推送，远端 SHA `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba` 的 CI run `48137988577` 三 job 全部成功；Android codec 已链接，外部设备验收仍待完成。音画共同 clock/统一调度独立后续实施，当前未实现。完整日志索引见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。Stage16 的 113 项为历史门槛，不与 124 项重复累计。
+阶段 17 自动门槛已完成：生产前端构建和 **124 项 Playwright** 通过。根工作区 **503 pass/6 ignored**（Core 126、Audio 93、Video 104）及根严格 lint通过；无默认 feature Audio 73/Core 115；game-only Audio **81 pass/3 ignored**、Core **123 pass**，见 `stage17-game-only-final.log`；voice-only Audio **85 pass/3 ignored**、Core **118 pass**，见 `stage17-voice-only.log`。Tauri 常规 **75 pass/4 ignored**、native COM/FTM 和任务自有 include 捕获各 **1 pass**，Tauri 严格 lint及 Android ARM64 Rust check 通过。manager 到真实 QUIC peer 的端到端 **1 项通过**：captured=16、encoded=16、admitted=15；记录 L400、L800、R400、R800 四个频率能量值；至少四帧同时满足 L400>10、R800>10、L400>4×L800、R800>4×R400，确认 frames_decoded>0 且视频尺寸为 160×90，并验证 exact join 与 peer metadata false。合成视频不证明真实 WGC，receiver stereo PCM 不证明物理扬声器发声。Stage17 已归档并推送，远端 SHA `1fdb14f5ab0e049cfb5617b1622ba4117ec9dfba` 的 CI run `48137988577` 三 job 全部成功；Android codec 已链接，外部设备验收仍待完成；Stage22B 的 SpeexDSP AEC worker 已接线，但真实设备保持 Unaligned／旁路。音画共同 clock/统一调度独立后续实施，当前未实现。完整日志索引见 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)。Stage16 的 113 项为历史门槛，不与 124 项重复累计。
 
-阶段 16 已增加原生采集状态投影：仅 `capture_state=active` 且 `preview_valid=true` 显示 LIVE，等待首帧与 resize 不用目标分辨率冒充实际尺寸；旧后端缺字段显示未知。启动/停止、源列表刷新与迟到 JPEG 绘制分别检查显示代和 source generation，关闭后要求重新选择源；资源退出未确认单独显示。前端生产构建与全量 113 项回归通过，阶段 16 的两套 Rust 测试、严格 Clippy、Android ARM64 Rust check 等本地源码门槛也已完成；WARP 资源 smoke 未调用 StartCapture。新提交 CI、真实 WGC 窗口和音频设备、手机验收仍待执行，完整证据见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。本地归档正在准备至 `.packaging/archives/20261209-strict-window-capture/`，不代表已发布安装包。
+阶段 16 已增加原生采集状态投影：仅 `capture_state=active` 且 `preview_valid=true` 显示 LIVE，等待首帧与 resize 不用目标分辨率冒充实际尺寸；旧后端缺字段显示未知。启动/停止、源列表刷新与迟到 JPEG 绘制分别检查显示代和 source generation，关闭后要求重新选择源；资源退出未确认单独显示。前端生产构建与全量 113 项回归通过，阶段 16 的两套 Rust 测试、严格 Clippy、Android ARM64 Rust check 等本地源码门槛也已完成；WARP 资源 smoke 未调用 StartCapture。源码 `cac5da7e97dc11d2a2245c57ec12b4efa00f9480` 已归档推送，CI run `48114774532` 三 job 成功；真实 WGC 窗口、音频设备和手机验收仍待执行，完整证据见 [WINDOW-CAPTURE.md](WINDOW-CAPTURE.md)。该归档不等于设备验收或新版本发布。
 
 1. **原生渲染验收与演进**：先验证 Windows GDI 子窗口实际像素、颜色、布局、资源释放及回退，再对接 D3D11／wgpu 原生表面；全屏和小窗继续复用同一源。当前不能称为零拷贝或 60/120FPS 全链路实时渲染。
 2. **编码与传输**：验证 OpenH264 正常跳帧及动态目标设置，再接入真实带宽反馈与硬编解码能力实测；端到端延迟需建立可校准的测量方法。已有阶段耗时不能替代端到端指标，已有帧率选项也不代表实际观看帧率承诺。

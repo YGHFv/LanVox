@@ -156,6 +156,9 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./scripts/build-android.ps1
+      - name: Test production Android projection policy on JVM
+        shell: pwsh
+        run: ./scripts/test-android-projection-policy.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: lanvox-android-arm64-${{ github.sha }}

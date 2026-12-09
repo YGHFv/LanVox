@@ -322,3 +322,53 @@ impl crate::mobile_voice::NativeVoice for AndroidVoice {
         })
     }
 }
+#[cfg(target_os = "android")]
+pub(crate) fn setup_projection(
+    app: &tauri::AppHandle,
+    manager: std::sync::Arc<crate::android_screen_share::AndroidScreenShareManager>,
+) {
+    crate::android_screen_share::install_jni(&manager);
+    manager.setup(std::sync::Arc::new(AndroidProjection {
+        handle: app.state::<NativeBridge<tauri::Wry>>().0.clone(),
+    }));
+}
+#[cfg(target_os = "android")]
+struct AndroidProjection {
+    handle: tauri::plugin::PluginHandle<tauri::Wry>,
+}
+#[cfg(target_os = "android")]
+impl crate::android_screen_share::NativeProjection for AndroidProjection {
+    fn prepare(
+        &self,
+        operation: String,
+        config: crate::android_screen_share::AndroidScreenShareConfig,
+    ) -> crate::android_screen_share::NativeTask<'_, Result<(), ()>> {
+        Box::pin(async move {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Scheduled {
+                scheduled: bool,
+            }
+            let reply:Scheduled=self.handle.run_mobile_plugin_async("prepareProjection",serde_json::json!({
+                "operation":operation,"max_width":config.max_width,"max_height":config.max_height,
+                "target_fps":config.target_fps
+            })).await.map_err(|_|())?;
+            if reply.scheduled {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+    }
+    fn stop(&self, operation: String) -> crate::android_screen_share::NativeTask<'_, ()> {
+        Box::pin(async move {
+            let _: Result<serde_json::Value, _> = self
+                .handle
+                .run_mobile_plugin_async(
+                    "stopProjection",
+                    serde_json::json!({"operation":operation}),
+                )
+                .await;
+        })
+    }
+}

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "voice_session_lifetime_tests.rs"]
+mod session_lifetime_tests;
+
 use crate::voice_auth::{VoicePeerAnnouncement, VOICE_PEER_AUTH_MAX_SKEW_MS};
 use async_trait::async_trait;
 #[cfg(feature = "opus-voice")]

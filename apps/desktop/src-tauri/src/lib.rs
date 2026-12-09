@@ -20,6 +20,9 @@ use lanvox_video::{
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 
+#[cfg(any(target_os = "android", test))]
+mod android_projection_jni;
+mod android_screen_share;
 mod credential_vault;
 mod game_audio_client;
 mod game_overlay;
@@ -929,10 +932,20 @@ impl VideoPacketForwarder {
         engine: Arc<LanVoxEngine>,
         source: Option<Arc<MediaSendAuthority>>,
     ) -> Option<Self> {
+        let _runtime = tokio::runtime::Handle::try_current().ok()?;
+        let lease = engine.begin_local_stream();
+        Self::start_reserved(engine, source, lease)
+    }
+
+    fn start_reserved(
+        engine: Arc<LanVoxEngine>,
+        source: Option<Arc<MediaSendAuthority>>,
+        lease: Option<LocalStreamLease>,
+    ) -> Option<Self> {
         // Synchronous embedders/tests still get local capture without a runtime.
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let keyframe_requested = Arc::new(AtomicBool::new(false));
-        let publication = engine.begin_local_stream().map(|lease| {
+        let publication = lease.map(|lease| {
             Arc::new(StreamPublication {
                 engine: engine.clone(),
                 lease: Mutex::new(lease),
@@ -1298,6 +1311,7 @@ struct ScreenShareManager {
     session: Option<ScreenShareSession>,
     frame_timeline: FrameTimeline,
     owner: Option<lanvox_video::WgcCaptureOwner>,
+    android_operation: Option<String>,
     gate: Option<CaptureGate>,
     source_authority: Option<Arc<MediaSendAuthority>>,
     last_telemetry: VideoTelemetry,
@@ -1313,7 +1327,7 @@ impl ScreenShareManager {
         forwarder: Option<VideoPacketForwarder>,
     ) -> Result<VideoTelemetry, String> {
         self.stop();
-        if self.owner.is_some() {
+        if self.owner.is_some() || self.android_operation.is_some() {
             return Err("previous capture owner cleanup is unconfirmed".into());
         }
         self.start_prepared(descriptor, capturer, config, forwarder)
@@ -1369,12 +1383,15 @@ impl ScreenShareManager {
             })
             .map_err(|_| "capture presentation generation exhausted".to_string())?;
         pipeline.set_capture_identity(
-            if self.gate.is_some() {
+            if descriptor.kind == CaptureSourceKind::AndroidProjection {
+                "android_mediaprojection_cpu"
+            } else if self.gate.is_some() {
                 "wgc_cpu"
             } else {
                 match descriptor.kind {
                     CaptureSourceKind::Monitor => "desktop_compatible",
                     CaptureSourceKind::Window => "synthetic",
+                    CaptureSourceKind::AndroidProjection => "android_mediaprojection_cpu",
                 }
             },
             generation.to_string(),
@@ -1408,7 +1425,8 @@ impl ScreenShareManager {
                 self.owner.take();
             }
         }
-        telemetry.capture_cleanup_confirmed = self.owner.is_none();
+        telemetry.capture_cleanup_confirmed =
+            self.owner.is_none() && self.android_operation.is_none();
         telemetry.active = false;
         telemetry.preview_valid = false;
         telemetry.capture_state = if telemetry.last_error.is_some() {
@@ -1431,8 +1449,9 @@ impl ScreenShareManager {
             .as_ref()
             .map(ScreenShareSession::telemetry)
             .unwrap_or_else(|| self.last_telemetry.clone());
-        telemetry.capture_cleanup_confirmed =
-            self.session.is_none() && self.owner.as_ref().is_none_or(|owner| owner.is_finished());
+        telemetry.capture_cleanup_confirmed = self.session.is_none()
+            && self.owner.as_ref().is_none_or(|owner| owner.is_finished())
+            && self.android_operation.is_none();
         telemetry
     }
 
@@ -1447,6 +1466,9 @@ struct AppState {
     game_audio: Arc<game_audio_client::GameAudioManager>,
     overlay: Arc<game_overlay::OverlayManager>,
     screen_share: Arc<Mutex<ScreenShareManager>>,
+    #[cfg_attr(all(test, not(target_os = "android")), allow(dead_code))]
+    #[cfg(any(target_os = "android", test))]
+    android_share: Arc<android_screen_share::AndroidScreenShareManager>,
     #[cfg(windows)]
     native_viewer: Arc<native_viewer::NativeViewerManager>,
     #[cfg(target_os = "android")]
@@ -1464,6 +1486,11 @@ impl Default for AppState {
             ptt: global_ptt::GlobalPttManager::new(Arc::clone(&engine)),
             overlay: game_overlay::OverlayManager::new(Arc::clone(&engine)),
             game_audio,
+            #[cfg(any(target_os = "android", test))]
+            android_share: android_screen_share::AndroidScreenShareManager::new(
+                engine.clone(),
+                screen_share.clone(),
+            ),
             engine,
             screen_share,
             #[cfg(windows)]
@@ -1566,8 +1593,11 @@ impl AppState {
         // so concurrent starts cannot leave an older worker running.
         self.game_audio.revoke();
         let mut manager = self.screen_share.lock().unwrap_or_else(|e| e.into_inner());
+        if manager.android_operation.is_some() {
+            return Err("previous capture owner cleanup is unconfirmed".into());
+        }
         manager.stop();
-        if manager.owner.is_some() {
+        if manager.owner.is_some() || manager.android_operation.is_some() {
             return Err(
                 "previous capture owner cleanup is unconfirmed; retry stop before starting".into(),
             );
@@ -1985,6 +2015,53 @@ async fn start_screen_share(
 }
 
 #[tauri::command]
+fn get_android_screen_share_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<android_screen_share::AndroidScreenShareStatus, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "projection_unavailable")?;
+    #[cfg(target_os = "android")]
+    return Ok(state.android_share.status());
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = state;
+        Ok(android_screen_share::AndroidScreenShareStatus::unsupported())
+    }
+}
+
+#[tauri::command]
+fn start_android_screen_share(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    config: android_screen_share::AndroidScreenShareConfig,
+) -> Result<android_screen_share::AndroidScreenShareStatus, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "projection_unavailable")?;
+    #[cfg(target_os = "android")]
+    return state.android_share.start(config);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (state, config);
+        Err("unsupported_platform".into())
+    }
+}
+
+#[tauri::command]
+fn stop_android_screen_share(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    operation_id: String,
+) -> Result<android_screen_share::AndroidScreenShareStatus, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "projection_unavailable")?;
+    #[cfg(target_os = "android")]
+    return Ok(state.android_share.stop(&operation_id));
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (state, operation_id);
+        Ok(android_screen_share::AndroidScreenShareStatus::unsupported())
+    }
+}
+
+#[tauri::command]
 fn stop_screen_share(state: State<'_, AppState>) -> VideoTelemetry {
     state.stop_screen_share()
 }
@@ -2213,6 +2290,11 @@ pub fn run() {
             ptt,
             game_audio,
             overlay,
+            #[cfg(any(target_os = "android", test))]
+            android_share: android_screen_share::AndroidScreenShareManager::new(
+                engine.clone(),
+                screen_share.clone(),
+            ),
             screen_share,
             #[cfg(windows)]
             native_viewer: Arc::default(),
@@ -2225,6 +2307,10 @@ pub fn run() {
             {
                 *app.state::<AppState>().mobile_voice.lock().unwrap() =
                     Some(mobile::voice_supervisor(app.handle(), engine.clone()));
+                mobile::setup_projection(
+                    app.handle(),
+                    app.state::<AppState>().android_share.clone(),
+                );
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Some(window) = app.get_webview_window("main") {
@@ -2355,6 +2441,9 @@ pub fn run() {
             get_voice_codec_status,
             start_screen_share,
             stop_screen_share,
+            get_android_screen_share_status,
+            start_android_screen_share,
+            stop_android_screen_share,
             get_video_telemetry,
             get_video_preview_frame,
             get_video_viewer_frame,

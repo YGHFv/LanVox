@@ -99,6 +99,15 @@ try {
         $missing = @($bundled[$name].Imports | Where-Object { -not $available.Contains($_) } | Sort-Object)
         if ($missing.Count -gt 0) { throw "$name has unresolved strong imports: $($missing -join ', ')" }
     }
+    # Kotlin external methods are resolved at runtime, so unresolved-import checks
+    # cannot catch a missing/hidden JNI export. Require them on the app library.
+    foreach ($method in @('nativeOperationCurrent', 'nativeSurfaceReady', 'nativeReserveImage',
+            'nativeSubmitImage', 'nativeDropImage', 'nativeBeginResize', 'nativeRevoke', 'nativeOwnerClosed')) {
+        $symbol = "Java_com_ygvlive_lanvox_ProjectionNativeBridge_$method"
+        if (-not $bundled[$main].Exports.Contains($symbol)) {
+            throw "$main is missing required Projection JNI export: $symbol"
+        }
+    }
     Write-Host "Native verification passed: $([IO.Path]::GetFileName($Package)) ($($bundled.Count) ARM64 libraries, C++ runtime, API 24 imports, 16 KB ELF alignment)."
 } finally {
     if ($null -ne $archive) { $archive.Dispose() }

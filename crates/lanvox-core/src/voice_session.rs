@@ -37,6 +37,17 @@ const VIDEO_RECEIVE_QUEUE_CAPACITY: usize = 256;
 const MEMBER_PACKET_LIMIT: usize = 1200;
 const MEMBER_CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Owned only by the four indispensable session-wide workers. A peer dial or
+/// peer receive/send task ending is normal and must not retire this lifetime.
+/// Construct before spawn so even a future dropped before its first poll owns
+/// the exact original retirement. Blocking tasks keep it until actual exit.
+struct SessionWorkerLifetime(Arc<crate::game_audio::GameVoiceLifetime>);
+impl Drop for SessionWorkerLifetime {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceCodecKind {
@@ -457,6 +468,7 @@ impl VoiceSession {
             retired: Arc::new(Mutex::new(BTreeSet::new())),
         };
         let video_decoder = {
+            let lifetime = SessionWorkerLifetime(game_lifetime.clone());
             let registry = remote_video.clone();
             let stopped = stopped.clone();
             let shutdown = decoder_shutdown.clone();
@@ -464,6 +476,7 @@ impl VoiceSession {
             // Reassembly/decoding is CPU work, never done in the voice receive
             // loop or on an audio callback. One bounded worker per session.
             tokio::task::spawn_blocking(move || {
+                let _lifetime = lifetime;
                 loop {
                     if stopped.load(Ordering::Acquire) {
                         break;
@@ -498,6 +511,7 @@ impl VoiceSession {
             })
         };
         let acceptor = {
+            let lifetime = SessionWorkerLifetime(game_lifetime.clone());
             let endpoint = endpoint.clone();
             let trusted = trusted.clone();
             let connections = connections.clone();
@@ -505,6 +519,7 @@ impl VoiceSession {
             let local = local_peer_id.clone();
             let stopped = stopped.clone();
             tokio::spawn(async move {
+                let _lifetime = lifetime;
                 loop {
                     match endpoint.accept().await {
                         Ok(peer) => {
@@ -535,9 +550,11 @@ impl VoiceSession {
             })
         };
         let sender = {
+            let lifetime = SessionWorkerLifetime(game_lifetime.clone());
             let channels = channels.clone();
             let connections = connections.clone();
             tokio::spawn(async move {
+                let _lifetime = lifetime;
                 let mut tick = tokio::time::interval(Duration::from_millis(5));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
@@ -589,9 +606,11 @@ impl VoiceSession {
             })
         };
         let recovery = {
+            let lifetime = SessionWorkerLifetime(game_lifetime.clone());
             let registry = remote_video.clone();
             let connections = connections.clone();
             tokio::spawn(async move {
+                let _lifetime = lifetime;
                 let mut tick = tokio::time::interval(Duration::from_millis(200));
                 loop {
                     tick.tick().await;
