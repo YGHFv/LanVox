@@ -2,6 +2,8 @@
 
 应用 ID 为 `com.ygvlive.lanvox`。当前发布目标为 Windows x64（NSIS EXE、MSI）、Android ARM64（签名 APK、AAB）和 Linux amd64 Docker Server。
 
+Linux 桌面另有 Ubuntu 22.04 x64 测试与 `.deb` 构建检查，当前阶段与真实 runner 结果见 [LINUX.md](LINUX.md)。普通 CI 的 Linux 包仅作 workflow artifact；可复用 Release 检查不导出 Linux 分发包，诊断证据也不进入 Release 的 `lanvox-*` 资产收集。
+
 ## 自动化流程
 
 - `.github/workflows/ci.yml`：main 提交、PR、手动运行时，执行两个 Rust 工作区的格式检查、测试和严格 Clippy，前端生产构建、打包脚本契约测试，以及 Docker 构建与实际 HTTP 预置房间检查。main 提交与 main 上手动运行还生成 Windows NSIS/MSI、使用现有正式签名 secrets 的 Android ARM64 APK/AAB，以及可导入的 Docker 镜像。三个平台独立运行，成功后各自上传 artifacts；PR 不接触签名 secrets 或生成分发包。

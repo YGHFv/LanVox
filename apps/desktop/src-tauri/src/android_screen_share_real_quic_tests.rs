@@ -144,7 +144,10 @@ mod android_screen_share_tests {
         ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
             assert!(matches!(port, 19443 | 19444));
             let logical = SocketAddr::new(self.endpoint.virtual_addr.ip(), port);
-            let socket = tokio::net::UdpSocket::bind(logical).await?;
+            // Keep overlay addresses stable while each media rebuild gets a
+            // fresh physical port. Delayed datagrams from a retired endpoint
+            // must not enter its successor through host socket port reuse.
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
             self.routes
                 .write()
                 .unwrap()
@@ -194,7 +197,17 @@ mod android_screen_share_tests {
         })
         .await
         .unwrap_or_else(|error| {
-            panic!("real authenticated QUIC peer {peer} did not connect: {error}")
+            // This fixture uses synthetic identities. Print only its bounded
+            // messages, never the complete snapshot containing a room ticket.
+            panic!(
+                "real authenticated QUIC peer {peer} did not connect: {error}; messages={:?}",
+                engine
+                    .snapshot()
+                    .logs
+                    .iter()
+                    .map(|entry| &entry.message)
+                    .collect::<Vec<_>>()
+            )
         });
     }
 

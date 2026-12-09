@@ -1373,6 +1373,12 @@ mod tests {
         assert!(!policy.candidate(pressed()));
         assert!(!policy.tick(released(), start + WATCHDOG * 4, true));
         assert!(policy.candidate(pressed()));
+        policy.granted();
+        policy.reset(start + WATCHDOG * 5);
+        assert!(!policy.tick(pressed(), start + WATCHDOG * 6, true));
+        assert!(!policy.candidate(pressed()));
+        policy.tick(released(), start + WATCHDOG * 7, true);
+        assert!(policy.candidate(pressed()));
     }
 
     #[test]

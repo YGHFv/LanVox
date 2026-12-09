@@ -21,6 +21,8 @@ Stage24A 先建立真实 Ubuntu 22.04 x64 Tauri 检查与 Debian 打包基线。
 
 第一条桌面构建链固定 **Ubuntu 22.04 x86_64**，Rust **1.92.0**、Node.js **22**、pnpm **10.28.0**，使用仓库锁文件。选择较旧 glibc 基线避免用 Ubuntu 24.04 产物冒充 22.04 兼容包；这不意味着已支持所有 Debian/Ubuntu 版本、ARM64、RPM 或 AppImage。
 
+EasyTier 的 proto3 optional 字段需要 `protoc` 3.15 或更新版本；CI 固定 29.3，与 Windows lane 一致。Ubuntu 22.04 自带编译器版本不足，不能仅安装 `protobuf-compiler` 就认为工具链完整；标准 `timestamp.proto` 导入由 `libprotobuf-dev` 提供，并在 CI 和脚本中预检。
+
 以下为 CI/维护者需要预先准备的包清单。配套脚本不会安装软件、下载 SDK 或工具、修改系统网络或启动服务。本机 Windows 不执行这些依赖安装：
 
 ```text
