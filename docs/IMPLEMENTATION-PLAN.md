@@ -558,6 +558,8 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 
 独立提交 `f1de4ea` 新增可选 Linux CPU/RSS 进程树采样器、18 项合成 fixture 回归和 CI 入口，使用方法见 [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.md)。本机合成测试、帮助入口、diff/actionlint 通过，没有真实采样。工具保守处理 PID 复用、祖先链、读取间隙与扫描时间；100% CPU 为一个逻辑核，RSS 汇总重复计算共享页。最长单轮 1 小时，不满足连续 4 小时验收；拷贝、IPC、编码、队列和实际性能仍未测。
 
+`13259d1` 最终 Windows 也成功，整轮仍因 Linux 失败。发送 EPERM 修复提交 `2bc262c1c94fd62e0d84c6ca263b94daa956caf0` 的 [CI 48360807247](https://github.com/YGHFv/LanVox/actions/runs/48360807247) 最终 Windows、Android、Docker 成功；Linux 根 workspace、严格 lint、legacy、可选 AEC 及 Tauri 测试通过，其中 core 149 passed、Tauri 111 passed / 2 ignored，四项 Linux EPERM 回归全部实际执行通过。Linux 在 Tauri all-targets strict Clippy 因私有 fixture 的 HOME 比较临时构造 PathBuf（cmp_owned）失败；实际 keyring 和 deb 门槛仍未执行。后续只改为借用 Path 比较，保留相同隔离守卫；本机独立 clippy-driver 比较表达式 probe 与格式/空白检查通过，完整 Linux lint 与 keyring 仍待下一 SHA，不借用 Windows cfg 排除结果。
+
 ## 2026-12-10 阶段24C1：原始像素入口（本机门槛通过，原生集成待实施）
 
 新增 Linux raw slice→owned RGBA 入口与真实 CaptureGate 票据，RGBA/BGRA/RGBx/BGRx 转换、尺寸/stride/chunk 范围检查、单在途票/latest1、跨 resize 原 stamp 退役和回调后复核。每 epoch 绑定尺寸与格式，同尺寸格式变化仍需新 stamp；独立 Instant 原点跨 resize 保留，timing=None，不把 Linux 时间放入 QPC 字段。capturer Drop 关闭原 source，弱 slot 不保留 owner；没有把该关闭当作原生资源 join。详见 [LINUX-RAW-CAPTURE.md](LINUX-RAW-CAPTURE.md)。

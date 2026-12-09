@@ -4,7 +4,10 @@ use super::{
     linux, run_queue, Action, Reply, Request, StoredDockerCredential, CORRUPT, UNAVAILABLE,
 };
 use secret_service::{EncryptionType, SecretService};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 fn proc_starttime(stat: &str, pid: u32) -> Option<u64> {
@@ -45,8 +48,9 @@ fn assert_private_fixture(with_daemon: bool) {
     assert!(fixture.canonicalize().is_ok_and(|path| path == fixture));
     assert!(std::fs::read_to_string(fixture.join("fixture-marker"))
         .is_ok_and(|value| value == "LanVox isolated vault test fixture v1\n"));
+    let expected_home = fixture.join("home");
     assert!(
-        std::env::var_os("HOME").is_some_and(|home| PathBuf::from(home) == fixture.join("home"))
+        std::env::var_os("HOME").is_some_and(|home| Path::new(&home) == expected_home.as_path())
     );
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("Missing private bus");
     let expected = format!("unix:path={}", fixture.join("bus").display());
