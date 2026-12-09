@@ -1,0 +1,816 @@
+//! ScreenCast protocol precursor. No connection is made until a caller supplies
+//! a dedicated connection; this module is not wired to desktop commands.
+// The private adapter is deliberately compiled on Linux before manager integration.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::future::{poll_fn, Future};
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use zbus::export::futures_core::Stream;
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, ObjectPath, OwnedObjectPath, OwnedVariant,
+    Variant,
+};
+
+const SERVICE: &str = "org.freedesktop.portal.Desktop";
+const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const SESSION: &str = "org.freedesktop.portal.Session";
+const DBUS: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const MAX_BODY: usize = 65536;
+const METHOD_TIMEOUT: Duration = Duration::from_secs(15);
+const INTERACTION_TIMEOUT: Duration = Duration::from_secs(300);
+static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
+type Results = HashMap<String, OwnedVariant>;
+type MethodTask = JoinHandle<zbus::Result<Message>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PortalError {
+    Cancelled,
+    Unavailable,
+    Protocol,
+    SessionClosed,
+    OwnerChanged,
+    Disconnected,
+    TimedOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PortalStream {
+    pub node: u32,
+    pub serial: Option<u64>,
+    /// Compositor coordinates, never a negotiated native pixel size.
+    pub compositor_size: Option<(i32, i32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PortalStatus {
+    Pending,
+    Ready(PortalStream),
+    Ended(PortalError),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CleanupOutcome {
+    pub session_closed: bool,
+    pub request_closed: bool,
+    pub client_disconnected: bool,
+    /// Local dispatched method future completed; not proof of remote closure.
+    pub method_settled: bool,
+}
+
+struct Shared {
+    status: PortalStatus,
+    revoked: bool,
+}
+
+/// Dropping this handle requests cancellation; the retained owner task continues
+/// bounded cleanup. Only stop_and_wait acknowledges the joined local owner.
+pub(super) struct OwnedScreenCast {
+    shared: Arc<Mutex<Shared>>,
+    cancel: watch::Sender<bool>,
+    task: Option<JoinHandle<CleanupOutcome>>,
+}
+
+impl OwnedScreenCast {
+    /// The connection must be dedicated to this operation. Teardown closes it,
+    /// including any caller-retained clones. Parent export lifetime stays outside.
+    pub fn start(connection: Connection, parent: String) -> Result<Self, PortalError> {
+        if parent.len() > 512
+            || !(parent.starts_with("x11:") || parent.starts_with("wayland:"))
+            || parent
+                .split_once(':')
+                .is_none_or(|(_, value)| value.is_empty())
+            || parent.contains('\0')
+        {
+            return Err(PortalError::Protocol);
+        }
+        let id = NEXT_OPERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| PortalError::Unavailable)?;
+        let shared = Arc::new(Mutex::new(Shared {
+            status: PortalStatus::Pending,
+            revoked: false,
+        }));
+        let (cancel, receiver) = watch::channel(false);
+        let state = shared.clone();
+        let task = tokio::spawn(async move {
+            let mut owner = Owner::new(connection, receiver, state, id);
+            let result = owner.run(parent).await;
+            if let Err(reason) = result {
+                owner.revoke(reason);
+            }
+            owner.cleanup().await
+        });
+        Ok(Self {
+            shared,
+            cancel,
+            task: Some(task),
+        })
+    }
+
+    pub fn status(&self) -> PortalStatus {
+        self.shared.lock().unwrap().status.clone()
+    }
+    pub fn is_current(&self) -> bool {
+        !self.shared.lock().unwrap().revoked
+    }
+    pub fn cancel(&self) {
+        let mut state = self.shared.lock().unwrap();
+        if !state.revoked {
+            state.revoked = true;
+            state.status = PortalStatus::Ended(PortalError::Cancelled);
+        }
+        self.cancel.send_replace(true);
+    }
+    pub async fn stop_and_wait(mut self) -> CleanupOutcome {
+        self.cancel();
+        match self.task.take().expect("owned cleanup task").await {
+            Ok(outcome) => outcome,
+            Err(_) => CleanupOutcome::default(),
+        }
+    }
+}
+impl Drop for OwnedScreenCast {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+struct Owner {
+    connection: Connection,
+    cancel: watch::Receiver<bool>,
+    shared: Arc<Mutex<Shared>>,
+    id: u64,
+    unique_owner: Option<String>,
+    signals: Option<MessageStream>,
+    changes: Option<MessageStream>,
+    session: Option<OwnedObjectPath>,
+    request: Option<OwnedObjectPath>,
+    response: Option<(u32, Results)>,
+    response_seen: bool,
+    session_closed: bool,
+    method: Option<MethodTask>,
+    owner_setup_changed: bool,
+    reason: Option<PortalError>,
+    version: u32,
+}
+
+impl Owner {
+    fn new(
+        connection: Connection,
+        cancel: watch::Receiver<bool>,
+        shared: Arc<Mutex<Shared>>,
+        id: u64,
+    ) -> Self {
+        Self {
+            connection,
+            cancel,
+            shared,
+            id,
+            unique_owner: None,
+            signals: None,
+            changes: None,
+            session: None,
+            request: None,
+            response: None,
+            response_seen: false,
+            session_closed: false,
+            method: None,
+            owner_setup_changed: false,
+            reason: None,
+            version: 0,
+        }
+    }
+    fn revoke(&mut self, reason: PortalError) {
+        self.reason.get_or_insert(reason);
+        let mut state = self.shared.lock().unwrap();
+        if !state.revoked {
+            state.revoked = true;
+            state.status = PortalStatus::Ended(reason);
+        }
+    }
+    fn cancelled(&self) -> bool {
+        *self.cancel.borrow() || self.shared.lock().unwrap().revoked
+    }
+
+    async fn run(&mut self, parent: String) -> Result<(), PortalError> {
+        if self.cancelled() {
+            return Err(PortalError::Cancelled);
+        }
+        // Register owner changes before resolving the well-known name.
+        let changes = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(DBUS)
+            .path(DBUS_PATH)
+            .interface(DBUS)
+            .member("NameOwnerChanged")
+            .arg(0, SERVICE)
+            .build()
+            .map_err(|_| PortalError::Protocol)?;
+        let connection = self.connection.clone();
+        self.changes = Some(
+            self.drive(
+                async move {
+                    MessageStream::for_match_rule(changes, &connection, NonZeroUsize::new(16)).await
+                },
+                METHOD_TIMEOUT,
+                true,
+            )
+            .await?
+            .map_err(|_| PortalError::Unavailable)?,
+        );
+        let owner = self.resolve_owner().await?;
+        if self.owner_setup_changed {
+            return Err(PortalError::OwnerChanged);
+        }
+        self.unique_owner = Some(owner.clone());
+        let signals = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(owner.as_str())
+            .path_namespace(DESKTOP)
+            .build()
+            .map_err(|_| PortalError::Protocol)?;
+        let connection = self.connection.clone();
+        self.signals = Some(
+            self.drive(
+                async move {
+                    MessageStream::for_match_rule(signals, &connection, NonZeroUsize::new(16)).await
+                },
+                METHOD_TIMEOUT,
+                true,
+            )
+            .await?
+            .map_err(|_| PortalError::Unavailable)?,
+        );
+        if self.resolve_owner().await? != owner {
+            return Err(PortalError::OwnerChanged);
+        }
+        self.version = self.property("version").await?;
+        if self.version < 1 {
+            return Err(PortalError::Unavailable);
+        }
+        let types = self.property("AvailableSourceTypes").await? & 3;
+        if types == 0 {
+            return Err(PortalError::Unavailable);
+        }
+        let cursor = if self.version >= 2 {
+            let modes = self.property("AvailableCursorModes").await?;
+            if modes & 2 != 0 {
+                Some(2u32)
+            } else if modes & 1 != 0 {
+                Some(1)
+            } else {
+                return Err(PortalError::Unavailable);
+            }
+        } else {
+            None
+        };
+        let sender = self
+            .connection
+            .unique_name()
+            .ok_or(PortalError::Protocol)?
+            .to_string();
+        let session_token = format!("lvx_{}_session", self.id);
+        self.session = Some(owned_path(&sender, "session", &session_token)?);
+        let token = format!("lvx_{}_create", self.id);
+        let create = HashMap::from([
+            ("handle_token", string_value(&token)),
+            ("session_handle_token", string_value(&session_token)),
+        ]);
+        let results = self.request("CreateSession", &token, (create,)).await?;
+        if session_result(&results)? != *self.session.as_ref().unwrap() {
+            return Err(PortalError::Protocol);
+        }
+        let session = self.session.as_ref().unwrap().clone();
+        let token = format!("lvx_{}_select", self.id);
+        let mut options = HashMap::from([
+            ("handle_token", string_value(&token)),
+            ("types", OwnedVariant::from(types)),
+            ("multiple", OwnedVariant::from(false)),
+        ]);
+        if let Some(cursor) = cursor {
+            options.insert("cursor_mode", OwnedVariant::from(cursor));
+        }
+        if self.version >= 4 {
+            options.insert("persist_mode", OwnedVariant::from(0u32));
+        }
+        self.request("SelectSources", &token, (session.clone(), options))
+            .await?;
+        let token = format!("lvx_{}_start", self.id);
+        let options = HashMap::from([("handle_token", string_value(&token))]);
+        let results = self
+            .request("Start", &token, (session, parent, options))
+            .await?;
+        let stream = stream_result(results, self.version)?;
+        self.drain_queued()?;
+        {
+            let mut state = self.shared.lock().unwrap();
+            if state.revoked || *self.cancel.borrow() {
+                return Err(PortalError::Cancelled);
+            }
+            state.status = PortalStatus::Ready(stream);
+        }
+        // Keep Closed/owner/disconnect subscriptions alive throughout the lease.
+        loop {
+            self.one_event(None, true).await?;
+        }
+    }
+
+    async fn resolve_owner(&mut self) -> Result<String, PortalError> {
+        let connection = self.connection.clone();
+        let reply = self
+            .drive(
+                async move {
+                    connection
+                        .call_method(
+                            Some(DBUS),
+                            DBUS_PATH,
+                            Some(DBUS),
+                            "GetNameOwner",
+                            &(SERVICE,),
+                        )
+                        .await
+                },
+                METHOD_TIMEOUT,
+                true,
+            )
+            .await?
+            .map_err(|_| PortalError::Unavailable)?;
+        if reply.header().sender().map(|s| s.as_str()) != Some(DBUS)
+            || reply.body().len() > MAX_BODY
+        {
+            return Err(PortalError::Protocol);
+        }
+        let name: String = reply
+            .body()
+            .deserialize()
+            .map_err(|_| PortalError::Protocol)?;
+        if !name.starts_with(':') {
+            return Err(PortalError::Protocol);
+        }
+        Ok(name)
+    }
+
+    async fn property(&mut self, name: &'static str) -> Result<u32, PortalError> {
+        let connection = self.connection.clone();
+        let owner = self.unique_owner.clone().unwrap();
+        let reply = self
+            .drive(
+                async move {
+                    connection
+                        .call_method(
+                            Some(owner),
+                            DESKTOP,
+                            Some("org.freedesktop.DBus.Properties"),
+                            "Get",
+                            &(SCREENCAST, name),
+                        )
+                        .await
+                },
+                METHOD_TIMEOUT,
+                true,
+            )
+            .await?
+            .map_err(|_| PortalError::Unavailable)?;
+        self.check_reply(&reply)?;
+        let value: OwnedVariant = reply
+            .body()
+            .deserialize()
+            .map_err(|_| PortalError::Protocol)?;
+        value
+            .downcast_ref::<u32>()
+            .map_err(|_| PortalError::Protocol)
+    }
+
+    fn check_reply(&self, reply: &Message) -> Result<(), PortalError> {
+        if reply.header().sender().map(|s| s.as_str()) != self.unique_owner.as_deref()
+            || reply.body().len() > MAX_BODY
+        {
+            return Err(PortalError::Protocol);
+        }
+        Ok(())
+    }
+
+    async fn request<B>(
+        &mut self,
+        member: &'static str,
+        token: &str,
+        body: B,
+    ) -> Result<Results, PortalError>
+    where
+        B: serde::Serialize + zbus::DynamicType + Send + Sync + 'static,
+    {
+        if self.cancelled() {
+            return Err(PortalError::Cancelled);
+        }
+        self.request = Some(owned_path(
+            self.connection.unique_name().unwrap().as_str(),
+            "request",
+            token,
+        )?);
+        self.response = None;
+        self.response_seen = false;
+        let connection = self.connection.clone();
+        let owner = self.unique_owner.clone().unwrap();
+        self.method = Some(tokio::spawn(async move {
+            connection
+                .call_method(Some(owner), DESKTOP, Some(SCREENCAST), member, &body)
+                .await
+        }));
+        let mut task = self.method.take().unwrap();
+        let result = self.drive(&mut task, METHOD_TIMEOUT, true).await;
+        let reply = match result {
+            Ok(reply) => reply
+                .map_err(|_| PortalError::Disconnected)?
+                .map_err(|_| PortalError::Unavailable)?,
+            Err(error) => {
+                self.method = Some(task);
+                return Err(error);
+            }
+        };
+        self.check_reply(&reply)?;
+        let path: OwnedObjectPath = reply
+            .body()
+            .deserialize()
+            .map_err(|_| PortalError::Protocol)?;
+        if Some(&path) != self.request.as_ref() {
+            return Err(PortalError::Protocol);
+        }
+        while self.response.is_none() {
+            // drive returns on a matching Response as well as the supplied future.
+            self.wait_response().await?;
+        }
+        self.drain_queued()?;
+        if self.cancelled() {
+            return Err(PortalError::Cancelled);
+        }
+        let (code, results) = self.response.take().unwrap();
+        match code {
+            0 => Ok(results),
+            1 => Err(PortalError::Cancelled),
+            2 => Err(PortalError::Unavailable),
+            _ => Err(PortalError::Protocol),
+        }
+    }
+
+    async fn wait_response(&mut self) -> Result<(), PortalError> {
+        let deadline = tokio::time::Instant::now() + INTERACTION_TIMEOUT;
+        while self.response.is_none() {
+            self.one_event(Some(deadline), true).await?;
+        }
+        Ok(())
+    }
+
+    async fn drive<F: Future>(
+        &mut self,
+        future: F,
+        timeout: Duration,
+        cancellable: bool,
+    ) -> Result<F::Output, PortalError> {
+        tokio::pin!(future);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if cancellable && self.cancelled() {
+                return Err(self.reason.unwrap_or(PortalError::Cancelled));
+            }
+            tokio::select! {
+                biased;
+                event = self.one_event(Some(deadline), cancellable) => {
+                    if let Err(error) = event {
+                        if cancellable || matches!(error, PortalError::Disconnected | PortalError::TimedOut) { return Err(error); }
+                        self.revoke(error); // keep draining while Close is in flight
+                    }
+                }
+                result = &mut future => return Ok(result),
+            }
+        }
+    }
+
+    async fn one_event(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+        cancellable: bool,
+    ) -> Result<(), PortalError> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.changed(), if cancellable => Err(self.reason.unwrap_or(PortalError::Cancelled)),
+            _ = self.connection.closed() => Err(PortalError::Disconnected),
+            _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => Err(PortalError::TimedOut),
+            message = next_message(&mut self.changes) => {
+                let message = message.ok_or(PortalError::Disconnected)?.map_err(|_| PortalError::Disconnected)?;
+                self.owner_changed(message, cancellable)?;
+                Ok(())
+            }
+            message = next_message(&mut self.signals) => {
+                let message = message.ok_or(PortalError::Disconnected)?.map_err(|_| PortalError::Disconnected)?;
+                self.signal(message, cancellable)
+            }
+        }
+    }
+
+    fn owner_changed(&mut self, message: Message, cancellable: bool) -> Result<(), PortalError> {
+        let header = message.header();
+        if header.message_type() != zbus::message::Type::Signal
+            || header.sender().map(|s| s.as_str()) != Some(DBUS)
+            || header.path().map(|p| p.as_str()) != Some(DBUS_PATH)
+            || header.interface().map(|i| i.as_str()) != Some(DBUS)
+            || header.member().map(|m| m.as_str()) != Some("NameOwnerChanged")
+        {
+            return Ok(());
+        }
+        if message.body().len() > MAX_BODY {
+            return Err(PortalError::Protocol);
+        }
+        let (name, old, _new): (String, String, String) = message
+            .body()
+            .deserialize()
+            .map_err(|_| PortalError::Protocol)?;
+        if name == SERVICE {
+            if self.unique_owner.is_none() {
+                self.owner_setup_changed = true;
+            } else if self
+                .unique_owner
+                .as_deref()
+                .is_some_and(|owner| old == owner)
+            {
+                self.revoke(PortalError::OwnerChanged);
+                if cancellable {
+                    return Err(PortalError::OwnerChanged);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_queued(&mut self) -> Result<(), PortalError> {
+        // Apply already-received invalidations before publishing Ready. Future
+        // bus messages still revoke asynchronously; is_current is a live lease.
+        for _ in 0..64 {
+            let change = poll_now(&mut self.changes);
+            let signal = poll_now(&mut self.signals);
+            if change.is_none() && signal.is_none() {
+                return Ok(());
+            }
+            if let Some(message) = change {
+                self.owner_changed(message?, true)?;
+            }
+            if let Some(message) = signal {
+                self.signal(message?, true)?;
+            }
+        }
+        Err(PortalError::Protocol) // bounded drain; provider flood fails closed
+    }
+
+    fn signal(&mut self, message: Message, cancellable: bool) -> Result<(), PortalError> {
+        let header = message.header();
+        if header.message_type() != zbus::message::Type::Signal
+            || header.sender().map(|s| s.as_str()) != self.unique_owner.as_deref()
+        {
+            return Ok(());
+        }
+        let path = header.path().map(|p| p.as_str());
+        if path == self.session.as_ref().map(|p| p.as_str())
+            && header.interface().map(|i| i.as_str()) == Some(SESSION)
+            && header.member().map(|m| m.as_str()) == Some("Closed")
+        {
+            if message.body().len() > MAX_BODY {
+                return Err(PortalError::Protocol);
+            }
+            let (details,): (Results,) = message
+                .body()
+                .deserialize()
+                .map_err(|_| PortalError::Protocol)?;
+            validate_results(&details)?;
+            self.session_closed = true;
+            self.revoke(PortalError::SessionClosed);
+            if cancellable {
+                return Err(PortalError::SessionClosed);
+            }
+        } else if path == self.request.as_ref().map(|p| p.as_str())
+            && header.interface().map(|i| i.as_str()) == Some(REQUEST)
+            && header.member().map(|m| m.as_str()) == Some("Response")
+        {
+            if message.body().len() > MAX_BODY {
+                return Err(PortalError::Protocol);
+            }
+            let response: (u32, Results) = message
+                .body()
+                .deserialize()
+                .map_err(|_| PortalError::Protocol)?;
+            validate_results(&response.1)?;
+            if self.response_seen {
+                return Err(PortalError::Protocol);
+            }
+            self.response_seen = true;
+            self.response = Some(response);
+        }
+        Ok(())
+    }
+
+    async fn close_object(&mut self, path: OwnedObjectPath, interface: &'static str) -> bool {
+        let Some(owner) = self.unique_owner.clone() else {
+            return false;
+        };
+        let connection = self.connection.clone();
+        match self
+            .drive(
+                async move {
+                    connection
+                        .call_method(Some(owner), path, Some(interface), "Close", &())
+                        .await
+                },
+                METHOD_TIMEOUT,
+                false,
+            )
+            .await
+        {
+            Ok(Ok(reply)) => {
+                self.check_reply(&reply).is_ok() && reply.body().deserialize::<()>().is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    async fn cleanup(&mut self) -> CleanupOutcome {
+        let mut outcome = CleanupOutcome {
+            method_settled: self.method.is_none(),
+            ..Default::default()
+        };
+        if let Some(request) = self.request.clone() {
+            outcome.request_closed = self.close_object(request, REQUEST).await;
+        }
+        if let Some(mut method) = self.method.take() {
+            // Preserve the dispatched call through cancellation, drain signals
+            // while waiting, then repeat Close after late object registration.
+            outcome.method_settled = self.drive(&mut method, METHOD_TIMEOUT, false).await.is_ok();
+            if !outcome.method_settled {
+                method.abort();
+                let _ = tokio::time::timeout(METHOD_TIMEOUT, method).await;
+            }
+            if let Some(request) = self.request.clone() {
+                outcome.request_closed = self.close_object(request, REQUEST).await;
+            }
+        }
+        outcome.session_closed = self.session_closed;
+        if let Some(session) = self.session.clone() {
+            outcome.session_closed |= self.close_object(session, SESSION).await;
+        }
+        outcome.session_closed |= self.session_closed;
+        // Close is transport acknowledgement only. Never promote this to remote
+        // Session.Close acknowledgement; a misbehaving provider can retain UI.
+        let connection = self.connection.clone();
+        let closed = self
+            .drive(
+                async move { connection.close().await },
+                METHOD_TIMEOUT,
+                false,
+            )
+            .await;
+        outcome.client_disconnected = matches!(closed, Ok(Ok(()))) || self.connection.is_closed();
+        // AsyncDrop awaits RemoveMatch on the same writer. Bound that
+        // local cleanup as well; timing out still drops the stream's rule
+        // ownership, but never claims a remote RemoveMatch acknowledgement.
+        if let Some(stream) = self.signals.take() {
+            let _ = tokio::time::timeout(METHOD_TIMEOUT, zbus::AsyncDrop::async_drop(stream)).await;
+        }
+        if let Some(stream) = self.changes.take() {
+            let _ = tokio::time::timeout(METHOD_TIMEOUT, zbus::AsyncDrop::async_drop(stream)).await;
+        }
+        outcome
+    }
+}
+
+async fn next_message(stream: &mut Option<MessageStream>) -> Option<zbus::Result<Message>> {
+    match stream {
+        Some(stream) => poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn owned_path(sender: &str, kind: &str, token: &str) -> Result<OwnedObjectPath, PortalError> {
+    if !sender.starts_with(':')
+        || !matches!(kind, "request" | "session")
+        || token.is_empty()
+        || token.len() > 96
+        || !token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(PortalError::Protocol);
+    }
+    let sender = sender[1..].replace('.', "_");
+    OwnedObjectPath::try_from(format!("{DESKTOP}/{kind}/{sender}/{token}"))
+        .map_err(|_| PortalError::Protocol)
+}
+fn validate_results(results: &Results) -> Result<(), PortalError> {
+    // Entire wire bodies are capped before deserialization. Unknown extension
+    // values retain that aggregate bound; only interpreted fields have tighter
+    // semantic limits. No recursive clone of untrusted FD variants is needed.
+    if results.len() > 32 || results.keys().any(|key| key.len() > 512) {
+        return Err(PortalError::Protocol);
+    }
+    Ok(())
+}
+fn session_result(results: &Results) -> Result<OwnedObjectPath, PortalError> {
+    let value = results.get("session_handle").ok_or(PortalError::Protocol)?;
+    if let Ok(path) = value.downcast_ref::<&str>() {
+        if path.len() > 512 {
+            return Err(PortalError::Protocol);
+        }
+        return OwnedObjectPath::try_from(path.to_owned()).map_err(|_| PortalError::Protocol);
+    }
+    let path = value
+        .downcast_ref::<&ObjectPath<'_>>()
+        .map_err(|_| PortalError::Protocol)?;
+    if path.as_str().len() > 512 {
+        return Err(PortalError::Protocol);
+    }
+    Ok(path.to_owned().into())
+}
+fn stream_result(mut results: Results, version: u32) -> Result<PortalStream, PortalError> {
+    let streams = results.remove("streams").ok_or(PortalError::Protocol)?;
+    let array = zbus::Array::try_from(streams).map_err(|_| PortalError::Protocol)?;
+    if array.len() != 1 {
+        return Err(PortalError::Protocol);
+    }
+    let Variant::Structure(structure) = &array.inner()[0] else {
+        return Err(PortalError::Protocol);
+    };
+    if structure.fields().len() != 2 {
+        return Err(PortalError::Protocol);
+    }
+    let node = structure.fields()[0]
+        .downcast_ref::<u32>()
+        .map_err(|_| PortalError::Protocol)?;
+    let properties =
+        OwnedVariant::try_from(&structure.fields()[1]).map_err(|_| PortalError::Protocol)?;
+    let properties = Results::try_from(properties).map_err(|_| PortalError::Protocol)?;
+    validate_results(&properties)?;
+    if node == 0 {
+        return Err(PortalError::Protocol);
+    }
+    let serial = properties
+        .get("pipewire-serial")
+        .map(|v| v.downcast_ref::<u64>().map_err(|_| PortalError::Protocol))
+        .transpose()?;
+    if serial.is_some() && version < 6 {
+        return Err(PortalError::Protocol);
+    }
+    let compositor_size = if let Some(value) = properties.get("size") {
+        let structure =
+            <&zbus::Structure<'_>>::try_from(value).map_err(|_| PortalError::Protocol)?;
+        if structure.fields().len() != 2 {
+            return Err(PortalError::Protocol);
+        }
+        Some((
+            structure.fields()[0]
+                .downcast_ref::<i32>()
+                .map_err(|_| PortalError::Protocol)?,
+            structure.fields()[1]
+                .downcast_ref::<i32>()
+                .map_err(|_| PortalError::Protocol)?,
+        ))
+    } else {
+        None
+    };
+    Ok(PortalStream {
+        node,
+        serial,
+        compositor_size,
+    })
+}
+
+fn string_value(text: &str) -> OwnedVariant {
+    zbus::Str::from(text.to_owned()).into()
+}
+
+fn poll_now(stream: &mut Option<MessageStream>) -> Option<Result<Message, PortalError>> {
+    let mut future = Box::pin(next_message(stream));
+    // poll_fn supplies the actual task context when drained asynchronously;
+    // use a no-op waker here only to inspect already queued messages.
+    struct Noop;
+    impl std::task::Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+    let waker = std::task::Waker::from(Arc::new(Noop));
+    let mut context = std::task::Context::from_waker(&waker);
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(Some(Ok(message))) => Some(Ok(message)),
+        std::task::Poll::Ready(_) => Some(Err(PortalError::Disconnected)),
+        std::task::Poll::Pending => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "linux_portal_request_tests.rs"]
+mod tests;

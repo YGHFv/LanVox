@@ -29,6 +29,8 @@ mod game_overlay;
 #[cfg(test)]
 mod game_publication_tests;
 mod global_ptt;
+#[cfg(target_os = "linux")]
+mod linux_portal_request;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
 mod native_overlay;

@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# Opt-in fake-portal lifecycle tests on an owned private bus. No desktop bus,
+# activation directories, keyring, display, portal installation, or capture.
+set -Eeuo pipefail
+umask 077
+[[ "$(uname -s)" == Linux ]] || { printf 'Use a native Linux host.\n' >&2; exit 1; }
+command -v python3 >/dev/null || { printf 'Missing preinstalled python3.\n' >&2; exit 1; }
+repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+exec python3 - "$repo" "$@" <<'PY'
+import ctypes
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from xml.sax.saxutils import escape
+
+MARKER = "LanVox isolated portal test fixture v1\n"
+TEST = "linux_portal_request::tests::private_bus_owned_request_lifecycle"
+repo = Path(sys.argv[1]).resolve(strict=True)
+runner_temp = os.environ.get("RUNNER_TEMP")
+parent = ((Path(runner_temp).resolve(strict=True) / "lanvox-portal-tests")
+          if runner_temp else repo / ".packaging" / "linux-portal-tests")
+target = repo / ".packaging" / "build-target"
+os.umask(0o077)
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def owned_directory(path):
+    require(path.resolve(strict=True) == path, f"Symlink/escaped directory: {path}")
+    mode = path.stat()
+    require(stat.S_ISDIR(mode.st_mode) and mode.st_uid == os.getuid(),
+            f"Directory not owned by this user: {path}")
+    require(mode.st_mode & 0o077 == 0, f"Directory is not private: {path}")
+
+
+def checked_parent(path):
+    require(path.resolve() == path, f"Symlink/escaped parent: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(path.resolve(strict=True) == path, f"Parent changed: {path}")
+
+
+def assert_fixture(fixture, env):
+    require(fixture.parent == parent and fixture.name.startswith("fixture-"),
+            "Unexpected fixture parent/name")
+    owned_directory(fixture)
+    marker = fixture / ".lanvox-portal-fixture"
+    require(not marker.is_symlink() and marker.is_file() and
+            marker.stat().st_uid == os.getuid() and
+            marker.read_text(encoding="utf-8") == MARKER, "Invalid fixture marker")
+    require(env.get("LANVOX_PORTAL_TEST_FIXTURE") == str(fixture), "Invalid fixture env")
+    for variable, leaf in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                           ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"),
+                           ("XDG_STATE_HOME", "state"),
+                           ("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_DIRS", "config"),
+                           ("XDG_DATA_DIRS", "data")]:
+        require(env.get(variable) == str(fixture / leaf), f"Unisolated {variable}")
+        owned_directory(fixture / leaf)
+    expected = f"unix:path={fixture}/bus"
+    require(env.get("DBUS_SESSION_BUS_ADDRESS") == expected, "Unisolated session bus")
+    require(env.get("DBUS_SYSTEM_BUS_ADDRESS") == expected, "Unisolated system bus override")
+    require(not any(key.startswith("DBUS_STARTER_") for key in env), "Inherited starter bus")
+
+
+def fixture_env(fixture):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("DBUS_", "XDG_", "LANVOX_PORTAL_TEST_")) and
+           key not in ("DISPLAY", "WAYLAND_DISPLAY", "GNOME_KEYRING_CONTROL",
+                       "GNOME_KEYRING_PID", "SSH_AUTH_SOCK")}
+    # Toolchain/cache remain available; application HOME/config remain isolated.
+    original_home = Path(os.environ["HOME"])
+    env["CARGO_HOME"] = os.environ.get("CARGO_HOME", str(original_home / ".cargo"))
+    env["RUSTUP_HOME"] = os.environ.get("RUSTUP_HOME", str(original_home / ".rustup"))
+    for variable, leaf in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
+                           ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"),
+                           ("XDG_STATE_HOME", "state"),
+                           ("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_DIRS", "config"),
+                           ("XDG_DATA_DIRS", "data")]:
+        env[variable] = str(fixture / leaf)
+    env["LANVOX_PORTAL_TEST_FIXTURE"] = str(fixture)
+    env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={fixture}/bus"
+    env["DBUS_SYSTEM_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+    env.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2", CARGO_INCREMENTAL="0",
+               CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0")
+    return env
+
+
+def make_fixture():
+    checked_parent(parent)
+    owned_directory(parent)
+    fixture = Path(tempfile.mkdtemp(prefix="fixture-", dir=parent))
+    for leaf in ("home", "config", "cache", "data", "state", "runtime"):
+        (fixture / leaf).mkdir(mode=0o700)
+    (fixture / ".lanvox-portal-fixture").write_text(MARKER, encoding="utf-8")
+    return fixture
+
+
+def remove_fixture(fixture, env):
+    # Never remove an unchecked computed path, even on failure or interruption.
+    assert_fixture(fixture, env)
+    require(not (fixture / "process-cleanup-pending").exists(), "Process cleanup unconfirmed")
+    shutil.rmtree(fixture)
+
+
+def self_test():
+    fixture = make_fixture()
+    env = fixture_env(fixture)
+    checks = 0
+    try:
+        assert_fixture(fixture, env)
+        for key, value in [("HOME", str(repo)), ("XDG_RUNTIME_DIR", "/tmp"),
+                           ("DBUS_SESSION_BUS_ADDRESS", env["DBUS_SESSION_BUS_ADDRESS"] + ";unix:path=/tmp/user"),
+                           ("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket"),
+                           ("DBUS_STARTER_ADDRESS", "unix:path=/tmp/user"),
+                           ("LANVOX_PORTAL_TEST_FIXTURE", str(parent))]:
+            invalid = dict(env, **{key: value})
+            try:
+                assert_fixture(fixture, invalid)
+            except RuntimeError:
+                checks += 1
+            else:
+                raise RuntimeError(f"Guard accepted invalid {key}")
+        marker = fixture / ".lanvox-portal-fixture"
+        marker.unlink()
+        marker.symlink_to(fixture / "home")
+        try:
+            assert_fixture(fixture, env)
+        except RuntimeError:
+            checks += 1
+        else:
+            raise RuntimeError("Guard accepted symlink marker")
+        marker.unlink()
+        marker.write_text(MARKER, encoding="utf-8")
+        runtime = fixture / "runtime"
+        runtime.rmdir()
+        runtime.symlink_to(fixture / "home", target_is_directory=True)
+        try:
+            assert_fixture(fixture, env)
+        except RuntimeError:
+            checks += 1
+        else:
+            raise RuntimeError("Guard accepted symlink runtime")
+        runtime.unlink()
+        runtime.mkdir(mode=0o700)
+        print(f"Private portal fixture guards passed: {checks} rejected invalid cases; no bus or Cargo started.")
+    finally:
+        remove_fixture(fixture, env)
+
+
+def child_identity(pid):
+    raw = Path(f"/proc/{pid}/stat").read_text()
+    head, separator, tail = raw.rpartition(") ")
+    fields = tail.split()
+    require(separator and head.startswith(f"{pid} (") and len(fields) >= 20,
+            "Invalid child process identity")
+    require(int(fields[1]) == os.getpid() and int(fields[2]) == pid,
+            "Not this supervisor's child process group")
+    return int(fields[19])
+
+
+def child_exited(child):
+    # WNOWAIT pins the leader PID/group until cleanup signals have been sent;
+    # never signal a reused numeric process group after reaping its leader.
+    return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def spawn_owned(command, children, **options):
+    # Defer termination through the spawn/identity transaction, so interruption
+    # cannot leave a launched but unrecorded child outside cleanup accounting.
+    pending_signals = []
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    for sig in previous:
+        signal.signal(sig, lambda signum, _frame: pending_signals.append(signum))
+    try:
+        child = subprocess.Popen(command, start_new_session=True, **options)
+        children.append((child, None))
+        children[-1] = (child, child_identity(child.pid))
+        return child
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if pending_signals:
+            raise KeyboardInterrupt(f"signal {pending_signals[0]}")
+
+
+def cleanup_child(child, identity):
+    require(child_identity(child.pid) == identity, "Child identity changed; no signal sent")
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    time.sleep(0.1)
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait(timeout=3)
+    # Subreaping also collects Cargo/rustc/test descendants after group kill.
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            pid, _ = os.waitpid(-child.pid, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if pid == 0:
+            require(time.monotonic() < deadline, "Owned child descendants did not exit")
+            time.sleep(0.02)
+    try:
+        os.killpg(child.pid, 0)
+    except ProcessLookupError:
+        return
+    raise RuntimeError("Owned process group still exists after cleanup")
+
+
+def run():
+    for tool in ("dbus-daemon", "dbus-send", "cargo"):
+        require(shutil.which(tool), f"Missing preinstalled tool: {tool}")
+    # Become subreaper before starting any owned process; nothing is installed.
+    libc = ctypes.CDLL(None, use_errno=True)
+    require(libc.prctl(36, 1, 0, 0, 0) == 0, "Cannot become owned-child subreaper")
+    checked_parent(target)
+    mem = Path("/proc/meminfo").read_text()
+    available = re.search(r"^MemAvailable:\s+(\d+) kB$", mem, re.MULTILINE)
+    require(available and int(available[1]) >= 4194304, "Need 4 GiB available RAM")
+    require(shutil.disk_usage(repo).free >= 20 * 1024**3, "Need 20 GiB free disk")
+    fixture = make_fixture()
+    env = fixture_env(fixture)
+    children = []
+    pending = fixture / "process-cleanup-pending"
+    result = 1
+    try:
+        assert_fixture(fixture, env)
+        require(len(os.fsencode(fixture / "bus")) < 104, "Fixture Unix socket path is too long")
+        # No include/servicedir/standard_session_servicedirs: no activation of a
+        # user's portal or any other host service, including the absent test.
+        config = fixture / "bus.conf"
+        config.write_text(f'''<busconfig><type>session</type>
+<listen>{escape(env["DBUS_SESSION_BUS_ADDRESS"])}</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow own="*"/><allow send_destination="*"/>
+<allow receive_sender="*"/></policy></busconfig>''', encoding="utf-8")
+        pending.write_text("Owned process cleanup has not been confirmed.\n", encoding="utf-8")
+        with (fixture / "bus.log").open("wb") as bus_log:
+            bus = spawn_owned(["dbus-daemon", "--nofork", f"--config-file={config}"], children,
+                              env=env, stdout=bus_log, stderr=subprocess.STDOUT)
+            identity = children[-1][1]
+            deadline = time.monotonic() + 5
+            while True:
+                require(not child_exited(bus), "Private bus exited before readiness")
+                try:
+                    reply = subprocess.run(
+                        ["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus",
+                         "/org/freedesktop/DBus", "org.freedesktop.DBus.GetConnectionUnixProcessID",
+                         "string:org.freedesktop.DBus"], env=env, capture_output=True,
+                        timeout=1, check=False)
+                    owner = re.search(rb"uint32 (\d+)", reply.stdout)
+                    if reply.returncode == 0 and owner and int(owner[1]) == bus.pid:
+                        break
+                except subprocess.TimeoutExpired:
+                    pass
+                require(time.monotonic() < deadline, "Private bus owner did not match owned daemon")
+                time.sleep(0.05)
+            env["LANVOX_PORTAL_TEST_BUS_PID"] = str(bus.pid)
+            env["LANVOX_PORTAL_TEST_BUS_STARTTIME"] = str(identity)
+            assert_fixture(fixture, env)
+            command = ["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
+                       "--locked", "-p", "lanvox-desktop", TEST, "--", "--ignored", "--exact",
+                       "--test-threads=1", "--nocapture"]
+            print(f"Running one opt-in test on verified private bus PID {bus.pid}: {TEST}", flush=True)
+            with (fixture / "test.log").open("wb") as log:
+                child = spawn_owned(command, children, cwd=repo, env=env, stdout=log,
+                                    stderr=subprocess.STDOUT)
+                deadline = time.monotonic() + 300
+                while not child_exited(child):
+                    require(not child_exited(bus), "Private bus exited during lifecycle test")
+                    require(time.monotonic() < deadline, "Portal lifecycle gate exceeded 300 seconds")
+                    time.sleep(0.05)
+                status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                output = (fixture / "test.log").read_bytes()
+                sys.stdout.buffer.write(output)
+                sys.stdout.flush()
+                require(status.si_code == os.CLD_EXITED and status.si_status == 0,
+                        "Portal lifecycle Cargo gate failed")
+                require(re.search(rb"test result: ok\. 1 passed; 0 failed;", output),
+                        "Exact ignored filter did not run exactly one passing test")
+                result = 0
+    except (Exception, KeyboardInterrupt) as error:
+        print(f"Linux portal fixture: {error}", file=sys.stderr)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        confirmed = True
+        for child, identity in reversed(children):
+            try:
+                require(identity is not None, "Owned child initial identity was not recorded")
+                cleanup_child(child, identity)
+            except Exception as error:
+                confirmed = False
+                result = 1
+                print(f"Owned child cleanup unconfirmed: {error}", file=sys.stderr)
+        remaining = Path(f"/proc/self/task/{os.getpid()}/children").read_text().strip()
+        if remaining:
+            confirmed = False
+            result = 1
+            print("Owned child descendants remain; fixture cleanup unconfirmed.", file=sys.stderr)
+        if confirmed:
+            pending.unlink(missing_ok=True)
+            if result != 0:
+                print(f"Gate failure logs retained in checked fixture: {fixture}", file=sys.stderr)
+            else:
+                try:
+                    remove_fixture(fixture, env)
+                except Exception as error:
+                    result = 1
+                    print(f"Fixture cleanup refused: {error}; retained {fixture}", file=sys.stderr)
+        else:
+            print(f"Fixture retained for unconfirmed cleanup: {fixture}", file=sys.stderr)
+    require(result == 0, "Private portal lifecycle gate did not pass with confirmed cleanup")
+    print("Isolated Linux portal request lifecycle gate passed; owned processes reaped.")
+
+
+def interrupted(signum, _frame):
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+try:
+    require(len(sys.argv) == 2 or sys.argv[2:] == ["--self-test"], "Use no arguments or --self-test")
+    signal.signal(signal.SIGTERM, interrupted)
+    if sys.argv[2:] == ["--self-test"]:
+        self_test()
+    else:
+        run()
+except (Exception, KeyboardInterrupt) as error:
+    print(f"Linux portal fixture: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
