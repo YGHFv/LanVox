@@ -26,6 +26,79 @@ struct UdpAdapter {
     events: broadcast::Sender<PeerTopologyEvent>,
     binds: AtomicUsize,
     disconnects: AtomicUsize,
+    routes: Option<VoiceTestRoutes>,
+}
+
+// Managed room voice requires logical 19443/19444 ports. Give each actual
+// socket an ephemeral loopback address so an old endpoint's delayed packets
+// cannot enter a replacement incarnation that reused the same physical tuple.
+type VoiceTestRoutes = Arc<std::sync::RwLock<BTreeMap<SocketAddr, SocketAddr>>>;
+
+struct RoutedVoiceTestSocket {
+    socket: tokio::net::UdpSocket,
+    logical: SocketAddr,
+    routes: VoiceTestRoutes,
+    discarded: AtomicUsize,
+    retired_source_seen: tokio::sync::Notify,
+}
+
+impl Drop for RoutedVoiceTestSocket {
+    fn drop(&mut self) {
+        let mut routes = self.routes.write().unwrap();
+        if routes.get(&self.logical).copied() == self.socket.local_addr().ok() {
+            routes.remove(&self.logical);
+        }
+    }
+}
+
+#[async_trait]
+impl AsyncDatagramSocket for RoutedVoiceTestSocket {
+    fn local_addr(&self) -> Result<SocketAddr, NetError> {
+        Ok(self.logical)
+    }
+    async fn send_to(&self, bytes: &[u8], target: SocketAddr) -> Result<usize, NetError> {
+        let physical = self.routes.read().unwrap().get(&target).copied();
+        // An advertised destination can precede its bind. Preserve UDP loss
+        // semantics instead of poisoning a live endpoint with NotConnected.
+        let Some(physical) = physical else {
+            return Ok(bytes.len());
+        };
+        Ok(self.socket.send_to(bytes, physical).await?)
+    }
+    async fn recv_from(&self, bytes: &mut [u8]) -> Result<(usize, SocketAddr), NetError> {
+        loop {
+            let (length, source) = self.socket.recv_from(bytes).await?;
+            let logical = self
+                .routes
+                .read()
+                .unwrap()
+                .iter()
+                .find_map(|(logical, physical)| (*physical == source).then_some(*logical));
+            if let Some(logical) = logical {
+                return Ok((length, logical));
+            }
+            self.discarded.fetch_add(1, Ordering::Relaxed);
+            self.retired_source_seen.notify_one();
+        }
+    }
+}
+
+async fn routed_voice_test_socket(
+    logical: SocketAddr,
+    routes: VoiceTestRoutes,
+) -> Result<Arc<RoutedVoiceTestSocket>, NetError> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    routes
+        .write()
+        .unwrap()
+        .insert(logical, socket.local_addr()?);
+    Ok(Arc::new(RoutedVoiceTestSocket {
+        socket,
+        logical,
+        routes,
+        discarded: AtomicUsize::new(0),
+        retired_source_seen: tokio::sync::Notify::new(),
+    }))
 }
 
 impl UdpAdapter {
@@ -36,6 +109,7 @@ impl UdpAdapter {
             events: broadcast::channel(16).0,
             binds: AtomicUsize::new(0),
             disconnects: AtomicUsize::new(0),
+            routes: None,
         })
     }
 }
@@ -66,10 +140,61 @@ impl NetworkAdapter for UdpAdapter {
         port: u16,
     ) -> Result<Arc<dyn AsyncDatagramSocket>, NetError> {
         self.binds.fetch_add(1, Ordering::Relaxed);
+        if let Some(routes) = &self.routes {
+            return Ok(
+                routed_voice_test_socket(SocketAddr::from((self.ip, port)), routes.clone()).await?,
+            );
+        }
         Ok(Arc::new(
             StdUdpDatagramSocket::bind(SocketAddr::from((self.ip, port))).await?,
         ))
     }
+}
+
+#[tokio::test]
+async fn managed_voice_fixture_drops_unbound_destinations_and_retired_physical_sources() {
+    let routes = VoiceTestRoutes::default();
+    let alice = "10.91.0.1:19443".parse().unwrap();
+    let bob = "10.91.0.2:19443".parse().unwrap();
+    let old = routed_voice_test_socket(alice, routes.clone())
+        .await
+        .unwrap();
+    assert_eq!(old.send_to(b"unbound", bob).await.unwrap(), 7);
+    let receiver = routed_voice_test_socket(bob, routes.clone()).await.unwrap();
+    let current = routed_voice_test_socket(alice, routes.clone())
+        .await
+        .unwrap();
+    assert_ne!(
+        old.socket.local_addr().unwrap(),
+        current.socket.local_addr().unwrap()
+    );
+    old.socket
+        .send_to(b"retired", receiver.socket.local_addr().unwrap())
+        .await
+        .unwrap();
+    drop(old);
+    let receiving = receiver.clone();
+    let receive = tokio::spawn(async move {
+        let mut bytes = [0; 32];
+        let (length, source) = receiving.recv_from(&mut bytes).await.unwrap();
+        (bytes[..length].to_vec(), source)
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        receiver.retired_source_seen.notified(),
+    )
+    .await
+    .expect("retired datagram is observed and discarded before current delivery");
+    // Dropping the old socket must not remove the replacement's logical route.
+    assert_eq!(current.send_to(b"current", bob).await.unwrap(), 7);
+    let (bytes, source) = tokio::time::timeout(Duration::from_secs(2), receive)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((bytes.as_slice(), source), (&b"current"[..], alice));
+    assert_eq!(receiver.discarded.load(Ordering::Relaxed), 1);
+    drop(current);
+    assert!(!routes.read().unwrap().contains_key(&alice));
 }
 
 fn config() -> VoiceSessionConfig {
@@ -564,6 +689,9 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     let mut ba = UdpAdapter::new("auto-bob");
     Arc::get_mut(&mut aa).unwrap().ip = "127.0.0.2".parse().unwrap();
     Arc::get_mut(&mut ba).unwrap().ip = "127.0.0.3".parse().unwrap();
+    let routes = VoiceTestRoutes::default();
+    Arc::get_mut(&mut aa).unwrap().routes = Some(routes.clone());
+    Arc::get_mut(&mut ba).unwrap().routes = Some(routes.clone());
     let a = Arc::new(crate::LanVoxEngine::new(
         aa.clone(),
         crate::EngineConfig::default(),
@@ -741,13 +869,10 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     a.leave_room().await.unwrap();
     b.leave_room().await.unwrap();
     assert!(!a.audio_telemetry().running && !b.audio_telemetry().running);
-    for ip in [aa.ip, ba.ip] {
-        for port in [19443, 19444] {
-            let _socket = tokio::net::UdpSocket::bind(SocketAddr::from((ip, port)))
-                .await
-                .unwrap();
-        }
-    }
+    assert!(
+        routes.read().unwrap().is_empty(),
+        "all physical media/presence sockets actually released"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
