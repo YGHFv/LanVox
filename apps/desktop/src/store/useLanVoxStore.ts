@@ -1175,7 +1175,7 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
           : "登录仅本次会话有效。";
         if (shouldRemember && !credential) storageStatus = "账号或密码超出系统安全存储限制；登录仅本次会话有效。";
         let saved = false;
-        if (!session.simulated && isTauri && credential && credential.expiresAt > Date.now()) {
+        if (!session.simulated && isTauri && vaultSupported !== false && credential && credential.expiresAt > Date.now()) {
           try {
             await serializeCredentialOperation(() => lanvoxApi.saveDockerCredential(credential));
             saved = true;

@@ -26,6 +26,139 @@ env:
   CARGO_BUILD_JOBS: 2
 
 jobs:
+  # Build/link/package evidence only; portal capture, keyring, real audio and
+  # interactive Wayland/X11 acceptance remain separate gates.
+  linux:
+    name: Linux x64 quality checks and Debian package
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.packaging/build-target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: apps/desktop/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          components: rustfmt, clippy
+      - name: Install Ubuntu 22.04 Tauri and media build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file pkg-config libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
+            cmake ninja-build nasm protobuf-compiler patchelf xdg-utils \
+            binutils xvfb xauth dbus-x11
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> .packaging/build-target
+            apps/desktop/src-tauri -> ../../../.packaging/build-target
+          key: linux-desktop-22-04
+      - name: Record Linux baseline and check build resources
+        run: |
+          set -euo pipefail
+          uname -m
+          ldd --version | sed -n '1p'
+          rustc --version
+          cargo --version
+          node --version
+          pnpm --version
+          pkg-config --modversion gtk+-3.0 webkit2gtk-4.1 alsa
+          free -h
+          df -h .
+          test "$(uname -m)" = x86_64
+          test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 4194304
+          test "$(df -Pk . | awk 'NR == 2 {print $4}')" -ge 20971520
+      - run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Check release versions and script contracts
+        run: |
+          set -euo pipefail
+          node scripts/check-release.mjs
+          node --test scripts/prepare-android.test.mjs
+          bash -n scripts/build-linux.sh
+      - name: Check Linux platform UI and credential fallback
+        env:
+          PLAYWRIGHT_CHANNEL: chromium
+        run: |
+          pnpm --dir apps/desktop exec playwright install --with-deps chromium
+          pnpm --dir apps/desktop exec playwright test credential-vault.spec.ts media-path.spec.ts --workers=2
+      - name: Check both Rust workspace formats
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+      - name: Test root workspace
+        run: |
+          mkdir -p .packaging/linux-logs
+          cargo test --workspace --locked -- --test-threads=1 2>&1 | tee .packaging/linux-logs/workspace-tests.log
+      - name: Lint root workspace strictly
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test legacy audio and core without native Opus
+        run: |
+          set -euo pipefail
+          cargo test -p lanvox-audio --no-default-features --locked -- --test-threads=1
+          cargo test -p lanvox-core --no-default-features --locked -- --test-threads=1
+      - name: Qualify optional software echo backend on Linux
+        run: |
+          set -euo pipefail
+          cargo test -p lanvox-audio --all-features --locked -- --test-threads=1
+          cargo clippy -p lanvox-audio --all-targets --all-features --locked -- -D warnings
+      - name: Test Tauri application with an isolated display and session bus
+        run: |
+          set -euo pipefail
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/lanvox-test-config"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/lanvox-test-cache"
+          export XDG_DATA_HOME="$RUNNER_TEMP/lanvox-test-data"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/lanvox-test-runtime"
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- xvfb-run -a \
+            cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
+      - name: Lint Tauri application strictly
+        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Build frontend and verify Linux x64 Debian package
+        # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
+        # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.
+        # This job does not launch the application or create a release/tag.
+        run: bash scripts/build-linux.sh 2>&1 | tee .packaging/linux-logs/package.log
+      - name: Verify lockfiles stayed unchanged
+        if: always()
+        run: git diff --exit-code -- Cargo.lock apps/desktop/src-tauri/Cargo.lock apps/desktop/pnpm-lock.yaml
+      - name: Save Linux gate evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lanvox-linux-evidence-${{ github.sha }}
+          path: |
+            .packaging/linux-logs/*
+            .packaging/linux-build/gate-*/*.txt
+            .packaging/linux-build/gate-*/*.sha256
+            .packaging/linux-build/gate-*/*.desktop
+          if-no-files-found: warn
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lanvox-linux-x64-${{ github.sha }}
+          path: dist/releases/linux/*
+          if-no-files-found: error
+          retention-days: 14
+
   windows:
     name: Windows quality checks
     runs-on: windows-2022

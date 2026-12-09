@@ -14,7 +14,7 @@ const privateRoom = { roomId: "private-room", roomName: "私有旧房", mode: "e
 const session = (username = "alice") => ({ account: account(username), token: `login-${username}-token`, expiresAt: Date.now() + 3_600_000,
   assistEasyTierRelay: "", assistTailscaleControlUrl: "", sfuEndpoint: "", lobbyRooms: [privateRoom], simulated: false });
 
-async function fixture(page: Page, options: { slot?: StoredDockerCredential | null; legacy?: boolean; native?: boolean; corrupt?: boolean; failSave?: boolean; failDelete?: boolean; denyCleanup?: boolean; failLogin?: boolean; loginStatus?: number; rejectOldToken?: boolean; observeMeAbort?: boolean; failRooms?: boolean; profileDraft?: string; hold?: string } = {}) {
+async function fixture(page: Page, options: { os?: string; slot?: StoredDockerCredential | null; legacy?: boolean; native?: boolean; corrupt?: boolean; failSave?: boolean; failDelete?: boolean; denyCleanup?: boolean; failLogin?: boolean; loginStatus?: number; rejectOldToken?: boolean; observeMeAbort?: boolean; failRooms?: boolean; profileDraft?: string; hold?: string } = {}) {
   const nativeCalls: string[] = [];
   const httpCalls: string[] = [];
   const meAuthorization: (string | undefined)[] = [];
@@ -50,7 +50,7 @@ async function fixture(page: Page, options: { slot?: StoredDockerCredential | nu
     if (command === options.hold) await pending;
     if (command === "load_docker_credential") {
       if (options.corrupt) throw new Error("vault_corrupt");
-      return { supported: true, credential: read };
+      return { supported: options.os !== "linux", credential: read };
     }
     if (command === "save_docker_credential") {
       if (options.failSave) throw new Error("vault_io");
@@ -82,7 +82,7 @@ async function fixture(page: Page, options: { slot?: StoredDockerCredential | nu
       await route.fulfill({ contentType: "text/event-stream", body: ": fixture\n\n" });
     } else { await route.fulfill({ status: 204, body: "" }); }
   });
-  await page.addInitScript(({ native, legacy, denyCleanup, profileDraft, snapshot, audio, video, ipv6, assist }) => {
+  await page.addInitScript(({ os, native, legacy, denyCleanup, profileDraft, snapshot, audio, video, ipv6, assist }) => {
     if (profileDraft !== undefined) localStorage.setItem("lanvox:preferences:v1", JSON.stringify({ displayName: "草稿测试", preferences: { serverUrlDraft: profileDraft } }));
     if (legacy && !localStorage.getItem("lanvox:docker:v1")) {
       localStorage.setItem("lanvox:docker:v1", JSON.stringify({ connected: true, serverUrl: "https://vault.example",
@@ -124,14 +124,14 @@ async function fixture(page: Page, options: { slot?: StoredDockerCredential | nu
             return { supported: true, enabled: config.enabled, scope: config.scope, requested_key: config.key, active_key: null,
               registration: "disabled", hold: "idle", reason: null, manual_muted: false, effective_muted: false, revision: "1" };
           }
-          if (command === "get_platform_info") return { os: "windows", arch: "x86_64", is_mobile: false };
+          if (command === "get_platform_info") return { os, arch: "x86_64", is_mobile: false };
           if (command === "probe_video_capabilities") return { os: "windows", capture_backends: [], encoder_backends: [], supported_codecs: [], max_fps: 0 };
           if (command.startsWith("list_")) return [];
           return null;
         },
       },
     });
-  }, { native: options.native !== false, profileDraft: options.profileDraft, denyCleanup: options.denyCleanup === true, legacy: options.legacy === true, snapshot: emptySnapshot(), audio: emptyAudioTelemetry(),
+  }, { os: options.os ?? "windows", native: options.native !== false, profileDraft: options.profileDraft, denyCleanup: options.denyCleanup === true, legacy: options.legacy === true, snapshot: emptySnapshot(), audio: emptyAudioTelemetry(),
     video: emptyVideoTelemetry(), ipv6: emptyIpv6Capabilities(), assist: emptyIpv6AssistStatus() });
   await page.goto("/");
   await page.locator(".server-status-row").click();
@@ -545,6 +545,16 @@ test("browser exposes remembering as unavailable and persists no credentials", a
   await login(page);
   await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
   expect(backend.nativeCalls).toEqual([]);
+  await expectNoStoredSecrets(page);
+});
+
+test("Linux exposes memory-only login and disables credential remembering", async ({ page }) => {
+  const backend = await fixture(page, { os: "linux" });
+  await expect(backend.dialog.getByRole("switch", { name: "记住账号密码并自动登录", exact: true })).toBeDisabled();
+  await expect(backend.dialog.getByText("当前平台仅保留本次会话，系统安全存储尚不可用。", { exact: true })).toBeVisible();
+  await login(page);
+  await expect(backend.dialog.locator(".connected-box")).toContainText("@bob");
+  expect(backend.nativeCalls).not.toContain("save_docker_credential");
   await expectNoStoredSecrets(page);
 });
 

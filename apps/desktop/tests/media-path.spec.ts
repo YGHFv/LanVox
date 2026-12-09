@@ -4,7 +4,7 @@ import {
   emptyVideoTelemetry, type RoomSnapshot,
 } from "../src/lib/lanvoxApi";
 
-async function installBackend(page: Page, snapshot: RoomSnapshot) {
+async function installBackend(page: Page, snapshot: RoomSnapshot, os = "windows") {
   await page.addInitScript((fixture) => {
     const callbacks = new Map<number, (event: unknown) => void>();
     const listeners = new Map<number, { event: string; handler: number }>();
@@ -43,18 +43,28 @@ async function installBackend(page: Page, snapshot: RoomSnapshot) {
             return { supported: true, enabled: config.enabled, scope: config.scope, requested_key: config.key, active_key: null,
               registration: "disabled", hold: "idle", reason: null, manual_muted: false, effective_muted: false, revision: "1" };
           }
-          if (command === "get_platform_info") return { os: "windows", arch: "x86_64", is_mobile: false, supports_tun_mode: false };
-          if (command === "probe_video_capabilities") return { os: "windows", capture_backends: [], encoder_backends: [], supported_codecs: [], max_fps: 0 };
+          if (command === "get_platform_info") return { os: fixture.os, arch: "x86_64", is_mobile: false, supports_tun_mode: false };
+          if (command === "probe_video_capabilities") return { os: fixture.os, capture_backends: [], encoder_backends: [], supported_codecs: [], max_fps: 0 };
           if (command.startsWith("list_")) return [];
           return null;
         },
       },
     });
-  }, { snapshot, audio: emptyAudioTelemetry(), video: emptyVideoTelemetry(), ipv6: emptyIpv6Capabilities(), assist: emptyIpv6AssistStatus() });
+  }, { os, snapshot, audio: emptyAudioTelemetry(), video: emptyVideoTelemetry(), ipv6: emptyIpv6Capabilities(), assist: emptyIpv6AssistStatus() });
 }
 
 const room = (patch: Partial<RoomSnapshot> = {}): RoomSnapshot => ({
   ...emptySnapshot(), connected: true, room_name: "路径验收房", local_peer_id: "local-private-id", ...patch,
+});
+
+test("Linux explains unavailable sending while keeping room and viewer controls", async ({ page }) => {
+  await installBackend(page, room(), "linux");
+  await page.goto("/");
+  const stage = page.getByRole("region", { name: "屏幕共享", exact: true });
+  await expect(stage.getByText("此平台暂不支持屏幕发送；可观看队友共享。", { exact: true })).toBeVisible();
+  await expect(stage.getByRole("button", { name: "选择共享窗口 / 屏幕", exact: true })).toBeDisabled();
+  await expect(page.getByRole("region", { name: "语音频道成员" })).toBeVisible();
+  await expect(stage.getByText("LIVE", { exact: true })).toHaveCount(0);
 });
 
 test("legacy recommendation never establishes an actual path in production UI", async ({ page }) => {

@@ -473,6 +473,7 @@ function AppearanceTab() {
 
 function DockerTab() {
   const {
+    platformInfo,
     dockerServer,
     dockerBusy,
     dockerStorageStatus,
@@ -488,6 +489,7 @@ function DockerTab() {
   const [password, setPassword] = useState("");
   const [rememberCredentials, setRememberCredentials] = useState(false);
   const [validation, setValidation] = useState("");
+  const canRemember = isTauri && (platformInfo?.os === "windows" || platformInfo?.os === "android");
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -501,7 +503,7 @@ function DockerTab() {
       username: username.trim(),
       password,
       mode: authMode,
-      rememberCredentials: authMode === "login" && rememberCredentials && isTauri,
+      rememberCredentials: authMode === "login" && rememberCredentials && canRemember,
     });
     if (ok) {
       setPassword("");
@@ -596,9 +598,9 @@ function DockerTab() {
             {authMode === "login" && (
               <SwitchRow
                 label="记住账号密码并自动登录"
-                hint={isTauri ? "未勾选仍安全保存会话令牌；勾选后可在凭据过期或服务重启后自动重新登录。" : "浏览器环境仅保留本次会话，不能安全保存账号密码。"}
+                hint={canRemember ? "未勾选仍安全保存会话令牌；勾选后可在凭据过期或服务重启后自动重新登录。" : "当前平台仅保留本次会话，系统安全存储尚不可用。"}
                 checked={rememberCredentials}
-                disabled={!isTauri}
+                disabled={!canRemember}
                 onChange={setRememberCredentials}
               />
             )}

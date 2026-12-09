@@ -129,7 +129,7 @@ function captureBackendLabel(telemetry: VideoTelemetry): string {
 }
 
 function ScreenStage() {
-  const { preferences, videoCapabilities, remoteVideoPeers, setPreferences, notify } = useLanVoxStore();
+  const { preferences, platformInfo, videoCapabilities, remoteVideoPeers, setPreferences, notify } = useLanVoxStore();
   const stageRef = useRef<HTMLElement>(null);
   const { fullscreen, toggleFullscreen } = useViewerFullscreen(stageRef);
   const mini = preferences.viewerMode === "mini" && !fullscreen;
@@ -150,6 +150,7 @@ function ScreenStage() {
   const sharingRef = useRef(sharing);
   sharingRef.current = sharing;
   const live = sharing && videoTelemetry.capture_state === "active" && videoTelemetry.preview_valid === true;
+  const linuxCaptureUnavailable = isTauri && platformInfo?.os === "linux";
 
   const watchedPeer = watchPeerId ? remoteVideoPeers.find((p) => p.peer_id === watchPeerId) ?? null : null;
 
@@ -608,13 +609,13 @@ function ScreenStage() {
             <ScreenShare size={24} className="muted-icon" />
             <strong>暂无屏幕共享</strong>
             <small>
-              {videoCapabilities
+              {linuxCaptureUnavailable ? "此平台暂不支持屏幕发送；可观看队友共享。" : videoCapabilities
                 ? `系统候选采集接口：${videoCapabilities.capture_backends.join(" / ") || "未报告"}（以启动结果为准） · ${
                     "麦克风语音"
                   } · 上限 ${videoCapabilities.max_fps} FPS`
                   : "正在检测屏幕采集能力…"}
             </small>
-            <button type="button" className="btn btn-subtle btn-sm" onClick={() => setPickerOpen(true)}>
+            <button type="button" className="btn btn-subtle btn-sm" disabled={linuxCaptureUnavailable} onClick={() => setPickerOpen(true)}>
               选择共享窗口 / 屏幕
             </button>
           </div>

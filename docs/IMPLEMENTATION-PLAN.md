@@ -16,6 +16,8 @@
 
 ## 执行约束
 
+Stage24A（进行中）：新增Ubuntu22.04 x64独立CI，串行执行两Rust工作区test/strict Clippy、legacy与可选AEC、前端Linux能力回归、软件H.264/Opus原生依赖及`.deb`检查，保存包control/ELF/依赖/desktop/icon/SHA证据。打包使用锁文件、单target、jobs=2，Secret Service和portal不在此切片。前端禁用Linux发送与凭据记忆并保留观看；已报告不支持凭据库时登录不再尝试写入。本机相关Playwright **62项通过**（首次Linux新用例发现无效写入，修复后通过），含TypeScript/Vite生产构建；真实Ubuntu结果尚待执行，Windows结果不替代Linux。`f996a6d`精确CI [48321124541](https://github.com/YGHFv/LanVox/actions/runs/48321124541) 三job全部成功，收据已归档，不继承给本阶段。
+
 - 仅在 `E:\MTool\Work\LanVox` 内修改项目；不删除、移动或重新初始化工作区根目录，不改外部项目、系统网络、防火墙或签名材料。
 - 最多三个子代理，主线程分配互不重叠的文件、集中审查与验证。重型构建串行，Cargo 最多两个编译作业；低于 4 GiB 可用内存暂停新增重型构建。手机默认仅做只读诊断，不安装、不改系统设置。
 - 既有未提交改动保留并审查。参考仓库、日志、截图、运行状态与构建产物留在 Git 忽略的 `.packaging/` 或 `dist/`；不得推送二进制、密钥、访问令牌或用户运行配置。
