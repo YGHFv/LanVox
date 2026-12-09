@@ -2,7 +2,7 @@
 
 Stage24A 的真实 Ubuntu 22.04 x64 门槛已通过：源码 `234453f841685b2cd74921e2e9bfddda82425c28` 的 [CI 48332953794](https://github.com/YGHFv/LanVox/actions/runs/48332953794) 四个 job 全部成功。Linux 两 Rust 工作区测试、strict Clippy、legacy、可选 AEC、前端及 `.deb` 校验成功；不包含应用启动或桌面设备验收。
 
-Stage24A 建立真实 Ubuntu 22.04 x64 Tauri 检查与 Debian 打包基线。Stage24B 原生 Secret Service 后端及隔离测试已接入源码，实际 Linux 门槛待执行，行为与限制见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C XDG ScreenCast/PipeWire 发送仍待实现。
+Stage24A 建立真实 Ubuntu 22.04 x64 Tauri 检查与 Debian 打包基线。Stage24B 原生 Secret Service 后端及隔离测试已接入源码，实际 Linux 门槛待执行，行为与限制见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C1 [原始像素入口](LINUX-RAW-CAPTURE.md) 已实现并通过本机合成测试；Linux 生产 cfg 的门槛另记，XDG ScreenCast/PipeWire 系统发送仍待实现。
 
 ## 源码能力与设备边界
 

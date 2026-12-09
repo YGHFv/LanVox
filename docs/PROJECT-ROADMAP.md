@@ -48,6 +48,8 @@ P0表示当前交付必须先收口；P1表示下一批产品功能；P2表示�
 
 设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过；24B Secret Service已进入源码与隔离keyring验证，尚待新Linux结果；portal仍未实现，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
 
+Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，新增 14 项布局/票据/代际/管线回归；本机视频 crate 首次 141 pass/3 ignored，随后新增的尺寸变更用例定向 1 pass，最终严格 lint 通过。Linux 生产 cfg 的真实门槛另记。该入口尚未接入 GTK、portal、PipeWire 或 Tauri 发送路径，不代表阶段24C完成。
+
 顺序0的固定用例、版本核对、性能测量口径和逐次记录模板见 [DEVICE-ACCEPTANCE.md](DEVICE-ACCEPTANCE.md)。当前矩阵全部待设备验收。恢复维护首先修复缓存清理对 Gradle wrapper 文件的路径遍历；`clean-build-cache.ps1 -CheckOnly` 可在不启动清理工具的情况下核对清理计划。
 
 ## 下一批三个实施单元

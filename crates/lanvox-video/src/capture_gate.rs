@@ -78,7 +78,13 @@ enum CloseNotification {
 }
 struct State {
     epoch: Option<CaptureStamp>,
-    #[cfg(any(windows, target_os = "android", test, feature = "capture-test-support"))]
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_os = "linux",
+        test,
+        feature = "capture-test-support"
+    ))]
     counter: u64,
     reason: Option<CaptureCloseReason>,
     observer: Option<CaptureObserver>,
@@ -95,7 +101,13 @@ pub struct CaptureGate {
 }
 #[derive(Clone)]
 pub struct CaptureControl {
-    #[cfg(any(windows, target_os = "android", test, feature = "capture-test-support"))]
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_os = "linux",
+        test,
+        feature = "capture-test-support"
+    ))]
     shared: Arc<Shared>,
 }
 pub struct CaptureSample {
@@ -120,6 +132,7 @@ impl CaptureGate {
                 #[cfg(any(
                     windows,
                     target_os = "android",
+                    target_os = "linux",
                     test,
                     feature = "capture-test-support"
                 ))]
@@ -135,6 +148,7 @@ impl CaptureGate {
                 #[cfg(any(
                     windows,
                     target_os = "android",
+                    target_os = "linux",
                     test,
                     feature = "capture-test-support"
                 ))]
@@ -187,7 +201,13 @@ impl CaptureGate {
         self.shared.close(CaptureCloseReason::Cancelled);
     }
 }
-#[cfg(any(windows, target_os = "android", test, feature = "capture-test-support"))]
+#[cfg(any(
+    windows,
+    target_os = "android",
+    target_os = "linux",
+    test,
+    feature = "capture-test-support"
+))]
 impl CaptureControl {
     pub(crate) fn sample_stamp(&self) -> Option<CaptureStamp> {
         let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -296,7 +316,13 @@ impl Shared {
         state.close_notification = CloseNotification::Done;
         self.close_completed.notify_all();
     }
-    #[cfg(any(windows, target_os = "android", test, feature = "capture-test-support"))]
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_os = "linux",
+        test,
+        feature = "capture-test-support"
+    ))]
     fn notify(&self, observer: CaptureObserver, event: CaptureEvent) {
         if catch_unwind(AssertUnwindSafe(|| observer(event))).is_err() {
             self.close(CaptureCloseReason::OwnerFailed);

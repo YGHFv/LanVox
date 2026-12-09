@@ -541,3 +541,15 @@ Stage22A源码4a98fe5a5f908e31e2d904237257e0dfc95fc809精确CI48186228708三个�
 精确源码 `234453f841685b2cd74921e2e9bfddda82425c28` 的 [CI 48332953794](https://github.com/YGHFv/LanVox/actions/runs/48332953794) **四job成功**。Linux真实Ubuntu22.04 x64完成根workspace/legacy/可选AEC/Tauri测试和strict Clippy、前端及`.deb`校验。此前Tauri真实QUIC超时在改用临时物理端口后通过；不放宽超时、不跳过回归。独立下载包解析确认Package=lan-vox、LanVox.desktop、Icon=lanvox-desktop、ELF64x86-64和runtime依赖，SHA256 `50c03021e65222bf619d1d8a2cc32000e660aec8100501163fc39ac139bf1eb4`匹配。打包脚本按实证收紧命名。Stage24A构建基线通过，headless启动、真桌面音视频、Wayland与设备矩阵仍未验收。
 
 Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源检查，schema记录1024字节解码上限，无明文回退。默认/session collection校验、精确归属/重复拒绝、保存回读、删除复查；被动读删无解锁prompt，显式保存可能要求provider确认。15秒变更结果不确定时关闭本进程后端，后续删除失败不能冒充清理成功。Linux界面开放记忆选项，服务锁定/缺失仍可内存登录。依赖仅新增23包，既有版本无升级。真实keyring测试默认ignored，专用脚本自有HOME/bus/foreground daemon/PID校验，涵盖创建替换删除、损坏/重复/歧义/session/锁定及取消接收端后的真实写删顺序。详见 [LINUX-VAULT.md](LINUX-VAULT.md)。本机37项凭据前端回归、TypeScript/Vite、fmt/脚本语法/actionlint通过；**尚未运行新Linux原生keyring门槛**，不从24A继承成功。未操作手机、用户凭据库或发布标签/Release。
+
+2026-12-10 继续记录：`7842795` 的 [CI 48339688159](https://github.com/YGHFv/LanVox/actions/runs/48339688159) Windows、Android、Docker 成功，Linux Tauri 编译失败：zbus 6 `Builder::session()` 返回 Builder，本切片误接 `.map_err`。修复提交 `268410b` 删除该调用，保留实际 build/await 错误处理；后继 [CI 48344127483](https://github.com/YGHFv/LanVox/actions/runs/48344127483) Linux 在此前根 workspace 的自动双向语音真实 QUIC 用例超时，**未执行新 Tauri、keyring 或 deb 门槛**。该轮 Android/Docker 成功，Windows 尚在运行时被后续 push 的 concurrency 取消，run 总状态为 cancelled；不能据此抹去 Linux 实际失败。
+
+`c2baa37` 将该自动语音 fixture 的逻辑 19443/19444 映射到每次绑定的新临时 loopback 端口，精确清理路由并拒绝退休物理来源；新增确定性验证未绑定目的丢包、旧源丢弃及旧 Drop 不删除新路由。原自动发现/认证、双向 PCM、H.264、恢复、停止及 12 秒连接门槛保持。日志只证明 closed/timeout，尚不能唯一认定旧端口复用是本轮根因，真实 CI 结果另记。没有为绕过失败跳过用例或增大超时。
+
+独立提交 `f1de4ea` 新增可选 Linux CPU/RSS 进程树采样器、18 项合成 fixture 回归和 CI 入口，使用方法见 [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.md)。本机合成测试、帮助入口、diff/actionlint 通过，没有真实采样。工具保守处理 PID 复用、祖先链、读取间隙与扫描时间；100% CPU 为一个逻辑核，RSS 汇总重复计算共享页。最长单轮 1 小时，不满足连续 4 小时验收；拷贝、IPC、编码、队列和实际性能仍未测。
+
+## 2026-12-10 阶段24C1：原始像素入口（本机门槛通过，原生集成待实施）
+
+新增 Linux raw slice→owned RGBA 入口与真实 CaptureGate 票据，RGBA/BGRA/RGBx/BGRx 转换、尺寸/stride/chunk 范围检查、单在途票/latest1、跨 resize 原 stamp 退役和回调后复核。每 epoch 绑定尺寸与格式，同尺寸格式变化仍需新 stamp；独立 Instant 原点跨 resize 保留，timing=None，不把 Linux 时间放入 QPC 字段。capturer Drop 关闭原 source，弱 slot 不保留 owner；没有把该关闭当作原生资源 join。详见 [LINUX-RAW-CAPTURE.md](LINUX-RAW-CAPTURE.md)。
+
+本机串行 `lanvox-video` **141 pass/3 ignored**，日志 `stage24c1-video-tests-first.log`，含最初新增13项测试：实际四格式字节、截断/溢出/代际错误、ticket Drop/foreign、pacing/latest、真实线程屏障复制中 resize、close/reentry/panic/exhaustion，真实 LVSC 编码/包化/解码、格式换代强制 keyframe 和编码中撤权。既有10项 Android ingress 回归保持通过。只读审查无阻断发现，建议的第14项实际2×2→3×1尺寸变更测试已补并定向1 pass（`stage24c1-native-size-test.log`），不冒充再次全量；最终all-target strict Clippy通过（`stage24c1-video-clippy-final.log`）。没有改 Cargo/锁文件、Android、Tauri、UI、源描述符或权限入口；Linux生产cfg还需新源码的真实CI。LVSC/合成帧不替代 OpenH264、真实双端QUIC或设备采集。GTK3父窗口导出、可取消portal Request、PipeWire原生单owner与实际join、真实授权/撤销/resize/显示均待后续实施和验收。

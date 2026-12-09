@@ -15,6 +15,8 @@ pub mod codec;
 pub mod frame_capture;
 pub mod frame_capture_wgc;
 pub mod h264;
+#[cfg(any(target_os = "linux", test))]
+pub mod linux_raw_capture;
 pub mod native_render;
 pub mod pacing;
 pub mod packetizer;
@@ -41,6 +43,12 @@ pub use frame_capture::{
 pub use frame_capture_wgc::{
     prepare_wgc_capture, CapturePolicy, WgcCaptureOptions, WgcCaptureOwner, WgcCaptureProxy,
     WgcCaptureSlot, WindowProcessIdentity,
+};
+#[cfg(any(target_os = "linux", test))]
+pub use linux_raw_capture::{
+    prepare_linux_raw_capture, LinuxRawBufferTicket, LinuxRawCaptureIngress,
+    LinuxRawCaptureOptions, LinuxRawCaptureSlot, LinuxRawFormat, LinuxRawFrameCapturer,
+    LinuxRawLayout,
 };
 #[cfg(windows)]
 pub use native_render::NativeRenderSurface;
