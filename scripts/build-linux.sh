@@ -85,6 +85,7 @@ trap finish EXIT
 for module in webkit2gtk-4.1 gtk+-3.0 alsa openssl ayatana-appindicator3-0.1 librsvg-2.0; do
   pkg-config --exists "$module" || die "Missing native development package: $module"
 done
+[[ -r /usr/include/google/protobuf/timestamp.proto ]] || die 'Install libprotobuf-dev for the standard protobuf imports.'
 node scripts/check-release.mjs
 printf 'Host: Ubuntu %s / %s\n' "$VERSION_ID" "$(uname -m)"
 rustc --version

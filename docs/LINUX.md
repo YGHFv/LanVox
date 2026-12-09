@@ -24,7 +24,7 @@ Stage24A 先建立真实 Ubuntu 22.04 x64 Tauri 检查与 Debian 打包基线。
 以下为 CI/维护者需要预先准备的包清单。配套脚本不会安装软件、下载 SDK 或工具、修改系统网络或启动服务。本机 Windows 不执行这些依赖安装：
 
 ```text
-build-essential pkg-config cmake ninja-build nasm protobuf-compiler
+build-essential pkg-config cmake ninja-build nasm protobuf-compiler libprotobuf-dev
 libwebkit2gtk-4.1-dev libgtk-3-dev libasound2-dev libssl-dev
 libxdo-dev libayatana-appindicator3-dev librsvg2-dev
 patchelf xdg-utils file binutils dpkg-dev

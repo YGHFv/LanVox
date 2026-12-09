@@ -62,8 +62,9 @@ jobs:
             build-essential curl wget file pkg-config libgtk-3-dev \
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
-            cmake ninja-build nasm protobuf-compiler patchelf xdg-utils \
+            cmake ninja-build nasm protobuf-compiler libprotobuf-dev patchelf xdg-utils \
             binutils xvfb xauth dbus-x11
+          test -f /usr/include/google/protobuf/timestamp.proto
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -144,7 +145,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: lanvox-linux-evidence-${{ github.sha }}
+          name: linux-gate-evidence-${{ github.sha }}
           path: |
             .packaging/linux-logs/*
             .packaging/linux-build/gate-*/*.txt
@@ -153,6 +154,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.release_tag }}
         with:
           name: lanvox-linux-x64-${{ github.sha }}
           path: dist/releases/linux/*
