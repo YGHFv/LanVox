@@ -595,3 +595,16 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 修复提交 `2c8453d` 创建固定 `com.ygvlive.lanvox.DockerSession.v1` schema，仍用application/service/slot三字段广搜，再严格校验固定四字段，避免schema过滤隐藏冲突。草稿旧三字段、Generic、未知schema及额外字段均拒绝读写删，不自动迁移/删除；不确定变更关闭、队列顺序和15秒期限不放宽。纯归属测试及原生冲突不变性回归已补。新增跨秒mtime回归只等待时钟边界，对原项执行一次不同内容的生产写入，断言私有持久文件实际mtime增长，再以新连接核对唯一原项、精确四字段及完整secret；不重试操作，不冒称直接观察内部reload或已验跨登录恢复。
 
 提交 `611cd0a` 允许 portal 私有bus在未取消且 Tauri strict lint 成功时独立运行，即使vault运行失败也收集结果；vault失败仍使job失败并阻止打包。本机fmt、diff、actionlint及抽取实际归属函数/单元测试的rustc probe **2 passed**；它们不替代Linux完整编译和真实provider验证。上述修复、新mtime回归及独立portal门槛待后继精确SHA CI，设备D01–D12仍全待验收，完整路线图未完成。
+
+
+## 2026-12-10 新精确SHA结果与阶段24C3 X11切片
+
+`82bb1a139973f9c438bdf837cb0ee50e23774c76` 已通过 GitHub Git Database API 非强制快进 main，三个提交的 blob/tree/commit SHA 均逐项核对与本地一致，保留原提交身份。Git HTTPS 端点反复超时，未修改主机网络。CI [48501052643](https://github.com/YGHFv/LanVox/actions/runs/48501052643) 四job均已结束：Windows、Android、Docker成功，Linux root core **149 passed / 1 failed**，失败为自动双向语音用例在丢失H.264参考帧后等待远端恢复；语音连接、首帧和PLI等待已通过。Tauri、新固定schema、mtime回归、C2私有bus及deb均未运行，不能宣称凭据问题已修复。
+
+源码审查发现该测试忽略delta和恢复帧的发送返回值；当前生产try_lock失败或batch拒绝可以返回0，累计解码计数也可能因连接/策略替换重置。这些仅为有源码依据的候选，原Elapsed日志未唯一证实根因。新增测试诊断要求全部delta/恢复包入队，并在超时记录接收统计、绑定次数、当前lease和有限日志，保持原3秒期限；本机定向1 passed后十次独立Cargo测试进程全部通过，core all-targets strict Clippy通过，未以Windows结果代替Linux。日志在 `.packaging/validation/82bb1a1/`。
+
+新增 [GTK3 X11父窗口租约](LINUX-PORTAL-PARENT.md)，主线程TLS持有原GTK/GDK对象，保留原Tauri窗口dispatcher、操作代、同步撤权、有界32在途和5秒确认；Unconfirmed不伪报释放，按原operation清理并保持同surface隔离。Wayland显式UnsupportedBackend。Linux直接依赖增加已锁定gtk0.19.0(v3_24)/gdkx110.19.0，lock只有根包两条依赖边，无包版本变化；`--locked --offline --no-deps` metadata通过，完整离线metadata因本机缺aes缓存失败，未借此安装包或声称完整解析成功。
+
+8项生产状态纯回归和一个默认ignored真实GTK窗口生命周期门槛已加入。原生用例调用生产GTK acquisition seam，验证实际XID/原surface、冲突、取消、同步撤权、idle清理、unrealize、替代窗口及关闭；未覆盖真实Tauri wrapper循环/Drop或Wayland。`test-linux-portal-request.sh --parent-x11` 复用既有进程监督，新增自有displayfd Xvfb及完整守卫，WSL脚本语法和两个mode各8项守卫通过；没有在本机初始化GTK、连接用户display/bus或运行Rust原生门槛。
+
+C2另增加真实unique-owner替换回归：保留旧A连接，由B接管名，确认旧A撤权且清理仅到A，B仍可创建新操作。已明确记录zbus归约Error envelope后未完整校验原header的缺口；目前失败关闭，不授予Ready或伪报Close成功，raw envelope修复待后续。CI在格式通过后分别收集root、legacy、AEC、Tauri lint/test等独立结果，vault仍需Tauri test/lint通过，C2/C3需lint通过；没有continue-on-error，任一失败仍使job失败并阻止deb。上述新C3与回归结果等待后继精确SHA，不启用Linux屏幕发送，D01–D12和完整路线图仍未完成。

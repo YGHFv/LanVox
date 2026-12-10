@@ -2,9 +2,9 @@
 
 本切片接入 Linux 桌面的 Secret Service，复用 Windows/Android 的固定会话记录、主窗口来源校验和串行请求队列。源码与自动门槛的实际结果记录在实施台账；此文档描述后端行为，不代表所有桌面凭据提供者或设备已验收。
 
-最新已完成的源码 `0d3b2cc` **Linux 门禁失败**：前序 Linux 编译、严格 Clippy、C1 原始像素及真实 H.264/认证 QUIC 回归通过，Tauri 测试为 **112 passed、3 ignored**；随后 vault 十次独立资格验证在第 1 次失败，正常写入的归属复查遇到四字段而预期三字段。C2 私有 bus 测试与 `.deb` 构建未运行。更早 `3a069c9` 的一次隔离测试通过不能证明这个间歇问题已修复。
+历史源码 `0d3b2cc` **Linux 门禁失败**：前序 Linux 编译、严格 Clippy、C1 原始像素及真实 H.264/认证 QUIC 回归通过，Tauri 测试为 **112 passed、3 ignored**；随后 vault 十次独立资格验证在第 1 次失败，正常写入的归属复查遇到四字段而预期三字段。C2 私有 bus 测试与 `.deb` 构建未运行。更早 `3a069c9` 的一次隔离测试通过不能证明这个间歇问题已修复。
 
-当前本地提交 `2c8453d` 显式保存固定应用 schema，尚未推送或完成原生验证。GNOME keyring **40.0-3ubuntu3** 源码显示：缺省 schema 保存为兼容类型 0，文件重载后还原为 `org.freedesktop.Secret.Generic`，读取 Attributes 时再补入 `xdg:schema`；秒级文件 mtime 检测可影响何时观察到变化。这与失败数量吻合，但日志仅记录数量，不能单凭它确认新增键值。固定 schema 和跨 mtime 重载测试仍待真实 Linux 门禁，不能列作已通过。
+固定 schema 修复 `2c8453d` 及跨 mtime 回归已随 `82bb1a1` 送达 main；[CI 48501052643](https://github.com/YGHFv/LanVox/actions/runs/48501052643) 最终 Windows、Android、Docker 成功，Linux 在更早的 core 视频恢复等待失败，尚未进入 Tauri/keyring/portal/打包，因此固定 schema 仍未取得原生结果。GNOME keyring **40.0-3ubuntu3** 源码显示：缺省 schema 保存为兼容类型 0，文件重载后还原为 `org.freedesktop.Secret.Generic`，读取 Attributes 时再补入 `xdg:schema`；秒级文件 mtime 检测可影响何时观察到变化。这与失败数量吻合，但日志仅记录数量，不能单凭它确认新增键值。固定 schema 和跨 mtime 重载测试仍待真实 Linux 门禁，不能列作已通过。
 
 ## 用户行为
 

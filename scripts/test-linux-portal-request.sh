@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Opt-in fake-portal lifecycle tests on an owned private bus. No desktop bus,
-# activation directories, keyring, display, portal installation, or capture.
+# activation directories, keyring, portal installation, or capture. Explicit
+# --parent-x11 mode additionally owns a private Xvfb for the GTK parent test.
 set -Eeuo pipefail
 umask 077
 [[ "$(uname -s)" == Linux ]] || { printf 'Use a native Linux host.\n' >&2; exit 1; }
@@ -20,12 +21,19 @@ import tempfile
 import time
 from xml.sax.saxutils import escape
 
-MARKER = "LanVox isolated portal test fixture v1\n"
-TEST = "linux_portal_request::tests::private_bus_owned_request_lifecycle"
+options = sys.argv[2:]
+parent_x11 = "--parent-x11" in options
+if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"]):
+    raise SystemExit("Use [--parent-x11] [--self-test]")
+kind = "parent" if parent_x11 else "portal"
+prefix = f"LANVOX_{kind.upper()}_TEST_"
+MARKER = f"LanVox isolated {kind} test fixture v1\n"
+TEST = ("linux_portal_parent::tests::private_x11_parent_lifecycle" if parent_x11 else
+        "linux_portal_request::tests::private_bus_owned_request_lifecycle")
 repo = Path(sys.argv[1]).resolve(strict=True)
 runner_temp = os.environ.get("RUNNER_TEMP")
-parent = ((Path(runner_temp).resolve(strict=True) / "lanvox-portal-tests")
-          if runner_temp else repo / ".packaging" / "linux-portal-tests")
+parent = ((Path(runner_temp).resolve(strict=True) / f"lanvox-{kind}-tests")
+          if runner_temp else repo / ".packaging" / f"linux-{kind}-tests")
 target = repo / ".packaging" / "build-target"
 os.umask(0o077)
 
@@ -53,11 +61,11 @@ def assert_fixture(fixture, env):
     require(fixture.parent == parent and fixture.name.startswith("fixture-"),
             "Unexpected fixture parent/name")
     owned_directory(fixture)
-    marker = fixture / ".lanvox-portal-fixture"
+    marker = fixture / f".lanvox-{kind}-fixture"
     require(not marker.is_symlink() and marker.is_file() and
             marker.stat().st_uid == os.getuid() and
             marker.read_text(encoding="utf-8") == MARKER, "Invalid fixture marker")
-    require(env.get("LANVOX_PORTAL_TEST_FIXTURE") == str(fixture), "Invalid fixture env")
+    require(env.get(prefix + "FIXTURE") == str(fixture), "Invalid fixture env")
     for variable, leaf in [("HOME", "home"), ("XDG_CONFIG_HOME", "config"),
                            ("XDG_CACHE_HOME", "cache"), ("XDG_DATA_HOME", "data"),
                            ("XDG_STATE_HOME", "state"),
@@ -73,9 +81,9 @@ def assert_fixture(fixture, env):
 
 def fixture_env(fixture):
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("DBUS_", "XDG_", "LANVOX_PORTAL_TEST_")) and
+           if not key.startswith(("DBUS_", "XDG_", "LANVOX_PORTAL_TEST_", "LANVOX_PARENT_TEST_")) and
            key not in ("DISPLAY", "WAYLAND_DISPLAY", "GNOME_KEYRING_CONTROL",
-                       "GNOME_KEYRING_PID", "SSH_AUTH_SOCK")}
+                       "GNOME_KEYRING_PID", "SSH_AUTH_SOCK", "GDK_BACKEND", "XAUTHORITY")}
     # Toolchain/cache remain available; application HOME/config remain isolated.
     original_home = Path(os.environ["HOME"])
     env["CARGO_HOME"] = os.environ.get("CARGO_HOME", str(original_home / ".cargo"))
@@ -86,11 +94,13 @@ def fixture_env(fixture):
                            ("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_DIRS", "config"),
                            ("XDG_DATA_DIRS", "data")]:
         env[variable] = str(fixture / leaf)
-    env["LANVOX_PORTAL_TEST_FIXTURE"] = str(fixture)
+    env[prefix + "FIXTURE"] = str(fixture)
     env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={fixture}/bus"
     env["DBUS_SYSTEM_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
     env.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2", CARGO_INCREMENTAL="0",
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0")
+    if parent_x11:
+        env["GDK_BACKEND"] = "x11"
     return env
 
 
@@ -100,7 +110,7 @@ def make_fixture():
     fixture = Path(tempfile.mkdtemp(prefix="fixture-", dir=parent))
     for leaf in ("home", "config", "cache", "data", "state", "runtime"):
         (fixture / leaf).mkdir(mode=0o700)
-    (fixture / ".lanvox-portal-fixture").write_text(MARKER, encoding="utf-8")
+    (fixture / f".lanvox-{kind}-fixture").write_text(MARKER, encoding="utf-8")
     return fixture
 
 
@@ -121,7 +131,7 @@ def self_test():
                            ("DBUS_SESSION_BUS_ADDRESS", env["DBUS_SESSION_BUS_ADDRESS"] + ";unix:path=/tmp/user"),
                            ("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/run/dbus/system_bus_socket"),
                            ("DBUS_STARTER_ADDRESS", "unix:path=/tmp/user"),
-                           ("LANVOX_PORTAL_TEST_FIXTURE", str(parent))]:
+                           (prefix + "FIXTURE", str(parent))]:
             invalid = dict(env, **{key: value})
             try:
                 assert_fixture(fixture, invalid)
@@ -129,7 +139,7 @@ def self_test():
                 checks += 1
             else:
                 raise RuntimeError(f"Guard accepted invalid {key}")
-        marker = fixture / ".lanvox-portal-fixture"
+        marker = fixture / f".lanvox-{kind}-fixture"
         marker.unlink()
         marker.symlink_to(fixture / "home")
         try:
@@ -222,7 +232,7 @@ def cleanup_child(child, identity):
 
 
 def run():
-    for tool in ("dbus-daemon", "dbus-send", "cargo"):
+    for tool in ("dbus-daemon", "dbus-send", "cargo") + (("Xvfb",) if parent_x11 else ()):
         require(shutil.which(tool), f"Missing preinstalled tool: {tool}")
     # Become subreaper before starting any owned process; nothing is installed.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -268,8 +278,29 @@ def run():
                     pass
                 require(time.monotonic() < deadline, "Private bus owner did not match owned daemon")
                 time.sleep(0.05)
-            env["LANVOX_PORTAL_TEST_BUS_PID"] = str(bus.pid)
-            env["LANVOX_PORTAL_TEST_BUS_STARTTIME"] = str(identity)
+            env[prefix + "BUS_PID"] = str(bus.pid)
+            env[prefix + "BUS_STARTTIME"] = str(identity)
+            xvfb = None
+            if parent_x11:
+                # The server allocates an unused display and writes its number
+                # only after readiness. Never probe or use the caller's display.
+                with (fixture / "xvfb-display").open("wb") as display_log, \
+                        (fixture / "xvfb.log").open("wb") as xvfb_log:
+                    xvfb = spawn_owned(
+                        ["Xvfb", "-displayfd", "1", "-screen", "0", "800x600x24",
+                         "-nolisten", "tcp", "-ac"], children, env=env,
+                        stdout=display_log, stderr=xvfb_log)
+                env[prefix + "XVFB_PID"] = str(xvfb.pid)
+                env[prefix + "XVFB_STARTTIME"] = str(children[-1][1])
+                deadline = time.monotonic() + 5
+                while True:
+                    require(not child_exited(xvfb), "Owned Xvfb exited before readiness")
+                    display = (fixture / "xvfb-display").read_bytes()
+                    if re.fullmatch(rb"[0-9]{1,6}\n", display):
+                        env["DISPLAY"] = ":" + display.decode("ascii").strip()
+                        break
+                    require(time.monotonic() < deadline, "Owned Xvfb did not become ready")
+                    time.sleep(0.05)
             assert_fixture(fixture, env)
             command = ["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
                        "--locked", "-p", "lanvox-desktop", TEST, "--", "--ignored", "--exact",
@@ -281,6 +312,8 @@ def run():
                 deadline = time.monotonic() + 300
                 while not child_exited(child):
                     require(not child_exited(bus), "Private bus exited during lifecycle test")
+                    if xvfb is not None:
+                        require(not child_exited(xvfb), "Owned Xvfb exited during parent test")
                     require(time.monotonic() < deadline, "Portal lifecycle gate exceeded 300 seconds")
                     time.sleep(0.05)
                 status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
@@ -311,6 +344,18 @@ def run():
             confirmed = False
             result = 1
             print("Owned child descendants remain; fixture cleanup unconfirmed.", file=sys.stderr)
+        if result != 0:
+            # These logs belong only to this isolated synthetic fixture. Bound
+            # failure evidence so CI retains display/bus startup errors too.
+            for name in ("bus.log", "xvfb.log", "test.log"):
+                path = fixture / name
+                if path.is_file():
+                    with path.open("rb") as log:
+                        log.seek(max(0, path.stat().st_size - 65536))
+                        tail = log.read(65536)
+                    print(f"Private {kind} fixture {name} tail:", file=sys.stderr, flush=True)
+                    sys.stderr.buffer.write(tail)
+                    sys.stderr.flush()
         if confirmed:
             pending.unlink(missing_ok=True)
             if result != 0:
@@ -324,7 +369,7 @@ def run():
         else:
             print(f"Fixture retained for unconfirmed cleanup: {fixture}", file=sys.stderr)
     require(result == 0, "Private portal lifecycle gate did not pass with confirmed cleanup")
-    print("Isolated Linux portal request lifecycle gate passed; owned processes reaped.")
+    print(f"Isolated Linux {kind} lifecycle gate passed; owned processes reaped.")
 
 
 def interrupted(signum, _frame):
@@ -332,9 +377,8 @@ def interrupted(signum, _frame):
 
 
 try:
-    require(len(sys.argv) == 2 or sys.argv[2:] == ["--self-test"], "Use no arguments or --self-test")
     signal.signal(signal.SIGTERM, interrupted)
-    if sys.argv[2:] == ["--self-test"]:
+    if "--self-test" in options:
         self_test()
     else:
         run()

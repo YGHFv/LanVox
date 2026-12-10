@@ -3303,6 +3303,8 @@ name = "lanvox-desktop"
 version = "0.1.3"
 dependencies = [
  "async-trait",
+ "gdkx11",
+ "gtk",
  "jni 0.21.1",
  "jpeg-encoder",
  "lanvox-audio",

@@ -106,27 +106,36 @@ jobs:
           pnpm --dir apps/desktop exec playwright install --with-deps chromium
           pnpm --dir apps/desktop exec playwright test credential-vault.spec.ts media-path.spec.ts --workers=2
       - name: Check both Rust workspace formats
+        id: linux_formats
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
           cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
       - name: Test root workspace
+        if: ${{ !cancelled() && steps.linux_formats.outcome == 'success' }}
         run: |
           mkdir -p .packaging/linux-logs
           cargo test --workspace --locked -- --test-threads=1 2>&1 | tee .packaging/linux-logs/workspace-tests.log
       - name: Lint root workspace strictly
+        if: ${{ !cancelled() && steps.linux_formats.outcome == 'success' }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test legacy audio and core without native Opus
+        if: ${{ !cancelled() && steps.linux_formats.outcome == 'success' }}
         run: |
           set -euo pipefail
           cargo test -p lanvox-audio --no-default-features --locked -- --test-threads=1
           cargo test -p lanvox-core --no-default-features --locked -- --test-threads=1
       - name: Qualify optional software echo backend on Linux
+        if: ${{ !cancelled() && steps.linux_formats.outcome == 'success' }}
         run: |
           set -euo pipefail
           cargo test -p lanvox-audio --all-features --locked -- --test-threads=1
           cargo clippy -p lanvox-audio --all-targets --all-features --locked -- -D warnings
       - name: Test Tauri application with an isolated display and session bus
+        id: linux_tauri_tests
+        # Collect independent runtime gates even when a root test fails. Every
+        # failure still fails the job; packaging retains its success() condition.
+        if: ${{ !cancelled() && steps.linux_formats.outcome == 'success' }}
         run: |
           set -euo pipefail
           export XDG_CONFIG_HOME="$RUNNER_TEMP/lanvox-test-config"
@@ -139,8 +148,10 @@ jobs:
             cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
       - name: Lint Tauri application strictly
         id: linux_tauri_lint
+        if: ${{ !cancelled() && steps.linux_formats.outcome == 'success' }}
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Test Linux vault against a private bus and owned keyring
+        if: ${{ !cancelled() && steps.linux_tauri_tests.outcome == 'success' && steps.linux_tauri_lint.outcome == 'success' }}
         run: |
           set -euo pipefail
           mkdir -p .packaging/linux-logs
@@ -157,6 +168,12 @@ jobs:
           set -euo pipefail
           mkdir -p .packaging/linux-logs
           bash scripts/test-linux-portal-request.sh 2>&1 | tee .packaging/linux-logs/portal-request-tests.log
+      - name: Test GTK X11 parent ownership on an owned private display
+        if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .packaging/linux-logs
+          bash scripts/test-linux-portal-request.sh --parent-x11 2>&1 | tee .packaging/linux-logs/portal-parent-tests.log
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.

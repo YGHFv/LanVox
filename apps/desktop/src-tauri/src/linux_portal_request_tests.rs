@@ -760,4 +760,106 @@ async fn private_bus_owned_request_lifecycle() {
     assert!(!operation.is_current());
     assert!(operation.stop_and_wait().await.client_disconnected);
     fake.close().await;
+
+    // Keep the original unique owner connected while a different connection
+    // replaces the well-known name. Cleanup must stay pinned to the original
+    // owner, and retirement must not prevent a new operation on its successor.
+    let fake_a = tokio::time::timeout(
+        Duration::from_secs(3),
+        FakePortal::start(&address, Behavior::default()),
+    )
+    .await
+    .expect("bounded original portal startup");
+    let client = tokio::time::timeout(Duration::from_secs(3), connect(&address))
+        .await
+        .expect("bounded original client connection");
+    let operation_a = OwnedScreenCast::start(client, "x11:123".into()).unwrap();
+    ready(&operation_a).await;
+    let owner_a = fake_a.connection.unique_name().unwrap().to_string();
+    // zbus 6's default name flags allow and request replacement, with no queue.
+    let fake_b = tokio::time::timeout(
+        Duration::from_secs(3),
+        FakePortal::start(&address, Behavior::default()),
+    )
+    .await
+    .expect("bounded replacement portal startup");
+    let owner_b = fake_b.connection.unique_name().unwrap().to_string();
+    assert_ne!(owner_a, owner_b);
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        fake_b.connection.call_method(
+            Some(DBUS),
+            DBUS_PATH,
+            Some(DBUS),
+            "GetNameOwner",
+            &(SERVICE,),
+        ),
+    )
+    .await
+    .expect("bounded replacement owner lookup")
+    .unwrap();
+    assert_eq!(reply.header().sender().unwrap().as_str(), DBUS);
+    assert_eq!(reply.body().deserialize::<String>().unwrap(), owner_b);
+    assert!(!fake_a.connection.is_closed());
+    assert_eq!(ended(&operation_a).await, PortalError::OwnerChanged);
+    assert!(!operation_a.is_current());
+    let outcome = tokio::time::timeout(Duration::from_secs(3), operation_a.stop_and_wait())
+        .await
+        .expect("bounded original owner cleanup");
+    assert!(
+        outcome.request_closed
+            && outcome.session_closed
+            && outcome.method_settled
+            && outcome.client_disconnected
+    );
+    assert_eq!(fake_a.observed.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(fake_a.observed.request_closes.load(Ordering::Relaxed), 1);
+    assert_eq!(fake_a.observed.session_closes.load(Ordering::Relaxed), 1);
+    assert!(fake_a.observed.resources.lock().unwrap().is_empty());
+    assert_eq!(fake_b.observed.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fake_b.observed.request_closes.load(Ordering::Relaxed), 0);
+    assert_eq!(fake_b.observed.session_closes.load(Ordering::Relaxed), 0);
+    assert!(fake_b.observed.resources.lock().unwrap().is_empty());
+
+    let client = tokio::time::timeout(Duration::from_secs(3), connect(&address))
+        .await
+        .expect("bounded successor client connection");
+    let operation_b = OwnedScreenCast::start(client, "x11:123".into()).unwrap();
+    ready(&operation_b).await;
+    assert!(operation_b.is_current());
+    tokio::time::timeout(Duration::from_secs(3), fake_a.close())
+        .await
+        .expect("bounded original fake shutdown");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        fake_b.connection.call_method(
+            Some(DBUS),
+            DBUS_PATH,
+            Some(DBUS),
+            "GetNameOwner",
+            &(SERVICE,),
+        ),
+    )
+    .await
+    .expect("bounded successor owner lookup")
+    .unwrap();
+    assert_eq!(reply.header().sender().unwrap().as_str(), DBUS);
+    assert_eq!(reply.body().deserialize::<String>().unwrap(), owner_b);
+    assert!(operation_b.is_current());
+    let outcome = tokio::time::timeout(Duration::from_secs(3), operation_b.stop_and_wait())
+        .await
+        .expect("bounded successor owner cleanup");
+    assert!(
+        outcome.request_closed
+            && outcome.session_closed
+            && outcome.method_settled
+            && outcome.client_disconnected
+    );
+    assert_eq!(fake_b.observed.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(fake_b.observed.request_closes.load(Ordering::Relaxed), 1);
+    assert_eq!(fake_b.observed.session_closes.load(Ordering::Relaxed), 1);
+    assert!(fake_b.observed.resources.lock().unwrap().is_empty());
+    tokio::time::timeout(Duration::from_secs(3), fake_b.close())
+        .await
+        .expect("bounded successor fake shutdown");
 }

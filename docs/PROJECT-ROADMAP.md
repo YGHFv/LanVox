@@ -20,7 +20,7 @@
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | 凭据库固定schema稳定性门槛待验证；portal私有bus生命周期、GTK父窗口、PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
+| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | 凭据库固定schema稳定性门槛待验证；portal私有bus生命周期、GTK X11父窗口租约已接入源码待真实门槛，Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 
@@ -103,3 +103,5 @@ Linux 可选 CPU / RSS 前置工具见 [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.
 完成一条可使用的功能路径，再验证实现和异常路径；保持源码、自动门槛、目标OS构建、设备验收四种事实独立。最多三个子代理只按明确文件边界实施，主控审查与串行验证。需要设备/签名/系统网络的步骤单独标明依赖，不用超时伪造清理确认，不改根目录或外部项目。
 
 提交前明确列举文件、审查暂存内容、核对依赖/锁文件与许可证；源码/完整补丁/校验清单/必要日志只在本地归档，二进制、截图、配置和密钥不进Git。普通push后核对远端SHA及对应CI；未通过只记录失败和修复，不借用旧SHA成功。已完成阶段不因下轮源码变化自动继承全部验收。
+
+Stage24C3 的 [GTK3 X11父窗口租约](LINUX-PORTAL-PARENT.md) 已加入源码与自有Xvfb门槛，待新SHA编译和原生结果；Wayland仍不支持。固定schema的`82bb1a1`已送达main，但CI48501052643在更早core视频恢复等待失败，三项其他job成功，keyring和portal未运行。后续独立Linux门槛继续收集结果，任一失败均阻止打包；不以新源码取代待验收证据。

@@ -30,6 +30,8 @@ mod game_overlay;
 mod game_publication_tests;
 mod global_ptt;
 #[cfg(target_os = "linux")]
+mod linux_portal_parent;
+#[cfg(target_os = "linux")]
 mod linux_portal_request;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
