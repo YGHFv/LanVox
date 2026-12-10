@@ -4,13 +4,13 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：C8d1 子进程 owner 生命周期诊断已接入，等待精确 SHA Linux 门槛
+## 当前状态（2026-12-11）：f3736b8 C8d1 收据校验失败，已定位最小修复
 
-基于已通过完整 Stage24C8 基线 `03b3d4058bbf0025147bfaf3ca990126785d8075`，本轮接入了 opt-in 的 C8d1 子进程 owner 生命周期诊断。该切片包含受 feature gate 保护的 Linux Rust owner/child wait 实验、实际 fixture child、隔离 runner、parent-death 收据和打包前 Linux CI 步骤。它只验证 child spawn、精确 wait/reap、取消/截止时间、固定 finalizer、异常 quarantine 以及父进程死亡信号；不连接 PipeWire、GTK capture、Wayland 或产品屏幕发送，`production_approved` 保持 `false`。
+基于已通过完整 Stage24C8 基线 `03b3d4058bbf0025147bfaf3ca990126785d8075` 接入的 opt-in C8d1 子进程 owner 生命周期诊断，已在精确 `f3736b8d1c2a7ddf55dc269170c422ff8a95a8f4` 的 [CI 48660174056](https://github.com/YGHFv/LanVox/actions/runs/48660174056) 执行。Docker、Android、Windows 三个 job 成功；Linux 根测试、严格 lint、legacy、可选软件 echo、Tauri 测试/严格 lint、十次独立 vault、C2/C3/C4、联合 GTK/portal 和 C5 步骤均成功。C8d1 的 clippy、build、test-build 通过，实际生命周期矩阵 **1 passed**。parent-death 收据记录两个进程均以 `-SIGKILL` 实际回收、`stage=complete`、`passed=true`、无 cleanup errors；唯一失败是它未序列化已实际观察的 `socket_eof` 字段，上层 runner 因收据不匹配失败。Debian 构建和上传因此 skipped，本 SHA 没有新 `.deb` 可检查。
 
-精确 `2a6f68431bf126ea65b4f609fe3b3c578a14185f` 的 CI `48649328688` 已结束失败：Windows/Linux 仅在 Rust 格式检查发现三个新增文件缺少末尾换行，后续 C8d1、vault、C2–C5 和 Debian 均 skipped；Android APK/AAB 构建完成但锁文件守卫发现 `apps/desktop/src-tauri/Cargo.lock` 依赖条目漂移。已在后续工作树修复末尾换行，并把 `libc` 从错误的 `lanvox-core` 锁块移到 `lanvox-desktop` 锁块；这些修复尚未取得新精确 SHA 的 CI 证据。
+CI 日志明确记录 `parent-death receipt mismatch: socket_eof`。helper 只有在 `parent.recv(1) == b""` 实际观察资源 socket EOF 后才会返回成功，但它没有把该事实写入 JSON；上层 runner 则要求 `socket_eof == true`。已在工作树做最小修复：在 EOF 断言成功后、标记完成前写入该字段；字段不预置，其他失败路径不会声称 EOF 成功。Python AST、收据字段顺序和 `git diff --check` 已通过；Linux 新 SHA 编译/执行仍待验证。
 
-本轮尚未取得新精确 SHA 的 Linux 编译、严格 lint、实际 ignored 生命周期矩阵或 parent-death 执行结果；Windows 主机无可用 Cargo/rustc，不能以本地静态检查替代 Linux 门槛。C8d1 corrected CI patch 的 detached apply/hash 检查已通过，独立语义审查未发现具体 Rust 编译/lint 阻断。提交后必须等待新 CI 四 job 完成，并以实际收据决定是否继续修复；不能继承旧 SHA 的包或原生门槛。Linux 系统屏幕发送、PipeWire/Wayland、D01–D12 真机验收及长期性能仍未完成。
+`f3736b8` 的 Linux 前置门槛和 runner artifacts 已归档于 `.packaging/validation/f3736b8/`；C8d1 的具体失败为收据契约不一致，后续门槛和 `.deb` 未执行。修复后的源码/补丁/哈希与静态验证需在本地归档，再推送普通源码提交取得新的精确 SHA CI。Windows 主机无可用 Cargo/rustc，不能以本地静态检查替代 Linux 门槛；不继承旧 SHA 的包或原生结果。Linux 系统屏幕发送、PipeWire/Wayland、D01–D12 真机验收及长期性能仍未完成。
 
 ## 历史 2022e68（2026-12-11）：四 job 闭合；Linux strict Tauri lint 失败，无新包
 

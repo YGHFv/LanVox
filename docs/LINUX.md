@@ -1,5 +1,11 @@
 # Linux 桌面构建与原生集成
 
+## 当前状态（2026-12-11）：C8d1 收据字段修复待新 SHA 验证
+
+精确 `f3736b8d1c2a7ddf55dc269170c422ff8a95a8f4` 的 [CI 48660174056](https://github.com/YGHFv/LanVox/actions/runs/48660174056) 四 job 已结束：Docker、Android、Windows 成功；Linux 仅在 opt-in C8d1 runner 的 parent-death 收据检查失败。此前 Linux job 的根/legacy/Tauri 测试、严格 lint、十次独立 vault、C2/C3/C4、联合 GTK/portal 与 C5 门槛均成功；C8d1 clippy/build/test-build 及实际生命周期矩阵（1 passed）也成功。helper 收据显示 stage complete、两个进程均已实际 wait/reap，且无清理错误；它实际观察 EOF 后未将 `socket_eof` 写入 JSON，上层收据断言因此失败。Debian 构建/上传 skipped，无本 SHA 新包。
+
+已在 `scripts/run-parent-death.py` 加入最小修复：仅在实际 EOF 断言成功后设置 `socket_eof=true`。Python AST、字段顺序及 diff 检查通过；下一步需普通源码推送并等待新精确 SHA 的 C8d1、四 job 与 `.deb` 门槛。Linux 系统屏幕发送继续禁用；Wayland、PipeWire 生产采集、D01–D12 真机验收和长期性能目标仍未完成。
+
 ## 当前状态（2026-12-11）：2022e68 四 job 闭合；Linux strict lint 失败，无新包
 
 精确 `2022e68c9af9b040c6ac9c3e9d459bdd95cf4714` 的 [CI 48622916122](https://github.com/YGHFv/LanVox/actions/runs/48622916122)：Windows、Android、Docker成功；Linux Tauri strict lint因 `linux_fd_import.rs:2` 与 `lib.rs:32` 重复 Linux `cfg` 失败。Windows core149/legacy138、Tauri118/6ignored；Linux root150、legacy139、Tauri160/6ignored均无测试失败，新增C8a 10项与C8b 10项+2 doctest通过。审计后本地已删除重复内层cfg，下一SHA待验证。

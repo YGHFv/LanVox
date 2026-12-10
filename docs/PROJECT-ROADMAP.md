@@ -4,13 +4,13 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：C8d1 子进程 owner 生命周期诊断接入，等待新精确 SHA 验证
+## 当前状态（2026-12-11）：f3736b8 的 C8d1 收据契约已定位，修复待新 SHA 验证
 
-已在完整 Stage24C8 通过基线 `03b3d4058bbf0025147bfaf3ca990126785d8075` 上接入受 feature gate 保护的 C8d1 Linux 子进程 owner 生命周期诊断。诊断覆盖实际 child fixture、精确 wait/reap、取消与 deadline、固定 finalizer、异常后的 quarantine、隔离 subreaper 以及 parent-death SIGKILL 收据；它保持 `production_approved:false`，不接入 PipeWire、GTK/portal capture、Wayland 或 Linux 系统屏幕发送。
+精确 `f3736b8d1c2a7ddf55dc269170c422ff8a95a8f4` 的 [CI 48660174056](https://github.com/YGHFv/LanVox/actions/runs/48660174056) 四 job 已结束：Docker、Android、Windows 成功；Linux 失败于 opt-in C8d1 runner 收据检查。Linux 根/legacy/Tauri、严格 lint、十次 vault、C2/C3/C4、联合 GTK/portal 和 C5 均已成功；C8d1 clippy/build/test-build 成功，实际生命周期矩阵 **1 passed**。parent-death receipt 记录 stage complete、passed、supervisor 与 worker 均已 wait/reap、无清理错误；它缺少上层要求的 `socket_eof` 字段，尽管实际 EOF 检查已成功。Debian 打包 skipped，没有本 SHA 的新包。
 
-精确 `2a6f684` 的 CI `48649328688` 因三个新增 Rust 文件缺少末尾换行而在 Windows/Linux 格式门槛失败，C8d1 与后续 Linux 门槛均未执行；Android 构建另因 `Cargo.lock` 直接依赖条目漂移失败。后续修复已补齐换行，并将 `libc` 锁依赖从 `lanvox-core` 移到 `lanvox-desktop`，待新精确 SHA 独立验证。
+精确 `2a6f684` 的 CI `48649328688` 因三个新增 Rust 文件缺少末尾换行而在 Windows/Linux 格式门槛失败，C8d1 与后续 Linux 门槛均未执行；Android 构建另因 `Cargo.lock` 直接依赖条目漂移失败。后续已补齐换行，并将 `libc` 锁依赖从 `lanvox-core` 移到 `lanvox-desktop`；这两项已随 `f3736b8` 的 Windows/Android/Linux CI 验证通过。
 
-C8d1 的 detached patch apply/hash 和独立静态语义审查已完成；新精确 SHA 的 Linux Cargo 编译、严格 lint、ignored 生命周期矩阵、parent-death fixture、四平台 CI 与 Debian 包审查仍待执行。Windows 主机没有可用 Cargo/rustc，不能把本地静态检查写成 Linux 通过。旧 SHA 的原生门槛和 `.deb` 不继承到本轮。D01–D12 真机授权、Wayland、PipeWire 真实帧链路和长期性能目标仍未完成。
+本轮修复只在 parent-death helper 确认 `recv(1) == b""` 后记录 `socket_eof=true`，没有预置收据，也未改动 Rust owner、门槛或超时。Python AST、字段顺序与 diff 检查通过；Linux Cargo/fixture 新 SHA 重跑、四平台 CI 和精确 `.deb` 审查仍待执行。C8d1 保持 `production_approved:false`，不接入 PipeWire、GTK/portal capture、Wayland 或 Linux 屏幕发送。D01–D12 真机授权和长期性能目标仍未完成。
 
 ## 历史 2022e68（2026-12-11）：四 job 闭合；Linux strict lint 失败，无新包
 

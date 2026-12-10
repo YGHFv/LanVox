@@ -108,6 +108,11 @@ def main():
             raise AssertionError("worker did not terminate by parent-death SIGKILL")
         if parent.recv(1) != b"":
             raise AssertionError("resource socket did not reach EOF")
+        # Record EOF only after the actual bounded recv observed it.  The
+        # lifecycle runner treats this receipt as a required cleanup fact;
+        # failures above must leave the field absent rather than pre-claiming
+        # successful resource release.
+        evidence["socket_eof"] = True
         evidence["stage"] = "complete"
         evidence["passed"] = True
     except BaseException as error:
