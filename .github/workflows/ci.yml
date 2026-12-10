@@ -222,6 +222,7 @@ jobs:
         if: always()
         with:
           name: linux-gate-evidence-${{ github.sha }}
+          include-hidden-files: true
           path: |
             .packaging/linux-logs/*
             .packaging/pipewire-qualification/ci-*/identity-and-results.json

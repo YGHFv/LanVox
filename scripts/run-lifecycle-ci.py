@@ -229,7 +229,14 @@ def main():
             evidence["failure"] = f"{type(error).__name__}: {error}"
         finally:
             (output / "results.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps({"passed": evidence["passed"], "output": str(output)}))
+        # Keep the concrete failure reason in the job log as well as the
+        # hidden evidence directory; this remains diagnostic-only and avoids
+        # an opaque `passed:false` when artifact upload is unavailable.
+        print(json.dumps({
+            "passed": evidence["passed"],
+            "output": str(output),
+            "failure": evidence.get("failure"),
+        }))
         return 0 if evidence["passed"] else 1
 
 
