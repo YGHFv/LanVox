@@ -37,6 +37,6 @@ C1 直接测试真实视频管线，以 `linux_raw_cpu` 表示这段字节入口
 
 精确源码 `2bc262c1c94fd62e0d84c6ca263b94daa956caf0` 的 [CI 48360807247](https://github.com/YGHFv/LanVox/actions/runs/48360807247) 已在 Ubuntu22.04 执行 Linux 生产 cfg：视频 crate **126 passed**，包含上述 14 项 raw ingress 回归，根 workspace all-targets strict Clippy 通过。该轮 Linux job 后续在 Tauri 私有 keyring 测试的路径比较 lint 失败，故整轮 Linux job 失败，keyring 与 deb 门槛没有执行；不能将已执行的视频门槛扩大为整个 Linux 客户端验收。
 
-独立提交 `816a756` 新增 core Linux 专属真实媒体回归：BGRx→owned RGBA→OpenH264 LVH4→认证 metadata→固定身份 QUIC→远端实际解码和颜色变化，尺寸从 160×96 改为 128×72，检查旧 ticket/stamp/lease/fence/frame floor，以及实际 voice retire_transmit 后拒绝旧样本与已编码包、停止与离房清理。此新增用例尚未在 Linux 编译或执行；静态 API 审查和格式检查不能替代其 CI 结果，也不证明原生屏幕采集。
+独立提交 `816a756` 新增 core Linux 专属真实媒体回归：BGRx→owned RGBA→OpenH264 LVH4→认证 metadata→固定身份 QUIC→远端实际解码和颜色变化，尺寸从 160×96 改为 128×72，检查旧 ticket/stamp/lease/fence/frame floor，以及实际 voice retire_transmit 后拒绝旧样本与已编码包、停止与离房清理。该用例已在 `0d3b2cc` 的 [CI 48386649896](https://github.com/YGHFv/LanVox/actions/runs/48386649896) Linux 默认和 legacy core 门槛实际通过（core 分别 150 / 139 passed），视频 crate 126 passed，根 strict lint 通过。该轮后续凭据库资格验证失败，整轮 Linux job 失败；合成输入的真实编码传输不证明原生屏幕采集。
 
-下一步才引入 Linux 原生 owner：验证 GTK3 父窗口导出及释放、可取消的 portal Request/Session、PipeWire 单 owner 与实际 join，检查 SPA data type、plane 数、chunk flags、映射生命周期，并拒绝未支持的预乘 alpha、DMA-BUF-only、多 plane、YUV 等输入。这个入口只保证传入有效切片的 Rust 边界，不能替未来原生 adapter 保证任意外部指针安全。后续还需 OpenH264/真实双端 QUIC、用户取消/撤权/resize、Wayland/X11 与物理呈现证据；完整 Stage24C 仍未完成。
+后续接入 Linux 原生 owner：验证 GTK3 父窗口导出及释放、可取消的 portal Request/Session、PipeWire 单 owner 与实际 join，检查 SPA data type、plane 数、chunk flags、映射生命周期，并拒绝未支持的预乘 alpha、DMA-BUF-only、多 plane、YUV 等输入。这个入口只保证传入有效切片的 Rust 边界，不能替未来原生 adapter 保证任意外部指针安全。原生采集后的 OpenH264/真实双端 QUIC、用户取消/撤权/resize、Wayland/X11 与物理呈现仍待验收；完整 Stage24C 尚未完成。

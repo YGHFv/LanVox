@@ -2,7 +2,7 @@
 
 Stage24A 的真实 Ubuntu 22.04 x64 门槛已通过：源码 `234453f841685b2cd74921e2e9bfddda82425c28` 的 [CI 48332953794](https://github.com/YGHFv/LanVox/actions/runs/48332953794) 四个 job 全部成功。Linux 两 Rust 工作区测试、strict Clippy、legacy、可选 AEC、前端及 `.deb` 校验成功；不包含应用启动或桌面设备验收。
 
-Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](https://github.com/YGHFv/LanVox/actions/runs/48376594953) 四个 job 全部成功，包含私有 bus 无服务测试、独立 GNOME keyring 读写边界测试及新 `.deb`。前一轮 `3bac58f` 的首次正常保存曾失败；本次仅增加测试诊断，没有修改生产存储行为，因此不能声称已修复间歇问题，后续固定独立 fixture 验证继续收集证据。行为与限制见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C1 [原始像素入口](LINUX-RAW-CAPTURE.md) 的 Linux 生产 cfg 已通过 `2bc262c` 的视频 crate 测试与根 workspace 严格 lint；[portal 请求协议层](LINUX-PORTAL-REQUEST.md) 已进入源码，Linux 编译与私有总线测试仍待执行，PipeWire 系统发送仍待实现。各精确 SHA 结果见实施台账。
+Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](https://github.com/YGHFv/LanVox/actions/runs/48376594953) 四个 job 全部成功，包含私有 bus 无服务测试、独立 GNOME keyring 读写边界测试及新 `.deb`。后续 `0d3b2cc` 的 [CI 48386649896](https://github.com/YGHFv/LanVox/actions/runs/48386649896) 在十次独立凭据资格验证的首次队列写入校验失败，未打包。匹配 provider 源码发现缺失 schema 在文件重载后补为 Generic 的机制；固定 schema 修复仍待新 SHA 原生验证，见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C1 [原始像素入口](LINUX-RAW-CAPTURE.md) 已通过该轮真实 OpenH264/QUIC/远端像素门槛；[portal 请求协议层](LINUX-PORTAL-REQUEST.md) 已通过 Linux 编译、普通测试和严格 lint，私有总线生命周期门槛未运行。PipeWire 系统发送仍待实现，各精确 SHA 结果见实施台账。
 
 ## 源码能力与设备边界
 
@@ -13,7 +13,7 @@ Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](htt
 | 观看 | 共用软件 H.264 接收与 JPEG IPC/Canvas 存在；Linux GTK/WebKit 启动和实际观看尚无本阶段运行证据，不是 GPU 零拷贝或硬解 |
 | 语音 | CPAL 0.15.3 的 Linux 路径依赖 ALSA；原生录音、播放、路由、权限和设备生命周期仍需真实桌面验收，不是已实现的 PipeWire 原生后端 |
 | 屏幕发送 | Linux 原生 source 枚举与捕获尚未接入；不显示伪造 LIVE、不使用 Android JNI 或 Windows HWND 代替 portal |
-| 账户记忆 | Secret Service 固定槽、串行写删和隔离 keyring 在 `3a069c9` 通过一次真实 provider 门槛；前次失败原因仍未确认，桌面提示与重启恢复待验收；缺失或锁定时保留内存会话，不使用明文回退 |
+| 账户记忆 | Secret Service 固定槽、串行写删；隔离 keyring 单次通过后再次暴露属性校验失败，固定 schema 修复待十次独立资格验证；桌面提示与重启恢复待验收，缺失或锁定时保留内存会话 |
 | 平台操作 | Windows 全局 PTT、只读 HUD、GDI 子窗口、进程 loopback 不能作为 Linux 实现；macOS/iOS 工具链与客户端独立推进 |
 | AEC | Stage22B 可选软件 AEC 已接线；真实设备仍 Unaligned／保真旁路，不从 Linux 构建成功推定声学配对 |
 

@@ -1,6 +1,10 @@
 # Linux portal 请求协议层（Stage24C2 前置切片）
 
-`linux_portal_request` 实现 ScreenCast 的 CreateSession、SelectSources、Start 及会话保留与撤销。源码提交 `81a0eb5`，CI 接线 `116743c`；当前只有格式与静态审查证据，真实 Linux 编译、严格 Clippy 和私有总线门槛待执行。它尚未接入 GTK 父窗口导出、PipeWire、帧采集、ScreenShareManager 或产品入口，Linux 屏幕发送继续禁用。
+`linux_portal_request` 实现 ScreenCast 的 CreateSession、SelectSources、Start 及会话保留与撤销。源码 `0d3b2cc` 已通过真实 Linux 编译、严格 Clippy 和解析测试；Tauri 测试为 **112 passed、3 ignored**，其中私有 bus 生命周期测试仍为 ignored。该轮随后在 vault 第 1 次资格验证失败，C2 私有 bus 门禁与 `.deb` 构建未运行，因此不能宣称 C2 生命周期已通过。前序 C1 原始像素及真实 H.264/认证 QUIC 回归通过，也不代替 portal 协议验证。
+
+本地提交 `611cd0a` 已将 portal 步骤改为：未取消且 Tauri 严格 Clippy 成功时独立执行，即使 vault 运行失败也可收集 C2 结果；vault 失败仍判整个 Linux job 失败并阻止打包。该条件尚未推送执行，本地 `2c8453d` 的 vault schema 修复也尚未原生验证。它们都不是新的 CI 成功证据。
+
+本切片尚未接入 GTK 父窗口导出、PipeWire、帧采集、ScreenShareManager 或产品入口，Linux 屏幕发送继续禁用。
 
 调用者提供专用 zbus connection 和仍有效的父窗口标识；适配器不会自行连接用户 bus。它先订阅 owner 变化，再解析并固定原 unique owner，按 connection 的 unique sender 与单调 token 预测 Request/Session 路径。方法返回、信号 sender/header 和精确路径均检查；服务 owner 变化、Session.Closed、冲突重复 Response 或连接断开会撤销原操作，不向后继 provider 迁移。
 

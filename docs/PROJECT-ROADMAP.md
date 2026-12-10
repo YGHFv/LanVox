@@ -1,6 +1,6 @@
 # 项目现状、后续功能与优化计划
 
-更新日期：2026-12-09。源码基线为 [`a4e6541`](https://github.com/YGHFv/LanVox/commit/a4e6541d3f022dcb6dd14eed012140835b78da09)，包含阶段22B软件AEC接线和阶段23 Android屏幕共享。本文件替代旧文档中尚未执行的排期顺序；历史命令、失败、验收边界继续保存在 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)，架构目标保存在 [ARCHITECTURE.md](ARCHITECTURE.md)。
+更新日期：2026-12-10。Windows/Android 已交付基线为 [`a4e6541`](https://github.com/YGHFv/LanVox/commit/a4e6541d3f022dcb6dd14eed012140835b78da09)，后续 Linux 切片按下文和台账的精确 SHA 单独判定。本文件替代旧文档中尚未执行的排期顺序；历史命令、失败、验收边界继续保存在 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)，架构目标保存在 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 当前交付判断
 
@@ -20,7 +20,7 @@
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | 共享Rust/Tauri/React基础存在 | Linux桌面CI/`.deb`基线已通过、Secret Service源码待新门槛、portal未实现；macOS无完整CI/ScreenCaptureKit/Keychain；iOS尚无完整客户端 |
+| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | 凭据库固定schema稳定性门槛待验证；portal私有bus生命周期、GTK父窗口、PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 
@@ -46,9 +46,9 @@ P0表示当前交付必须先收口；P1表示下一批产品功能；P2表示�
 | 11 | P2 账户与运维 | 原生HTTP凭据所有权、备份恢复/状态升级、管理可观测性、独立设备身份与应用层媒体E2EE分别设计 | JS不再持有bearer的真实调用链；取消/退出/重定向/错误体有界；恢复演练、协议兼容和密钥轮换证明 |
 | 12 | P2 iOS及可选TUN/WFP | iOS依赖macOS/Xcode与平台授权；TUN/WFP依赖明确的游戏端口与撤销规则，保持默认用户态路径 | 真机及对应OS API证据；TUN安装/系统网络修改须独立授权，退出完整撤销；不能通过枚举占位声称支持 |
 
-设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过；24B Secret Service在`3a069c9`的CI48376594953通过一次私有keyring门槛，前轮保存失败原因仍未确认；[portal请求协议层](LINUX-PORTAL-REQUEST.md)源码已提交、待Linux验证，PipeWire系统发送仍未接入，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
+设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过。24B在`3a069c9`通过一次私有keyring门槛后，`0d3b2cc`的CI48386649896在十次独立资格验证的首次失败；已据匹配GNOME源码实现固定schema修复，等待新SHA原生结果。[portal请求协议层](LINUX-PORTAL-REQUEST.md)已通过Linux编译、普通测试和严格lint，私有bus门槛尚未执行，PipeWire系统发送仍未接入，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
 
-Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，新增 14 项布局/票据/代际/管线回归；本机视频 crate 首次 141 pass/3 ignored，随后新增的尺寸变更用例定向 1 pass，最终严格 lint 通过。Linux 生产 cfg 的真实门槛另记。该入口尚未接入 GTK、portal、PipeWire 或 Tauri 发送路径，不代表阶段24C完成。
+Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，14项布局/票据/代际/管线回归已在Linux执行通过。新增raw→OpenH264→认证QUIC→远端实际像素及resize/撤权回归也在上述`0d3b2cc`默认和legacy core门槛通过。该入口尚未接入GTK、portal、PipeWire或Tauri发送路径，不代表阶段24C完成。
 
 顺序0的固定用例、版本核对、性能测量口径和逐次记录模板见 [DEVICE-ACCEPTANCE.md](DEVICE-ACCEPTANCE.md)。当前矩阵全部待设备验收。恢复维护首先修复缓存清理对 Gradle wrapper 文件的路径遍历；`clean-build-cache.ps1 -CheckOnly` 可在不启动清理工具的情况下核对清理计划。
 

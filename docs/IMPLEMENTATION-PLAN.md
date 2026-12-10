@@ -583,3 +583,15 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 提交 `81a0eb544b90e7973c36391fd87fdd0ee22da82e` 实现专用 zbus connection 上的 owned ScreenCast CreateSession/SelectSources/Start 与 Session 保留，固定原 unique owner、订阅先行、精确路径/header 校验、同步取消撤权和保留迟到方法后的有限清理。记录远端 Close/Closed、本地 method settled 和断连的不同结果。wire body、动态结构与解释字段有界，Ready 无固定五分钟到期。无 Cargo/锁文件、GTK、PipeWire、manager 或 UI 改动，系统发送继续禁用。合同与覆盖限制见 [LINUX-PORTAL-REQUEST.md](LINUX-PORTAL-REQUEST.md)。
 
 提交 `116743c7b0eb4eb10b56779e5bb14b55beb1aefd` 将自有私有 bus 的精确 ignored 生命周期门禁接入 Linux CI，位于 vault 后、deb 前，日志纳入 always artifact。源码格式和独立静态审查通过；WSL 的脚本语法、隔离守卫、进程组清理及实际私有 bus smoke 不包含 Rust 生命周期测试。真实 Linux 编译、pure test、private bus test 和 strict Clippy 尚待后继精确 SHA；不将 C2 或完整24C标为完成。
+
+## 2026-12-10 阶段24B稳定性根因与固定 schema 修复
+
+`0d3b2cca89ef17ea82b3f0391518bd9156e58a7f` 的 [CI 48386649896](https://github.com/YGHFv/LanVox/actions/runs/48386649896) 最终 Windows、Android、Docker 成功，Linux 失败。Linux 根 workspace、strict lint、legacy、AEC、Tauri **112 passed / 3 ignored** 和 Tauri strict Clippy 通过；C1 新增 raw→OpenH264→认证 QUIC→远端颜色/resize/撤权用例在默认和 legacy core 实际通过（core 分别150/139 passed，视频126 passed）。C2 生产代码与普通解析测试已编译执行通过，私有 bus 生命周期仍 ignored。
+
+随后十次独立 vault 资格验证在 **第1次**失败：队列写入后的 `verify_owned` 返回 CORRUPT，实际属性4、预期3。superset、duplicate、session 测试中的拒绝日志属于预期负例，不能全部算作故障。后续 portal 私有 bus 与 deb 未执行。失败日志保存在 `.packaging/validation/0d3b2cc/linux-job.log`。
+
+核对 runner 的 GNOME keyring **40.0-3ubuntu3** 及其 Ubuntu orig/补丁归档：缺失 `xdg:schema` 的新项在保存时映射兼容类型0，后续文件 tracker 按秒级mtime检测变更并重载时还原为 `org.freedesktop.Secret.Generic`，Attributes 序列化便多出 schema 字段。匹配源文件和归档哈希证据保存在 `.packaging/checkpoints/stage24b-schema-root-cause.md` 与 `gnome-keyring-schema/SHA256-evidence.json`；归档哈希符合 DSC，未独立验证 DSC 签名。运行时日志仅记录数量，未直接记录新增字段键值；源码机制与失败现象一致，不归因于未经证实的 HashMap/Label 顺序。
+
+修复提交 `2c8453d` 创建固定 `com.ygvlive.lanvox.DockerSession.v1` schema，仍用application/service/slot三字段广搜，再严格校验固定四字段，避免schema过滤隐藏冲突。草稿旧三字段、Generic、未知schema及额外字段均拒绝读写删，不自动迁移/删除；不确定变更关闭、队列顺序和15秒期限不放宽。纯归属测试及原生冲突不变性回归已补。新增跨秒mtime回归只等待时钟边界，对原项执行一次不同内容的生产写入，断言私有持久文件实际mtime增长，再以新连接核对唯一原项、精确四字段及完整secret；不重试操作，不冒称直接观察内部reload或已验跨登录恢复。
+
+提交 `611cd0a` 允许 portal 私有bus在未取消且 Tauri strict lint 成功时独立运行，即使vault运行失败也收集结果；vault失败仍使job失败并阻止打包。本机fmt、diff、actionlint及抽取实际归属函数/单元测试的rustc probe **2 passed**；它们不替代Linux完整编译和真实provider验证。上述修复、新mtime回归及独立portal门槛待后继精确SHA CI，设备D01–D12仍全待验收，完整路线图未完成。

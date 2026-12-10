@@ -5,8 +5,10 @@ use super::{
 };
 use secret_service::{EncryptionType, SecretService};
 use std::{
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -176,6 +178,101 @@ async fn native_private_keyring_roundtrip_and_boundaries() {
         saved_attributes.get("xdg:schema").map(String::as_str)
             == Some("com.ygvlive.lanvox.DockerSession.v1")
     );
+
+    // GNOME 40's file tracker compares st_mtime in whole seconds. Observe only
+    // metadata in the already checked fixture's XDG data directory; do not read
+    // keyring contents, alter timestamps, or restart the service.
+    let fixture = PathBuf::from(
+        std::env::var_os("LANVOX_VAULT_TEST_FIXTURE").expect("Missing private fixture"),
+    );
+    let data = fixture.join("data");
+    assert!(
+        std::env::var_os("XDG_DATA_HOME").is_some_and(|value| Path::new(&value) == data.as_path())
+    );
+    let keyrings = data.join("keyrings");
+    assert!(keyrings.canonicalize().is_ok_and(|path| path == keyrings));
+    let mut keyring_files = Vec::new();
+    for entry in std::fs::read_dir(&keyrings).expect("Missing private keyring directory") {
+        let path = entry.expect("Cannot inspect private keyring entry").path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "keyring")
+        {
+            assert!(path.canonicalize().is_ok_and(|resolved| resolved == path));
+            assert!(std::fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| metadata.file_type().is_file()));
+            keyring_files.push(path);
+        }
+    }
+    // This fixture creates one persistent default collection; the session
+    // collection is in memory. Refuse an ambiguous backing-file observation.
+    assert!(keyring_files.len() == 1);
+    let keyring_file = &keyring_files[0];
+    let before_mtime = std::fs::metadata(keyring_file)
+        .expect("Cannot stat private keyring")
+        .mtime();
+    assert!(before_mtime > 0);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("Clock before epoch")
+                .as_secs();
+            if now > before_mtime as u64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Private keyring mtime second boundary did not arrive");
+    // Exactly one production write after the boundary, with a different token.
+    // Fail immediately on operation error: the clock wait is not a write retry.
+    let prior_token = expected.token.clone();
+    expected.token = "synthetic-after-keyring-mtime-boundary".into();
+    assert!(expected.token != prior_token);
+    assert_eq!(linux::write(&target, &expected).await, Ok(()));
+    let after_mtime = std::fs::metadata(keyring_file)
+        .expect("Cannot stat updated private keyring")
+        .mtime();
+    assert!(after_mtime > before_mtime);
+
+    // A fresh service connection and broad search exercise token search after
+    // the observed file change. Internal reload is not directly observable.
+    let refreshed_service = SecretService::connect(EncryptionType::Dh)
+        .await
+        .unwrap_or_else(|_| panic!("Cannot reconnect to private Secret Service"));
+    let refreshed = refreshed_service
+        .search_items(linux::search_attributes(&target))
+        .await
+        .unwrap_or_else(|_| panic!("Private search after mtime change failed"));
+    assert!(refreshed.locked.is_empty() && refreshed.unlocked.len() == 1);
+    assert!(refreshed.unlocked[0].item_path == matches.unlocked[0].item_path);
+    let refreshed_attributes = refreshed.unlocked[0]
+        .get_attributes()
+        .await
+        .unwrap_or_else(|_| panic!("Cannot inspect attributes after mtime change"));
+    assert!(refreshed_attributes.len() == 4);
+    assert!(
+        refreshed_attributes.get("application").map(String::as_str) == Some("com.ygvlive.lanvox")
+    );
+    assert!(refreshed_attributes.get("service").map(String::as_str) == Some("docker-session"));
+    assert!(refreshed_attributes.get("slot").map(String::as_str) == Some(target.as_str()));
+    assert!(
+        refreshed_attributes.get("xdg:schema").map(String::as_str)
+            == Some("com.ygvlive.lanvox.DockerSession.v1")
+    );
+    let persisted_bytes = serde_json::to_vec(&expected).expect("Cannot encode synthetic record");
+    assert!(refreshed.unlocked[0]
+        .get_secret()
+        .await
+        .is_ok_and(|value| value == persisted_bytes));
+    assert!(
+        linux::read(&target).await.ok().flatten().is_some_and(
+            |item| item.token == expected.token && item.server_url == expected.server_url
+        )
+    );
+
     // Explicitly replace=false creates a cross-process duplicate, which reads
     // and writes must reject rather than pick an arbitrary token.
     let bytes = serde_json::to_vec(&expected).expect("Cannot encode synthetic record");
