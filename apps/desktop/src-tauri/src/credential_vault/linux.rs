@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(super) const TARGET: &str = "LanVox/com.ygvlive.lanvox/docker-session/v1";
+const ITEM_SCHEMA: &str = "com.ygvlive.lanvox.DockerSession.v1";
 const SERVICE: &str = "org.freedesktop.secrets";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 // A timed-out mutation may still execute in the daemon. Fail closed for this
@@ -17,12 +18,33 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 // There is no detached mutation task and no automatic retry after uncertainty.
 static INDETERMINATE: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn attributes(target: &str) -> HashMap<&str, &str> {
+// Search the original namespace without a schema filter: an unknown schema or
+// extra attribute must remain visible and block mutation, rather than letting a
+// narrower query hide a conflicting item and create another slot.
+pub(super) fn search_attributes(target: &str) -> HashMap<&str, &str> {
     HashMap::from([
         ("application", "com.ygvlive.lanvox"),
         ("service", "docker-session"),
         ("slot", target),
     ])
+}
+
+pub(super) fn attributes(target: &str) -> HashMap<&str, &str> {
+    let mut attributes = search_attributes(target);
+    // GNOME keyring's on-disk compatibility reader supplies a Generic schema
+    // when this field is absent, changing Attributes after a file reload.
+    // Persist our exact application schema up front; never ignore provider or
+    // foreign attributes to compensate for that change.
+    attributes.insert("xdg:schema", ITEM_SCHEMA);
+    attributes
+}
+
+fn has_exact_attributes(actual: &HashMap<String, String>, target: &str) -> bool {
+    let expected = attributes(target);
+    actual.len() == expected.len()
+        && expected
+            .iter()
+            .all(|(key, value)| actual.get(*key).map(String::as_str) == Some(*value))
 }
 
 fn available(target: &str) -> Result<(), String> {
@@ -65,7 +87,7 @@ async fn owned_items<'a>(
     target: &str,
 ) -> Result<Vec<Item<'a>>, String> {
     let found = service
-        .search_items(attributes(target))
+        .search_items(search_attributes(target))
         .await
         .map_err(service_error)?;
     let mut owned = Vec::with_capacity(found.unlocked.len() + found.locked.len());
@@ -73,17 +95,12 @@ async fn owned_items<'a>(
         // SearchItems matches subsets. Refuse additional attributes instead of
         // reading/replacing/deleting an item whose ownership is ambiguous.
         let actual = item.get_attributes().await.map_err(service_error)?;
-        let expected = attributes(target);
-        if actual.len() != expected.len()
-            || expected
-                .iter()
-                .any(|(key, value)| actual.get(*key).map(String::as_str) != Some(*value))
-        {
+        if !has_exact_attributes(&actual, target) {
             #[cfg(test)]
             eprintln!(
                 "vault ownership rejected attributes_count={} expected_count={}",
                 actual.len(),
-                expected.len()
+                attributes(target).len()
             );
             return Err(CORRUPT.into());
         }
@@ -114,7 +131,7 @@ async fn ensure_persistent_item(
     target: &str,
 ) -> Result<(), String> {
     let matches = collection
-        .search_items(attributes(target))
+        .search_items(search_attributes(target))
         .await
         .map_err(service_error)?;
     if matches
@@ -322,12 +339,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attributes_expose_only_fixed_application_service_and_slot() {
+    fn attributes_include_fixed_schema_but_search_keeps_conflicting_items_visible() {
         let attrs = attributes(TARGET);
-        assert_eq!(attrs.len(), 3);
+        assert_eq!(attrs.len(), 4);
         assert_eq!(attrs.get("application"), Some(&"com.ygvlive.lanvox"));
         assert_eq!(attrs.get("service"), Some(&"docker-session"));
         assert_eq!(attrs.get("slot"), Some(&TARGET));
+        assert_eq!(attrs.get("xdg:schema"), Some(&ITEM_SCHEMA));
+        let search = search_attributes(TARGET);
+        assert_eq!(search.len(), 3);
+        assert!(!search.contains_key("xdg:schema"));
+        assert!(search
+            .iter()
+            .all(|(key, value)| attrs.get(key) == Some(value)));
+    }
+
+    #[test]
+    fn ownership_rejects_missing_generic_foreign_schema_and_superset_without_migration() {
+        let exact: HashMap<String, String> = attributes(TARGET)
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        assert!(has_exact_attributes(&exact, TARGET));
+        assert!(!has_exact_attributes(&exact, "other-slot"));
+        let mut legacy = exact.clone();
+        legacy.remove("xdg:schema");
+        assert!(!has_exact_attributes(&legacy, TARGET));
+        for schema in ["org.freedesktop.Secret.Generic", "fixture.foreign", ""] {
+            let mut foreign = exact.clone();
+            foreign.insert("xdg:schema".into(), schema.into());
+            assert!(!has_exact_attributes(&foreign, TARGET));
+        }
+        let mut superset = exact.clone();
+        superset.insert("fixture-extra".into(), "preserve".into());
+        assert!(!has_exact_attributes(&superset, TARGET));
+        let mut incomplete = exact;
+        incomplete.remove("service");
+        assert!(!has_exact_attributes(&incomplete, TARGET));
     }
 
     #[test]

@@ -157,11 +157,25 @@ async fn native_private_keyring_roundtrip_and_boundaries() {
         .is_some_and(|item| item.token == expected.token));
 
     let matches = service
-        .search_items(linux::attributes(&target))
+        .search_items(linux::search_attributes(&target))
         .await
         .unwrap_or_else(|_| panic!("Search failed"));
     let matched_count = matches.unlocked.len();
     assert!(matches.locked.is_empty() && matched_count == 1);
+    let saved_attributes = matches.unlocked[0]
+        .get_attributes()
+        .await
+        .unwrap_or_else(|_| panic!("Cannot inspect owned fixture attributes"));
+    // Inspect the provider's real result independently of the production
+    // ownership helper; never print the attribute map or its slot value.
+    assert!(saved_attributes.len() == 4);
+    assert!(saved_attributes.get("application").map(String::as_str) == Some("com.ygvlive.lanvox"));
+    assert!(saved_attributes.get("service").map(String::as_str) == Some("docker-session"));
+    assert!(saved_attributes.get("slot").map(String::as_str) == Some(target.as_str()));
+    assert!(
+        saved_attributes.get("xdg:schema").map(String::as_str)
+            == Some("com.ygvlive.lanvox.DockerSession.v1")
+    );
     // Explicitly replace=false creates a cross-process duplicate, which reads
     // and writes must reject rather than pick an arbitrary token.
     let bytes = serde_json::to_vec(&expected).expect("Cannot encode synthetic record");
@@ -218,6 +232,72 @@ async fn native_private_keyring_roundtrip_and_boundaries() {
     );
     assert!(linux::delete(&ephemeral_target).await.is_ok());
 
+    let rejected_write = record();
+    assert!(rejected_write.token != expected.token);
+    for schema in [
+        None,
+        Some("org.freedesktop.Secret.Generic"),
+        Some("com.example.LanVoxFixture.Unknown"),
+    ] {
+        let rejected_target = slot("rejected-schema");
+        let mut rejected_attributes = linux::search_attributes(&rejected_target);
+        if let Some(schema) = schema {
+            rejected_attributes.insert("xdg:schema", schema);
+        }
+        let rejected_item = collection
+            .create_item(
+                "Rejected schema fixture item",
+                rejected_attributes,
+                &bytes,
+                false,
+                "application/json",
+            )
+            .await
+            .unwrap_or_else(|_| panic!("Cannot seed rejected schema fixture"));
+        let actual = rejected_item
+            .get_attributes()
+            .await
+            .unwrap_or_else(|_| panic!("Cannot inspect rejected schema fixture"));
+        assert!(actual.get("application").map(String::as_str) == Some("com.ygvlive.lanvox"));
+        assert!(actual.get("service").map(String::as_str) == Some("docker-session"));
+        assert!(actual.get("slot").map(String::as_str) == Some(rejected_target.as_str()));
+        let observed_schema = actual.get("xdg:schema").map(String::as_str);
+        if let Some(schema) = schema {
+            assert!(actual.len() == 4 && observed_schema == Some(schema));
+        } else {
+            // GNOME may reload the schema-less seed from disk before this
+            // inspection and expose its compatibility Generic schema. Both
+            // representations must remain unowned; pure three-key matching is
+            // also covered deterministically by the ownership unit tests.
+            assert!(
+                (actual.len() == 3 && observed_schema.is_none())
+                    || (actual.len() == 4
+                        && observed_schema == Some("org.freedesktop.Secret.Generic"))
+            );
+        }
+        assert!(matches!(linux::read(&rejected_target).await, Err(error) if error == CORRUPT));
+        assert!(rejected_item
+            .get_secret()
+            .await
+            .is_ok_and(|value| value == bytes));
+        assert_eq!(
+            linux::write(&rejected_target, &rejected_write).await,
+            Err(CORRUPT.into())
+        );
+        assert!(rejected_item
+            .get_secret()
+            .await
+            .is_ok_and(|value| value == bytes));
+        assert_eq!(linux::delete(&rejected_target).await, Err(CORRUPT.into()));
+        assert!(rejected_item
+            .get_secret()
+            .await
+            .is_ok_and(|value| value == bytes));
+        // The application must refuse deletion. Cleanup uses only the exact
+        // Item created by this isolated fixture, without a broader search.
+        assert!(rejected_item.delete().await.is_ok());
+    }
+
     real_write_remains_owned_after_receiver_cancels().await;
 
     // Lock is last: no unlock prompt is allowed in this fixture or passive
@@ -249,7 +329,7 @@ async fn real_write_remains_owned_after_receiver_cancels() {
                         // write while the receiver cancels and Delete queues.
                         written.notify_one();
                         release.notified().await;
-                        assert!(linux::write(&target, &record).await.is_ok());
+                        assert_eq!(linux::write(&target, &record).await, Ok(()));
                         assert!(linux::read(&target).await.is_ok_and(|item| item.is_some()));
                         Ok(Reply::Done)
                     }
