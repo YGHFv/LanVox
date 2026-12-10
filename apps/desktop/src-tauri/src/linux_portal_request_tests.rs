@@ -355,6 +355,8 @@ impl Default for Behavior {
     }
 }
 struct Observed {
+    expected_parent: String,
+    actual_parent: Mutex<Option<String>>,
     calls: AtomicUsize,
     request_closes: AtomicUsize,
     session_closes: AtomicUsize,
@@ -375,10 +377,16 @@ struct FakePortal {
 }
 impl FakePortal {
     async fn start(address: &str, behavior: Behavior) -> Self {
+        Self::start_with_parent(address, behavior, "x11:123".to_owned()).await
+    }
+
+    async fn start_with_parent(address: &str, behavior: Behavior, expected_parent: String) -> Self {
         let connection = connect(address).await;
         let mut messages = MessageStream::from(&connection);
         connection.request_name(SERVICE).await.unwrap();
         let observed = Arc::new(Observed {
+            expected_parent,
+            actual_parent: Mutex::new(None),
             calls: AtomicUsize::new(0),
             request_closes: AtomicUsize::new(0),
             session_closes: AtomicUsize::new(0),
@@ -523,7 +531,8 @@ async fn fake_call(
                 String,
                 HashMap<String, OwnedVariant>,
             ) = message.body().deserialize().unwrap();
-            assert_eq!(parent, "x11:123");
+            assert_eq!(parent, state.expected_parent);
+            *state.actual_parent.lock().unwrap() = Some(parent);
             (Some(session), options)
         }
         _ => return,
@@ -2438,4 +2447,396 @@ async fn remote_retained_join(address: &str) {
         (PortalStatus::Ended(PortalError::Cancelled), false)
     );
     fake.close().await;
+}
+
+// C7c: real GTK acquisition + original parent capability + actual portal actor
+// and supervisor. Tokio uses the same thread that owns all GTK objects.
+async fn combined_drive<F: std::future::Future>(
+    parent: &mut super::super::linux_portal_parent::combined_fixture::TestParentOwner,
+    work: F,
+) -> F::Output {
+    tokio::pin!(work);
+    let deadline = tokio::time::sleep(Duration::from_secs(8));
+    tokio::pin!(deadline);
+    loop {
+        parent.pump();
+        tokio::select! {
+            result = &mut work => return result,
+            _ = &mut deadline => panic!("combined GTK/portal fixture deadline"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {},
+        }
+    }
+}
+
+async fn combined_ready(session: &super::super::linux_portal_session::OwnedPortalSession) {
+    use super::super::linux_portal_session::SessionStatus;
+    loop {
+        match session.status() {
+            SessionStatus::RemoteReady => {
+                assert!(session.is_remote_current());
+                return;
+            }
+            SessionStatus::Ended(reason) => panic!("combined acquisition ended: {reason:?}"),
+            _ => tokio::task::yield_now().await,
+        }
+    }
+}
+
+fn combined_cleanup(
+    cleanup: super::super::linux_portal_session::SessionCleanup,
+    reason: super::super::linux_portal_session::EndReason,
+    fake: &FakePortal,
+) {
+    use super::super::linux_portal_parent::ReleaseOutcome;
+    assert_eq!(cleanup.reason, reason);
+    assert_eq!(cleanup.connection_closed, Some(true));
+    assert_eq!(cleanup.parent, ReleaseOutcome::Released);
+    let Some(Ok(PortalJoinOutcome::Joined(outcome))) = cleanup.portal else {
+        panic!("combined cleanup requires actual portal actor join, not termination notification")
+    };
+    remote_cleanup_complete(outcome, fake);
+}
+
+async fn combined_ready_stop(abandon_wait: bool) {
+    use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
+    use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
+    use std::task::{Context, Waker};
+    let (mut parent, lease) = TestParentOwner::begin();
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let fake = FakePortal::start_with_parent(
+        &address,
+        Behavior {
+            hold_close: true,
+            ..Default::default()
+        },
+        parent.expected_parent().to_owned(),
+    )
+    .await;
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    combined_drive(&mut parent, combined_ready(&session)).await;
+    assert_eq!(
+        fake.observed.actual_parent.lock().unwrap().as_deref(),
+        Some(parent.expected_parent())
+    );
+    assert!(parent.registered());
+    assert_eq!(parent.release_commands(), 0);
+    assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+    let mut receipt = session.observe_cleanup();
+    if !abandon_wait {
+        session.cancel();
+        assert_eq!(session.status(), SessionStatus::Ended(EndReason::Cancelled));
+        assert!(!session.is_remote_current());
+    }
+    // The abandoned-wait case has no preceding explicit cancellation: the
+    // actual public stop future must request it when first polled.
+    let mut stop = Box::pin(session.stop_and_wait());
+    assert!(stop
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    // This is an actual Close handler barrier, not just local enqueue/ingress.
+    combined_drive(&mut parent, fake.observed.entered.notified()).await;
+    assert!(
+        parent.registered(),
+        "original GTK registry remains held until portal join"
+    );
+    assert_eq!(parent.release_commands(), 0);
+    assert!(receipt.snapshot().is_none());
+    let peers = take_remote_peers(&fake);
+    assert_eq!(
+        peers.len(),
+        1,
+        "EOF assertion must observe an actual returned socket"
+    );
+    for peer in peers {
+        combined_drive(&mut parent, remote_eof(peer)).await;
+    }
+    assert!(parent.registered());
+    assert_eq!(parent.release_commands(), 0);
+    assert!(
+        receipt.snapshot().is_none(),
+        "FD closure is not portal join"
+    );
+    let cleanup = if abandon_wait {
+        drop(stop);
+        assert!(receipt.snapshot().is_none());
+        fake.observed.release.send_replace(true);
+        combined_drive(&mut parent, receipt.wait()).await.unwrap()
+    } else {
+        fake.observed.release.send_replace(true);
+        combined_drive(&mut parent, stop).await.unwrap()
+    };
+    assert_eq!(receipt.snapshot(), Some(Ok(cleanup)));
+    combined_cleanup(cleanup, EndReason::Cancelled, &fake);
+    assert!(!parent.registered());
+    assert_eq!(parent.release_commands(), 1);
+    fake.close().await;
+    parent.finish();
+}
+
+async fn combined_unmap_pending_open() {
+    use super::super::linux_portal_parent::{combined_fixture::TestParentOwner, ParentError};
+    use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
+    let (mut parent, lease) = TestParentOwner::begin();
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let fake = FakePortal::start_with_parent(
+        &address,
+        Behavior {
+            hold: Some("OpenPipeWireRemote"),
+            ..Default::default()
+        },
+        parent.expected_parent().to_owned(),
+    )
+    .await;
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    combined_drive(&mut parent, fake.observed.entered.notified()).await;
+    assert_eq!(
+        fake.observed.actual_parent.lock().unwrap().as_deref(),
+        Some(parent.expected_parent())
+    );
+    assert_eq!(session.status(), SessionStatus::AcquiringRemote);
+    assert!(parent.registered());
+    parent.unmap();
+    // No await/pump between actual GTK unmap and authoritative composite query.
+    let reason = EndReason::Parent(ParentError::SurfaceInvalidated);
+    assert_eq!(session.status(), SessionStatus::Ended(reason));
+    assert!(!session.is_remote_current());
+    let mut receipt = session.observe_cleanup();
+    // A real successful Open reply is still drained and its FD dropped after
+    // revocation. No synthetic ready state or manually fabricated raw FD.
+    fake.observed.release.send_replace(true);
+    combined_drive(&mut parent, fake.observed.remote_sent.notified()).await;
+    let cleanup = combined_drive(&mut parent, session.stop_and_wait())
+        .await
+        .unwrap();
+    assert_eq!(receipt.wait().await, Ok(cleanup));
+    combined_cleanup(cleanup, reason, &fake);
+    assert!(!parent.registered());
+    let peers = take_remote_peers(&fake);
+    assert_eq!(peers.len(), 1);
+    for peer in peers {
+        remote_eof(peer).await;
+    }
+    fake.close().await;
+    parent.finish();
+}
+
+async fn combined_remote_closed() {
+    use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
+    use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
+    let (mut parent, lease) = TestParentOwner::begin();
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let fake = FakePortal::start_with_parent(
+        &address,
+        Behavior {
+            hold: Some("OpenPipeWireRemote"),
+            ..Default::default()
+        },
+        parent.expected_parent().to_owned(),
+    )
+    .await;
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    combined_drive(&mut parent, fake.observed.entered.notified()).await;
+    fake.observed.release.send_replace(true);
+    combined_drive(&mut parent, combined_ready(&session)).await;
+    assert_eq!(
+        fake.observed.actual_parent.lock().unwrap().as_deref(),
+        Some(parent.expected_parent())
+    );
+    let (path, destination) = {
+        let call = fake.observed.held_call.lock().unwrap();
+        let call = call.as_ref().unwrap();
+        let (path, _): (OwnedObjectPath, HashMap<String, OwnedVariant>) =
+            call.body().deserialize().unwrap();
+        (path, call.header().sender().unwrap().to_string())
+    };
+    // Emit real service signal; do not call session.cancel/stop to generate its
+    // terminal notification or conceal a missing Closed supervision wake.
+    fake.connection
+        .emit_signal(
+            Some(destination.as_str()),
+            path,
+            SESSION,
+            "Closed",
+            &(Results::new(),),
+        )
+        .await
+        .unwrap();
+    let reason = EndReason::Portal(PortalError::SessionClosed);
+    // Do not poll session.status here: an authoritative query can itself
+    // latch Ended and wake cancellation. Waiting only on receipt proves the
+    // owner notices Closed/actor completion and cleans up autonomously.
+    let mut receipt = session.observe_cleanup();
+    let cleanup = combined_drive(&mut parent, receipt.wait()).await.unwrap();
+    assert_eq!(session.status(), SessionStatus::Ended(reason));
+    assert!(!session.is_remote_current());
+    combined_cleanup(cleanup, reason, &fake);
+    assert!(!parent.registered());
+    assert_eq!(parent.release_commands(), 1);
+    let peers = take_remote_peers(&fake);
+    assert_eq!(peers.len(), 1);
+    for peer in peers {
+        remote_eof(peer).await;
+    }
+    drop(session);
+    fake.close().await;
+    parent.finish();
+}
+
+async fn combined_unpolled_stop_drop() {
+    use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
+    use super::super::linux_portal_session::{begin_with_test_parent, EndReason};
+    let (mut parent, lease) = TestParentOwner::begin();
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let fake = FakePortal::start_with_parent(
+        &address,
+        Behavior {
+            hold_close: true,
+            ..Default::default()
+        },
+        parent.expected_parent().to_owned(),
+    )
+    .await;
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    combined_drive(&mut parent, combined_ready(&session)).await;
+    assert_eq!(
+        fake.observed.actual_parent.lock().unwrap().as_deref(),
+        Some(parent.expected_parent())
+    );
+    assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+    assert!(parent.registered());
+    let observation = session.observe_cleanup();
+    let mut receipt = observation.clone();
+    drop(observation);
+    // No pin, poll, explicit cancel, or synthetic worker. Dropping the actual
+    // consuming async future must drop its captured real session and revoke it.
+    drop(session.stop_and_wait());
+    combined_drive(&mut parent, fake.observed.entered.notified()).await;
+    assert!(receipt.snapshot().is_none(), "actual portal Close is held");
+    assert!(parent.registered());
+    assert_eq!(parent.release_commands(), 0);
+    let peers = take_remote_peers(&fake);
+    assert_eq!(peers.len(), 1, "require the actual single returned remote");
+    for peer in peers {
+        combined_drive(&mut parent, remote_eof(peer)).await;
+    }
+    assert!(
+        receipt.snapshot().is_none(),
+        "EOF cannot stand in for portal join"
+    );
+    assert!(parent.registered());
+    assert_eq!(parent.release_commands(), 0);
+    fake.observed.release.send_replace(true);
+    let cleanup = combined_drive(&mut parent, receipt.wait()).await.unwrap();
+    assert_eq!(receipt.snapshot(), Some(Ok(cleanup)));
+    combined_cleanup(cleanup, EndReason::Cancelled, &fake);
+    assert!(!parent.registered());
+    assert_eq!(parent.release_commands(), 1);
+    fake.close().await;
+    parent.finish();
+}
+
+async fn combined_owner_replacement() {
+    use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
+    use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
+    let (mut parent, lease) = TestParentOwner::begin();
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let fake = FakePortal::start_with_parent(
+        &address,
+        Behavior::default(),
+        parent.expected_parent().to_owned(),
+    )
+    .await;
+    let connector_address = address.clone();
+    let session =
+        begin_with_test_parent(lease, async move { Ok(connect(&connector_address).await) });
+    combined_drive(&mut parent, combined_ready(&session)).await;
+    assert_eq!(
+        fake.observed.actual_parent.lock().unwrap().as_deref(),
+        Some(parent.expected_parent())
+    );
+    assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+    assert!(parent.registered());
+    let mut receipt = session.observe_cleanup();
+    let original_owner = fake.connection.unique_name().unwrap().to_string();
+    // Exact locked zbus defaults allow/request replacement with no queue. Keep
+    // the old unique provider connected so cleanup must target that provider.
+    let replacement = FakePortal::start(&address, Behavior::default()).await;
+    let new_owner = replacement.connection.unique_name().unwrap().to_string();
+    assert_ne!(original_owner, new_owner);
+    let owner_reply = replacement
+        .connection
+        .call_method(
+            Some(DBUS),
+            DBUS_PATH,
+            Some(DBUS),
+            "GetNameOwner",
+            &(SERVICE,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_reply.header().sender().unwrap().as_str(), DBUS);
+    assert_eq!(
+        owner_reply.body().deserialize::<String>().unwrap(),
+        new_owner
+    );
+    assert!(!fake.connection.is_closed());
+    // No status query/cancel/stop after replacement: only the existing actor
+    // completion/portal change observations may wake production supervision.
+    let cleanup = combined_drive(&mut parent, receipt.wait()).await.unwrap();
+    let reason = EndReason::Portal(PortalError::OwnerChanged);
+    combined_cleanup(cleanup, reason, &fake);
+    assert_eq!(session.status(), SessionStatus::Ended(reason));
+    assert!(!session.is_remote_current());
+    assert!(!parent.registered());
+    assert_eq!(parent.release_commands(), 1);
+    assert!(
+        !fake.connection.is_closed(),
+        "old provider was cleaned up, not disconnected by fixture"
+    );
+    let peers = take_remote_peers(&fake);
+    assert_eq!(peers.len(), 1);
+    for peer in peers {
+        remote_eof(peer).await;
+    }
+    // The successor must never inherit this operation or its Close requests.
+    assert_eq!(replacement.observed.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(replacement.observed.opens.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        replacement.observed.request_closes.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        replacement.observed.session_closes.load(Ordering::Relaxed),
+        0
+    );
+    assert!(replacement.observed.actual_parent.lock().unwrap().is_none());
+    assert!(replacement
+        .observed
+        .request_paths
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(replacement.observed.resources.lock().unwrap().is_empty());
+    assert!(replacement.observed.remote_peers.lock().unwrap().is_empty());
+    drop(session);
+    replacement.close().await;
+    fake.close().await;
+    parent.finish();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires owned private parent Xvfb/bus runner --parent-portal"]
+async fn private_x11_parent_portal_session_lifecycle() {
+    // Guard in TestParentOwner::begin runs before every GTK/native connection.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        combined_ready_stop(false).await;
+        combined_ready_stop(true).await;
+        combined_unmap_pending_open().await;
+        combined_remote_closed().await;
+        combined_unpolled_stop_drop().await;
+        combined_owner_replacement().await;
+    })
+    .await
+    .expect("combined parent/portal matrix deadline");
 }

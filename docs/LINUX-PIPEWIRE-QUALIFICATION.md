@@ -1,6 +1,8 @@
 # Linux PipeWire 原生 FD 诊断
 
-当前状态：C5 首个 CI-only 诊断切片已集成，基于 `c904d87` 的 Linux CI 布局。**原生 C 程序尚未编译或执行，尚无该切片的精确提交 CI 结果。** 本文描述实现与待执行门槛，不表示原生所有权适配已通过验收。Linux 系统屏幕发送仍禁用；不接入产品 UI、Rust FFI、真实 portal、daemon 或设备。
+当前状态：C5 CI-only 诊断已在精确 `e87edf0` 实际完成 C11 严格编译、四个独立原生案例与子进程回收；原“尚未编译或执行”的初始状态已被该证据替代。精确 `9f124a7` 的四 job 与 `.deb` 独立审核已通过，C5 四案例、实际加载库前后身份、三份源码哈希及子进程回收均重新核验；详情见[实施台账](IMPLEMENTATION-PLAN.md)。诊断始终 `production_approved:false`，不接入产品 UI、Rust FFI、真实 portal、daemon 或设备。
+
+[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成，但新 SHA 编译与六条联合原生矩阵尚未执行；它持有 portal FD，不创建 PipeWire stream。Linux 系统屏幕发送仍禁用。
 
 ## 目的与所有权边界
 
@@ -77,4 +79,4 @@ CI artifact 只选择 manifest、compiler.log、每案例 stderr.log 和现有 l
 
 精确 `e87edf0` 的 [CI48604355602](https://github.com/YGHFv/LanVox/actions/runs/48604355602) 已完成 Ubuntu C11 严格编译及四案例诊断，四个子进程均回收。early `NULL/ENOTSUP(95)` 和 late `NULL/EEXIST(17)` 都只是在 350ms 窗口内未见 EOF；success 显式 disconnect 后观察 EOF，halfclose 观察 native error 及显式 disconnect 前 EOF。每例前后加载库身份一致，实际 binary/source package 对应 `pipewire 0.3.48-1ubuntu3.2`。apt 本次事务安装相关库/dev/modules，没有安装 daemon 包；不据此判断 runner 原有进程。
 
-本轮 Linux job 和精确 `.deb` 通过审计，但 Windows 因独立 PTT 测试失败，详见[实施台账](IMPLEMENTATION-PLAN.md)。诊断继续标记 `production_approved:false`，上述有界观测不能给任意 NULL 路径赋予生产所有权契约。窄旧版所有权适配、有明确契约的上游修复或进程隔离方案仍需单独选择、实现和验证。C4 socketpair 测试、C5 诊断完成和产品 CaptureReady 仍是不同门槛。
+该历史 `e87edf0` 的 Linux job 和精确 `.deb` 通过审计，但 Windows 因独立 PTT 测试失败，详见[实施台账](IMPLEMENTATION-PLAN.md)。诊断继续标记 `production_approved:false`，上述有界观测不能给任意 NULL 路径赋予生产所有权契约。窄旧版所有权适配、有明确契约的上游修复或进程隔离方案仍需单独选择、实现和验证。C4 socketpair 测试、C5 诊断完成和产品 CaptureReady 仍是不同门槛。

@@ -2,7 +2,15 @@
 
 本切片接入 Linux 桌面的 Secret Service，复用 Windows/Android 的固定会话记录、主窗口来源校验和串行请求队列。源码与自动门槛的实际结果记录在实施台账；此文档描述后端行为，不代表所有桌面凭据提供者或设备已验收。
 
-## 2026-12-11 精确 e87edf0：Linux C5/C6 与包通过，Windows PTT 失败
+## 当前状态（2026-12-11）
+
+精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 已全部成功，精确 `.deb` 独立只读审核通过。C7a retained join/父窗口 dispatcher 已取得本 SHA 的 Linux 普通与原生门槛证据。[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成，六条联合 fixture 仍待包含此切片的新精确 SHA 编译与原生执行。精确计数、包哈希及历史失败统一见[实施台账](IMPLEMENTATION-PLAN.md)，不把旧 SHA 或静态检查当成本轮通过。
+
+C7c 不改凭据槽与串行写删合同；既有十次独立 vault 门槛继续保留，新切片仍须按新 SHA 重跑。GNOME/KDE 用户桌面交互与重启恢复尚待验收。
+
+以下为历史精确 SHA 快照；其中“下一切片/待验证”仅表示当时状态。
+
+## 历史 e87edf0（2026-12-11）：Linux C5/C6 与包通过，Windows PTT 失败
 
 精确 `e87edf0d87d130a53ba8e20b6bd19f6d60a9a2cc` 的 [CI 48604355602](https://github.com/YGHFv/LanVox/actions/runs/48604355602) 四 job 均已结束：Linux、Android 签名 APK/AAB、Docker 成功，Windows 失败，**不是全平台通过**。Windows legacy core **137 passed / 1 failed / 0 ignored**，`native_ptt_startup_and_global_gate_stop_actual_encoder_without_soundcard` 在 `tests.rs:3996` 检查编码计数时实际 **2**、预期 **1**；其后根 lint、可选 echo、Tauri 测试/lint、前端、Windows 安装包与 artifact 步骤均 skipped。后继测试同步修正不能改写本轮失败收据。
 

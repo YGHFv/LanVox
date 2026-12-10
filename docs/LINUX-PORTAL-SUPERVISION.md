@@ -26,15 +26,15 @@ Stage24C6 增加原 acquisition 的只读观察能力，为后续 supervisor 提
 
 C4 私有 bus 生命周期用例在 provider 暂停 Open 时先注册 Pending 观察，再放行并消费 Ready 通知；撤销前重新注册 Pending，确保旧 Ready 版本无法掩盖缺失的 Ended 通知。Closed 与 owner 替换必须在显式 cancel/stop 前给出通知；observer 保留到 socketpair EOF 和 actor cleanup 之后，验证正常清理不会被观察者延长。
 
-本机从实际草稿提取 Control、获取等待、父窗口 observer 和实际纯测试，通过 rustc `-D warnings` 与 **15 passed / 0 failed / 0 ignored**。此 probe 没有 GTK，也没有替代完整 Linux 编译、严格 lint、C3/C4 原生测试。首次 probe 提取界限误含 NativeEntry 导致缺少 GTK 编译错误，纠正提取界限后通过；生产接口没有为 probe 增加 stub。后续精确 `e87edf0` 的 Linux CI 已通过 Tauri **132 passed / 5 ignored**、严格 lint，以及分别显式执行的 C3/C4 原生门槛；包含上述 C6 观察断言。同轮 Windows 因独立 PTT 测试失败，完整收据见[实施台账](IMPLEMENTATION-PLAN.md)。新增 C7 清理回执和调度接口仍须新精确 SHA 验证。
+本机从实际草稿提取 Control、获取等待、父窗口 observer 和实际纯测试，通过 rustc `-D warnings` 与 **15 passed / 0 failed / 0 ignored**。此 probe 没有 GTK，也没有替代完整 Linux 编译、严格 lint、C3/C4 原生测试。首次 probe 提取界限误含 NativeEntry 导致缺少 GTK 编译错误，纠正提取界限后通过；生产接口没有为 probe 增加 stub。后续精确 `e87edf0` 的 Linux CI 已通过 Tauri **132 passed / 5 ignored**、严格 lint，以及分别显式执行的 C3/C4 原生门槛；包含上述 C6 观察断言。同轮 Windows 因独立 PTT 测试失败，完整收据见[实施台账](IMPLEMENTATION-PLAN.md)。精确 `9f124a7` 的 CI 进一步通过 Tauri **144 passed / 0 failed / 5 ignored**、严格 lint 与独立 C3/C4 门槛，新增 C7a 清理回执和调度接口已取得对应纯测试及原生证据；该轮四 job 和精确包只读审核全部通过。
 
 ## 后续 supervisor 合同
 
 当前父窗口调度接口只在模块内部接收 Acquire/Release 命令，生产闭包始终捕获原 WebviewWindow，并通过原 run_on_main_thread 调度；Acquire 仍读取原窗口的 gtk_window，Release 使用精确操作 id。没有按标题重新查找窗口，也没有跨线程传递 GTK 对象。现有容量、撤权、取消守卫与隔离规则保持不变。
 
-本机实际 ParentLease/Control/调度/观察源码和纯测试以 rustc `-D warnings` 通过 **18 passed / 0 failed / 0 ignored**。新增 C3 扩展用有界双命令邮箱控制真实 GTK acquire/release，验证派发前 Pending、实际释放前保留 registry，以及取消后迟到 Acquire 无法发布。它尚待本切片精确 SHA 的 Linux 原生执行，且不验证 Tauri 调度器自身。完整 parent/portal supervisor 和组合测试仍在本地草稿阶段。
+本机实际 ParentLease/Control/调度/观察源码和纯测试以 rustc `-D warnings` 通过 **18 passed / 0 failed / 0 ignored**。新增 C3 扩展用有界双命令邮箱控制真实 GTK acquire/release，验证派发前 Pending、实际释放前保留 registry，以及取消后迟到 Acquire 无法发布。它已随精确 `9f124a7` 的 C3 enclosing test 实际执行 **1 passed / 0 failed / 0 ignored**，自有进程全部回收；这不验证 Tauri 调度器自身。后续 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成生产 owner 和六条组合测试；新精确 SHA 的 Linux 编译和原生联合门槛仍待执行。
 
-单个 retained owner 应同时持有原 ParentLease、专用 portal 会话与完整 OwnedPortalRemote，以及未来 native worker；不能仅复制 x11 字符串。取消首先同步关闭 frame admission，再停止并实际 join native worker、清理 portal actor，最后等待 GTK owner-thread release。实际窗口销毁可以独立先释放本机对象，不能误报继续有效的父窗口授权。
+C7c 的单个 retained owner 已持有原 ParentLease、专用 connection、portal actor 和完整 OwnedPortalRemote，取消先关闭联合授权，再 await 原 portal actor join、关闭 connection，最后等待 GTK owner-thread release。它尚未持有 native worker 或接通 C1 frame admission；未来集成须把原始撤权同步传入最终帧门禁，不能依赖异步镜像状态。正常 supervisor 发起的清理可约束先停止 native worker；现有 C2 actor 在 Closed/OwnerChanged 时自主清理，不能承诺所有 portal Close 都晚于未来 native join。实际窗口失效仍可独立先释放本机对象。
 
 正常 composite 取消不能为了发信号提前调用 ParentLease::revoke，因为它会立即派发父窗口引用释放；应先关 composite gate，保留 parent owner 至清理末尾。父窗口实际失效则立即撤销且不得延迟。公共 stop 等待被取消也必须留下 retained cleanup owner，不能把被丢弃的 JoinHandle 当成已完成清理。
 

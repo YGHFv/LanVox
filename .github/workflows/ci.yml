@@ -182,6 +182,14 @@ jobs:
           set -euo pipefail
           mkdir -p .packaging/linux-logs
           bash scripts/test-linux-portal-request.sh --parent-x11 2>&1 | tee .packaging/linux-logs/portal-parent-tests.log
+      - name: Test combined GTK parent and portal session ownership
+        # Separate gate; preserve vault/C2/C3/C4/C5 evidence after unrelated failure.
+        # Failure still blocks package creation through its normal success gate.
+        if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .packaging/linux-logs
+          bash scripts/test-linux-portal-request.sh --parent-portal 2>&1 | tee .packaging/linux-logs/portal-session-tests.log
       - name: Diagnose native PipeWire FD ownership without a daemon
         id: linux_pipewire_diagnostic
         # Independent diagnostic: preserve vault/C2/C3/C4 collection. Failure

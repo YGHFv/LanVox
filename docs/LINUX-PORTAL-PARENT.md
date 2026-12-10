@@ -28,7 +28,7 @@
 
 当前 C5/C6 Linux 证据、Windows 失败及下一 C7a/父窗口接口边界见顶部；历史基线不替代新切片门槛。
 
-C4 本次集成仍不把 GTK 父窗口租约与 portal 会话连接为 supervisor；C3 的 X11 租约资格不能替代该后续集成或 Wayland export 验收。
+历史 C4 没有连接父窗口 supervisor。后续 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成原父窗口与 portal/remote 所有权，独立 `--parent-portal` runner 的六条真实 GTK/私有 bus 矩阵待新精确 SHA 验证；旧 C3 的 X11 租约资格不替代联合测试或 Wayland export 验收。
 
 上一轮完整记录 `167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 已结束：Tauri **127 passed / 4 ignored** 与严格 lint 通过，C3 `private_x11_parent_lifecycle` 再次显式 **1 passed / 0 ignored**，自有进程回收确认；十次 vault 和修复后的 C2 也通过。Windows、Android、Docker 成功，Linux 因根 core FEC 用例的 no-FEC peer PLC 断言失败（**149 passed / 1 failed**）而失败，`.deb` 跳过。FEC 测试同步修正已通过本机定向十次、核心库全量和严格 lint，该轮结束时新 SHA Linux 结果仍待执行，后续步骤见上方快照。后续 C4 已在 `c904d87` 通过 Linux 门槛；上述结果不代表父窗口已连接 portal/PipeWire，完整系统发送仍未实现。
 
@@ -59,3 +59,5 @@ bash scripts/test-linux-portal-request.sh --parent-x11
 本机抽取实际 Control、OwnerTable、guard、等待 helper 和实际纯测试，以缓存 Tokio 依赖经 `rustc -D warnings` 编译运行 **12 passed**；另有 socket 解析器 **1 passed**。该 probe 不含 GTK，也不替代完整 Linux/Tauri 编译或真实窗口生命周期。最初的最小 guard stub probe 仅用于定位语言捕获行为，最终验证已使用生产等待 helper。
 
 修复后的 `8138928` 在 [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182) 通过 Tauri **127 passed / 4 ignored** 和严格 lint，显式 C3 `private_x11_parent_lifecycle` **1 passed / 0 ignored**，runner 确认自有进程全部回收。这是 GTK X11 私有显示器生命周期证据；同轮 C2 私有总线失败，Linux job 失败且未打包。本机脚本两模式的隔离守卫各 8 项通过仅证明监督守卫。没有 Wayland export、真实 portal 对话框父窗口、系统屏幕像素或长期性能证据。
+
+精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 已通过 Tauri **144 passed / 0 failed / 5 ignored** 与严格 lint，C3 显式 **1 passed / 0 failed / 0 ignored** 包含真实 GTK dispatcher 生命周期矩阵，并确认自有进程回收。四 job 与精确 `.deb` 只读审核通过，未安装或启动。后续 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 的六条组合矩阵仍待新精确 SHA 原生验证，不继承该单项结果。

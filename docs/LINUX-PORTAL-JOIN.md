@@ -34,4 +34,6 @@ ActorCompletion 的唯一 sender 归原 actor 包装 future 持有。正常返�
 
 现有 C4 私有总线原生用例新增第六组：实际取得 remote FD 后分别取消、Closed、owner 替换，要求失败转交保留原 owner、明确回执和 peer EOF；成功转交后阻塞真实 Close 方法，丢弃 Pending wait 与原回执仍不结束清理，克隆回执保持 Pending，FD peer 先 EOF，放行 Close 后才取得实际 join 回执。测试不通过 fixture shutdown 制造 EOF。
 
-新增 portal 源码和原生矩阵仍待包含本切片的精确 SHA Linux 编译、严格 lint 与显式门槛验证。本机 helper 测试不替代 zbus、GTK 或 PipeWire 验收。
+精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 已通过 Linux 编译、严格 lint 与 Tauri **144 passed / 0 failed / 5 ignored**。其中包含六项 RetainedTask、三项 portal actor 和三项 parent dispatcher 新增纯测试；独立显式 C4 门槛 **1 passed / 0 failed / 0 ignored**，其第六组实际覆盖上述 retained join 矩阵，自有进程全部回收。内部矩阵不额外计入 enclosing test 数。四平台 job 和精确 `.deb` 只读核验均通过，详见[实施台账](IMPLEMENTATION-PLAN.md)。这些证据仍不替代真实 PipeWire 或屏幕采集验收。
+
+后续 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 已使用 retained_stop 保留真实 portal join，并提供独立的联合清理回执。它把 connection close 和 parent release 与 portal 结果分开记录；六条 GTK/私有 bus 联合矩阵待新精确 SHA 原生门槛，不能从 C7a 回执 helper 或旧 C4 单项成功推定。

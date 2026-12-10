@@ -4,7 +4,15 @@
 
 ## 当前交付判断
 
-## 2026-12-11 精确 e87edf0：Linux C5/C6 与包通过，Windows PTT 失败
+## 当前状态（2026-12-11）
+
+精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 已全部成功，精确 `.deb` 独立只读审核通过。C7a retained join/父窗口 dispatcher 已取得本 SHA 的 Linux 普通与原生门槛证据。[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成，六条联合 fixture 仍待包含此切片的新精确 SHA 编译与原生执行。精确计数、包哈希及历史失败统一见[实施台账](IMPLEMENTATION-PLAN.md)，不把旧 SHA 或静态检查当成本轮通过。
+
+`RemoteReady` 仅表示原父窗口/portal 租约下持有 FD，不是采集就绪。Linux 系统屏幕发送继续禁用；原生 PipeWire owner、真实帧与客户端发送连接、Wayland、D01–D12 和长期性能仍未完成。C5 为诊断，不授予生产 FD 所有权批准。
+
+以下为历史精确 SHA 快照；其中“下一切片/待验证”仅表示当时状态。
+
+## 历史 e87edf0（2026-12-11）：Linux C5/C6 与包通过，Windows PTT 失败
 
 精确 `e87edf0d87d130a53ba8e20b6bd19f6d60a9a2cc` 的 [CI 48604355602](https://github.com/YGHFv/LanVox/actions/runs/48604355602) 四 job 均已结束：Linux、Android 签名 APK/AAB、Docker 成功，Windows 失败，**不是全平台通过**。Windows legacy core **137 passed / 1 failed / 0 ignored**，`native_ptt_startup_and_global_gate_stop_actual_encoder_without_soundcard` 在 `tests.rs:3996` 检查编码计数时实际 **2**、预期 **1**；其后根 lint、可选 echo、Tauri 测试/lint、前端、Windows 安装包与 artifact 步骤均 skipped。后继测试同步修正不能改写本轮失败收据。
 
@@ -50,7 +58,7 @@
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `e87edf0` Linux十次vault、C2/C3/C4、C5诊断/C6观察与新deb通过，Windows PTT失败；C7a/父窗口接口已集成待新SHA；Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
+| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `9f124a7` 四job与精确deb审核通过，C7a/父窗口接口已获Linux证据；C7c已集成待新SHA编译和六条联合原生矩阵；Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 
@@ -93,7 +101,7 @@ Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，14项布�
 
 ### 单元B：Linux24B/24C完成用户路径
 
-C5 CI 诊断与 C6 只读观察已在 `e87edf0` 取得独立 Linux 证据，同轮 Windows PTT 失败。当前下一切片为 [C7a retained join](LINUX-PORTAL-JOIN.md) 与父窗口 dispatcher 接口，源码/测试已集成，未来精确 SHA 门槛待验证。C4 已在 `c904d87` 通过 owned FD 门槛；取得 FD 不代表 PipeWire 连接、线程 join 或系统屏幕发送完成。
+C7a retained join/父窗口 dispatcher 已取得 `9f124a7` Linux 门槛证据。当前推进 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 的新 SHA 编译、六条真实 GTK/portal fixture 与包审核；已集成不表示已执行。后继原生 PipeWire 所有权方案仍在独立设计审查，未选择产品 helper/IPC 架构；取得 FD 不代表 PipeWire 连接、真实帧或系统屏幕发送完成。
 
 先凭据槽，再portal捕获，避免一次加入两套D-Bus生命周期。portal Session必须由原始操作保留到实际关闭；PipeWire借用buffer在回调内校验并复制，绝不把借用指针送到编码线程。复用已有core绑定、发送fence与codec，抽取通用RGBA入口需单独回归Android，不能直接改名复用Android专用模块。
 

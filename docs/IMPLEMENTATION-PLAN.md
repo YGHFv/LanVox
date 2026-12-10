@@ -4,7 +4,23 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 2026-12-11 精确 e87edf0：Linux C5/C6 与包通过，Windows PTT 失败
+## 2026-12-11 当前：9f124a7 四平台与包审核通过，C7c 已集成待新 SHA
+
+精确 `9f124a722ef467aaaaa101036309c0182cecd4f3` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 均 completed/success：Windows、Linux、Android 签名 APK/AAB、Docker。Windows 默认 core **149 passed / 0 failed**、legacy core **138 passed / 0 failed / 0 ignored**，PTT 用例在两模式均明确 `ok`，后续 lint、Tauri、前端、安装包也成功。`e87edf0` 的 Windows **137 passed / 1 failed**、PTT **2 vs 1** 及后续步骤 skipped 必须保留为历史失败，本轮通过不改写旧收据。
+
+Linux core **150 passed / 0 failed**、legacy core **139 passed**；PTT 两模式与 FEC 明确通过。根严格 lint、可选 echo、Tauri **144 passed / 0 failed / 5 ignored**、Tauri 严格 lint 通过。新增 RetainedTask 六项、portal actor 三项、父窗口 dispatcher 三项纯测试均明确通过，已包含于 144 总数。十次独立 vault 每份两个显式 native 测试通过；C2/C3/C4 各 **1 passed / 0 failed / 0 ignored**，自有进程回收确认。C4 第六组 retained join 与 C3 实际 native dispatcher 矩阵属于对应单个 enclosing test，不虚增通过项数。
+
+C5 四案例、严格 C 编译、真实加载库前后身份、精确源码 hash、包与源包版本、子进程回收均重新核验通过；early `NULL/95`、late `NULL/17` 均 `no_eof_in_350ms`，success disconnect 后 EOF，halfclose native error 与显式 disconnect 前 EOF。保持 `production_approved:false`。实际 apt 事务只安装相关库/dev/modules，没有 daemon 包；此结论不扩展为 runner 全局进程断言。
+
+精确 `.deb` 只读检查通过：`lan-vox` `0.1.3` `amd64`、ELF x64、desktop 与三图标、依赖及 `ldd` 正确；source-head 精确、source-status 空、metadata 逐字节一致。SHA256 **`70f7bb559937f7d79b40b004ad8caec3665f4452ca0595b50883cdd9830dcc3f`** 与 `SHA256SUMS` 一致。证据 `.packaging/validation/9f124a7/`；包 `.packaging/archives/20261211-stage24c7a-linux-9f124a7/`。未安装或启动。
+
+[C7c 原父窗口与 portal 联合会话](LINUX-PORTAL-SESSION.md) 已集成源码、六条真实联合 fixture、独立 `--parent-portal` runner 与打包前 CI 门槛。两工作区 fmt、actionlint、diff 及 runner 隔离守卫检查通过；包含 C7c 的新精确 SHA 尚未取得 Linux 编译、严格 lint、普通测试或六条联合矩阵执行结果，不能继承 `9f124a7`。
+
+`RemoteReady` 仅表示原父窗口/portal 租约下持有 FD，不是采集就绪。Linux 系统屏幕发送继续禁用；原生 PipeWire owner、真实帧与客户端发送连接、Wayland、D01–D12 和长期性能仍未完成。C5 为诊断，不授予生产 FD 所有权批准。
+
+以下保留各精确 SHA 当时的成功、失败与待办；历史“下一切片”不覆盖上述当前状态。
+
+## 历史 e87edf0（2026-12-11）：Linux C5/C6 与包通过，Windows PTT 失败
 
 精确 `e87edf0d87d130a53ba8e20b6bd19f6d60a9a2cc` 的 [CI 48604355602](https://github.com/YGHFv/LanVox/actions/runs/48604355602) 四 job 均已结束：Linux、Android 签名 APK/AAB、Docker 成功，Windows 失败，**不是全平台通过**。Windows legacy core **137 passed / 1 failed / 0 ignored**，`native_ptt_startup_and_global_gate_stop_actual_encoder_without_soundcard` 在 `tests.rs:3996` 检查编码计数时实际 **2**、预期 **1**；其后根 lint、可选 echo、Tauri 测试/lint、前端、Windows 安装包与 artifact 步骤均 skipped。后继测试同步修正不能改写本轮失败收据。
 

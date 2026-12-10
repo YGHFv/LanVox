@@ -1,0 +1,28 @@
+# Linux 父窗口与 portal 联合会话
+
+Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor 和 owned remote FD 纳入一个内部 `OwnedPortalSession`。此源码切片已集成；本地静态审查和 runner 隔离守卫检查通过，Linux 类型检查和原生联合测试待新精确 SHA 的 CI 执行。没有新增产品命令、UI 或 Linux 系统屏幕发送，`RemoteReady` 只表示持有原 portal FD，不表示取得真实帧。
+
+## 获取、撤销与终态
+
+生产入口先检查当前 Tokio runtime，再通过原 WebviewWindow 创建 ParentLease。原窗口派发器仍在 GTK 线程取得原窗口，identifier 保留操作代与 surface generation。owner 取得原父窗口授权后创建专用 connection，再启动真实 `OwnedScreenCast::start_remote`；成功转交时保留完整 OwnedPortalRemote。
+
+状态依次为 AcquiringParent、Connecting、AcquiringRemote、RemoteReady 或 Ended。读取状态直接复核原 parent authorization、portal status/current 和 actor completion；通知仅驱动清理，不延长授权。取消先同步关闭联合状态，再唤醒 retained owner。已观察到的终态粘性保留；portal 的 SessionClosed/OwnerChanged 优先于 actor 完成通知产生的后备错误。
+
+父窗口真实 unmap/unrealize/destroy 沿原 GTK 回调同步撤权，可以先释放本地资源。正常显式取消不提前调用 parent.revoke，而是保留父窗口引用直至 portal 清理完成。仅复制 x11 字符串或只持观察者均不能替代原租约。
+
+## 完成回执与清理顺序
+
+retained owner 顺序执行：关闭联合授权，释放 owned remote FD 并 await 原 portal actor 的真实 join，关闭专用 connection，最后 await 原 parent owner-thread release。单项超时或错误不能转换为成功；SessionCleanup 分别记录终态原因、portal join/cleanup、connection close 及 parent ReleaseOutcome。
+
+调用者可先取得可克隆的 SessionCompletion，再消费 stop_and_wait。公开 stop 等待被取消或丢弃时，原 owner 和 worker join 仍由 RetainedTask 持有；通过保留回执重新等待。丢弃公开 session 同步请求取消。runtime/进程终止不保证进程内清理；既有 Shared/Control poisoning 与 Drop panic 仍可能进程致命，本切片不声称任意 panic 恢复。
+
+## 联合验证设计
+
+独立 `scripts/test-linux-portal-request.sh --parent-portal` 模式复用现有 parent fixture 的自有私有总线/Xvfb、文件权限、进程身份和清理守卫。测试在首次 GTK 初始化之前验证隔离身份。TestParentOwner 只控制调度时机：真实 GTK 窗口和容量 2 的命令邮箱留在当前线程，pump 调用生产 acquire/release helpers；不构造假 Tauri 窗口或复制 supervisor 状态机。
+
+首批矩阵检查真实原窗口 XID 被传入 Start、真实返回 socket 数量与 EOF、held Close 期间 parent registry 仍在、portal join 完成后才释放原 parent：正常 stop；实际 stop Pending 后丢弃并使用克隆回执；pending Open 时真实 GTK unmap；真实 Session.Closed 后仅等回执自动清理。Closed 分支在信号后不调用 status/cancel/stop，避免状态查询自身触发撤销掩盖监督缺陷。
+
+另外两条真实矩阵已写入测试：RemoteReady 后消费 stop 但从未 poll 即丢弃，以及 portal provider 替换。两者要求实际 join、parent release、socket EOF；替换路径以 GetNameOwner 确认新 owner，并验证新 provider 不收到原会话方法或 Close。六条矩阵均未执行，不能记录为通过。
+
+所有旧 vault/C2/C3/C4/C5 门槛保持独立；联合门槛失败阻止打包。当前格式、脚本参数/语法和 actionlint 通过不等于目标平台编译、Tauri 调度器或真实 portal/pixels 验收。Wayland、原生 PipeWire worker、raw buffer、编码/QUIC、客户端连接、D01–D12 和长期性能目标继续待办。
+主控实际执行了四种 runner 模式的隔离守卫 self-test，每种拒绝八个无效样本，并拒绝两种新增冲突模式；没有启动总线/Xvfb/Cargo。首次草稿为 CRLF 导致 Bash heredoc 语法失败，规范 LF 后实际检查通过。此失败和修正日志均本地保留。

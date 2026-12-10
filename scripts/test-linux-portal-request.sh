@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Opt-in fake-portal lifecycle tests on an owned private bus. No desktop bus,
 # activation directories, keyring, portal installation, or capture. Explicit
-# --parent-x11 mode additionally owns a private Xvfb for the GTK parent test.
+# --parent-x11 / --parent-portal additionally own a private Xvfb for real GTK tests.
 set -Eeuo pipefail
 umask 077
 [[ "$(uname -s)" == Linux ]] || { printf 'Use a native Linux host.\n' >&2; exit 1; }
@@ -23,15 +23,19 @@ from xml.sax.saxutils import escape
 
 options = sys.argv[2:]
 parent_x11 = "--parent-x11" in options
+parent_portal = "--parent-portal" in options
+with_x11 = parent_x11 or parent_portal
 remote_fd = "--remote-fd" in options
 if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"],
-                   ["--remote-fd"], ["--remote-fd", "--self-test"]):
-    raise SystemExit("Use [--parent-x11 | --remote-fd] [--self-test]")
-kind = "parent" if parent_x11 else "portal"
+                   ["--remote-fd"], ["--remote-fd", "--self-test"],
+                   ["--parent-portal"], ["--parent-portal", "--self-test"]):
+    raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal] [--self-test]")
+kind = "parent" if with_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
 # Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
-TEST = ("linux_portal_parent::tests::private_x11_parent_lifecycle" if parent_x11 else
+TEST = ("linux_portal_request::tests::private_x11_parent_portal_session_lifecycle" if parent_portal else
+        "linux_portal_parent::tests::private_x11_parent_lifecycle" if parent_x11 else
         "linux_portal_request::tests::private_bus_owned_remote_fd_lifecycle" if remote_fd else
         "linux_portal_request::tests::private_bus_owned_request_lifecycle")
 repo = Path(sys.argv[1]).resolve(strict=True)
@@ -103,7 +107,7 @@ def fixture_env(fixture):
     env["DBUS_SYSTEM_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
     env.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2", CARGO_INCREMENTAL="0",
                CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0")
-    if parent_x11:
+    if with_x11:
         env["GDK_BACKEND"] = "x11"
     return env
 
@@ -171,7 +175,7 @@ def self_test():
 
 
 def child_identity(pid):
-    raw = Path(f"/proc/{pid}/stat").read_text()
+    raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     head, separator, tail = raw.rpartition(") ")
     fields = tail.split()
     require(separator and head.startswith(f"{pid} (") and len(fields) >= 20,
@@ -236,13 +240,13 @@ def cleanup_child(child, identity):
 
 
 def run():
-    for tool in ("dbus-daemon", "dbus-send", "cargo") + (("Xvfb",) if parent_x11 else ()):
+    for tool in ("dbus-daemon", "dbus-send", "cargo") + (("Xvfb",) if with_x11 else ()):
         require(shutil.which(tool), f"Missing preinstalled tool: {tool}")
     # Become subreaper before starting any owned process; nothing is installed.
     libc = ctypes.CDLL(None, use_errno=True)
     require(libc.prctl(36, 1, 0, 0, 0) == 0, "Cannot become owned-child subreaper")
     checked_parent(target)
-    mem = Path("/proc/meminfo").read_text()
+    mem = Path("/proc/meminfo").read_text(encoding="utf-8")
     available = re.search(r"^MemAvailable:\s+(\d+) kB$", mem, re.MULTILINE)
     require(available and int(available[1]) >= 4194304, "Need 4 GiB available RAM")
     require(shutil.disk_usage(repo).free >= 20 * 1024**3, "Need 20 GiB free disk")
@@ -262,7 +266,7 @@ def run():
         # Permit only reply message types on this owned, isolated test bus; the
         # production adapter must still reject their foreign sender. C3 keeps
         # its existing policy and does not need unsolicited replies.
-        reply_policy = "" if parent_x11 else '''
+        reply_policy = "" if with_x11 else '''
 <allow send_type="method_return" send_requested_reply="false"/>
 <allow send_type="error" send_requested_reply="false"/>
 <allow receive_type="method_return" receive_requested_reply="false"/>
@@ -296,7 +300,7 @@ def run():
             env[prefix + "BUS_PID"] = str(bus.pid)
             env[prefix + "BUS_STARTTIME"] = str(identity)
             xvfb = None
-            if parent_x11:
+            if with_x11:
                 # The server allocates an unused display and writes its number
                 # only after readiness. Never probe or use the caller's display.
                 with (fixture / "xvfb-display").open("wb") as display_log, \
@@ -354,7 +358,7 @@ def run():
                 confirmed = False
                 result = 1
                 print(f"Owned child cleanup unconfirmed: {error}", file=sys.stderr)
-        remaining = Path(f"/proc/self/task/{os.getpid()}/children").read_text().strip()
+        remaining = Path(f"/proc/self/task/{os.getpid()}/children").read_text(encoding="utf-8").strip()
         if remaining:
             confirmed = False
             result = 1

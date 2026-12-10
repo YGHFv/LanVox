@@ -1,6 +1,16 @@
 # Linux 桌面构建与原生集成
 
-## 2026-12-11 精确 e87edf0：Linux C5/C6 与包通过，Windows PTT 失败
+## 当前状态（2026-12-11）
+
+精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 已全部成功，精确 `.deb` 独立只读审核通过。C7a retained join/父窗口 dispatcher 已取得本 SHA 的 Linux 普通与原生门槛证据。[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成，六条联合 fixture 仍待包含此切片的新精确 SHA 编译与原生执行。精确计数、包哈希及历史失败统一见[实施台账](IMPLEMENTATION-PLAN.md)，不把旧 SHA 或静态检查当成本轮通过。
+
+[C7c 原父窗口与 portal 联合会话](LINUX-PORTAL-SESSION.md) 已集成源码、六条真实联合 fixture、独立 `--parent-portal` runner 与打包前 CI 门槛。两工作区 fmt、actionlint、diff 及 runner 隔离守卫检查通过；包含 C7c 的新精确 SHA 尚未取得 Linux 编译、严格 lint、普通测试或六条联合矩阵执行结果，不能继承 `9f124a7`。
+
+`RemoteReady` 仅表示原父窗口/portal 租约下持有 FD，不是采集就绪。Linux 系统屏幕发送继续禁用；原生 PipeWire owner、真实帧与客户端发送连接、Wayland、D01–D12 和长期性能仍未完成。C5 为诊断，不授予生产 FD 所有权批准。
+
+以下为历史精确 SHA 快照；其中“下一切片/待验证”仅表示当时状态。
+
+## 历史 e87edf0（2026-12-11）：Linux C5/C6 与包通过，Windows PTT 失败
 
 精确 `e87edf0d87d130a53ba8e20b6bd19f6d60a9a2cc` 的 [CI 48604355602](https://github.com/YGHFv/LanVox/actions/runs/48604355602) 四 job 均已结束：Linux、Android 签名 APK/AAB、Docker 成功，Windows 失败，**不是全平台通过**。Windows legacy core **137 passed / 1 failed / 0 ignored**，`native_ptt_startup_and_global_gate_stop_actual_encoder_without_soundcard` 在 `tests.rs:3996` 检查编码计数时实际 **2**、预期 **1**；其后根 lint、可选 echo、Tauri 测试/lint、前端、Windows 安装包与 artifact 步骤均 skipped。后继测试同步修正不能改写本轮失败收据。
 

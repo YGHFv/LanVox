@@ -275,7 +275,7 @@ fn x11_listener_requires_exact_path_listening_stream_and_unique_inode() {
     assert!(x11_listener_inode(&"x".repeat(1024 * 1024 + 1), path).is_err());
 }
 
-fn assert_private_x11_fixture() {
+pub(super) fn assert_private_x11_fixture() {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 

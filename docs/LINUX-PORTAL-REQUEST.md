@@ -1,6 +1,14 @@
 # Linux portal 请求协议层（Stage24C2 前置切片）
 
-## 2026-12-11 精确 e87edf0：Linux C5/C6 与包通过，Windows PTT 失败
+## 当前状态（2026-12-11）
+
+精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 已全部成功，精确 `.deb` 独立只读审核通过。C7a retained join/父窗口 dispatcher 已取得本 SHA 的 Linux 普通与原生门槛证据。[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成，六条联合 fixture 仍待包含此切片的新精确 SHA 编译与原生执行。精确计数、包哈希及历史失败统一见[实施台账](IMPLEMENTATION-PLAN.md)，不把旧 SHA 或静态检查当成本轮通过。
+
+C7c 使用原 `OwnedScreenCast::start_remote` 和 retained join；请求 actor 的自主撤销/cleanup 合同保持不变。正常显式 stop 保留 parent 至实际 portal join；真实 GTK 失效独立同步撤权。六条联合矩阵不能替代原有 C2/C3/C4 门槛。
+
+以下为历史精确 SHA 快照；其中“下一切片/待验证”仅表示当时状态。
+
+## 历史 e87edf0（2026-12-11）：Linux C5/C6 与包通过，Windows PTT 失败
 
 精确 `e87edf0d87d130a53ba8e20b6bd19f6d60a9a2cc` 的 [CI 48604355602](https://github.com/YGHFv/LanVox/actions/runs/48604355602) 四 job 均已结束：Linux、Android 签名 APK/AAB、Docker 成功，Windows 失败，**不是全平台通过**。Windows legacy core **137 passed / 1 failed / 0 ignored**，`native_ptt_startup_and_global_gate_stop_actual_encoder_without_soundcard` 在 `tests.rs:3996` 检查编码计数时实际 **2**、预期 **1**；其后根 lint、可选 echo、Tauri 测试/lint、前端、Windows 安装包与 artifact 步骤均 skipped。后继测试同步修正不能改写本轮失败收据。
 
@@ -60,4 +68,4 @@ bash scripts/test-linux-portal-request.sh
 
 测试源码覆盖服务缺失、Response/方法回复两种顺序、派发前取消、Create/Select/Start 在途取消和迟到注册、Drop 保留清理、Close 无 Response/无回复、重复响应、错误路径/session、提前 Closed、Ready 断连和 owner 丢失。新增源码覆盖 owner 替换、各阶段已知/自定义 Error、取消后的迟到 Error，以及同序号外来 Error/MethodReturn 后原 provider 仍可成功完成。外来方法回复以独立原始流观察实际 client ingress，不冒充 owner handler 的处理确认；既有 foreign signal 用例仍只有 yield 调度观察。上述矩阵已在 `167f13d` 的显式私有 bus 门槛通过；AddMatch 无回复、底层 writer 卡死及 wire flood 尚无完整覆盖。WSL 中的脚本与自有 bus smoke 只证明隔离监督流程，不代替 Rust 生命周期门槛。
 
-后续仍需连接独立的 GTK3 X11 父窗口租约与 portal，实现持有 remote FD 的原生 PipeWire owner、真实 join、SPA buffer 校验与回调内复制，再连接已有 raw ingress、H.264、认证 QUIC 和原绑定撤销机制。[C4 OpenPipeWireRemote 所有权合同](LINUX-PORTAL-REMOTE.md) 的生产/测试/runner/CI 已集成，包含真实 Open 后排队 Closed 的同队列屏障与实际同步发布函数测试。`c904d87` 四 job 与新 `.deb` 独立核验已通过，FD 解析及包含转交、EOF、排队 Closed 的 C4 私有 bus 矩阵已有显式执行证据；C5/C6 已在 `e87edf0` 通过 Linux 门槛，同轮 Windows PTT 失败；C7a/父窗口接口新 SHA 门槛待验证。Wayland/X11 授权交互、撤权、resize、实际像素和长期成本都需独立验收；完整 Stage24C 尚未完成。
+[C7c](LINUX-PORTAL-SESSION.md) 已在源码中连接原 GTK3 X11 父窗口租约与 portal，包含实际 portal join 与 parent release 回执，目标 Linux 编译/联合原生矩阵待新 SHA。后续仍需实现持有 remote FD 的原生 PipeWire owner、native join、SPA buffer 校验与回调内复制，再连接已有 raw ingress、H.264、认证 QUIC 和原绑定撤销机制。[C4 OpenPipeWireRemote 所有权合同](LINUX-PORTAL-REMOTE.md) 的生产/测试/runner/CI 已集成，包含真实 Open 后排队 Closed 的同队列屏障与实际同步发布函数测试。`c904d87` 四 job 与新 `.deb` 独立核验已通过，FD 解析及包含转交、EOF、排队 Closed 的 C4 私有 bus 矩阵已有显式执行证据；C5/C6 已在 `e87edf0` 通过 Linux 门槛，同轮 Windows PTT 失败；C7a/父窗口接口已在 `9f124a7` 取得 Linux 门槛证据，C7c 联合矩阵待新 SHA。Wayland/X11 授权交互、撤权、resize、实际像素和长期成本都需独立验收；完整 Stage24C 尚未完成。

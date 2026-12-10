@@ -638,6 +638,134 @@ pub(super) fn release_all_on_main_thread() -> Result<(), ParentError> {
     Ok(())
 }
 
+// Test-only adapter: GTK objects never enter the Send dispatcher or owner task.
+// Both commands execute the same native helpers used by the Tauri closure.
+#[cfg(test)]
+pub(super) mod combined_fixture {
+    use super::*;
+    use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+
+    pub(crate) struct TestParentOwner {
+        _application: gtk::Application,
+        window: gtk::ApplicationWindow,
+        receiver: Receiver<ParentCommand>,
+        id: u64,
+        expected: String,
+        releases: usize,
+    }
+
+    impl TestParentOwner {
+        pub(crate) fn begin() -> (Self, ParentLease) {
+            // Validate owned bus, Xvfb, paths, env and process identities before
+            // any GTK initialization or connection to native services.
+            tests::assert_private_x11_fixture();
+            gtk::init().expect("Private combined GTK initialization");
+            assert!(gtk::is_initialized_main_thread());
+            assert!(gtk::gdk::Display::default()
+                .unwrap()
+                .downcast::<gdkx11::X11Display>()
+                .is_ok());
+            let application = gtk::Application::new(None, gtk::gio::ApplicationFlags::NON_UNIQUE);
+            application
+                .register(None::<&gtk::gio::Cancellable>)
+                .unwrap();
+            let window = gtk::ApplicationWindow::new(&application);
+            window.set_title("LanVox combined parent fixture");
+            window.set_default_size(160, 96);
+            window.show_all();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !window.is_mapped() || window.window().is_none() {
+                assert!(std::time::Instant::now() < deadline, "GTK map deadline");
+                gtk::glib::MainContext::default().iteration(false);
+                std::thread::yield_now();
+            }
+            let xid = window
+                .window()
+                .unwrap()
+                .downcast::<gdkx11::X11Window>()
+                .unwrap()
+                .xid();
+            assert_ne!(xid, 0);
+            let (sender, receiver) = sync_channel(2);
+            let dispatch: ParentDispatcher = Arc::new(move |command| {
+                sender
+                    .try_send(command)
+                    .map_err(|_| ParentError::Unavailable)
+            });
+            let lease = ParentLease::begin_dispatched(dispatch).unwrap();
+            let id = lease.id;
+            (
+                Self {
+                    _application: application,
+                    window,
+                    receiver,
+                    id,
+                    expected: format!("x11:{xid:x}"),
+                    releases: 0,
+                },
+                lease,
+            )
+        }
+
+        pub(crate) fn expected_parent(&self) -> &str {
+            &self.expected
+        }
+
+        pub(crate) fn registered(&self) -> bool {
+            assert!(gtk::is_initialized_main_thread());
+            OWNERS.with(|owners| owners.borrow().entries.contains_key(&self.id))
+        }
+
+        pub(crate) fn release_commands(&self) -> usize {
+            self.releases
+        }
+
+        pub(crate) fn pump(&mut self) {
+            assert!(gtk::is_initialized_main_thread());
+            // At most Acquire + Release for this exact operation; bounded even
+            // if GTK has recurring idle sources. No GTK reference enters a spawned task.
+            for _ in 0..2 {
+                match self.receiver.try_recv() {
+                    Ok(ParentCommand::Acquire { id, control }) => {
+                        assert_eq!(id, self.id);
+                        acquire_native_window(self.window.clone(), id, control);
+                    }
+                    Ok(ParentCommand::Release { id }) => {
+                        assert_eq!(id, self.id);
+                        self.releases += 1;
+                        release_native(id);
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            }
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..32 {
+                if !context.pending() {
+                    break;
+                }
+                context.iteration(false);
+            }
+        }
+
+        pub(crate) fn unmap(&self) {
+            assert!(gtk::is_initialized_main_thread());
+            assert!(self.registered());
+            self.window.hide(); // Actual lifecycle callback synchronously revokes.
+            assert!(!self.window.is_mapped());
+        }
+
+        pub(crate) fn finish(mut self) {
+            self.pump();
+            assert!(
+                !self.registered(),
+                "joined session must release original GTK registry entry"
+            );
+            self.window.close();
+            self.pump();
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "linux_portal_parent_tests.rs"]
 mod tests;

@@ -32,8 +32,10 @@ C7a 新增[保留原 owner 的失败转交与清理回执](LINUX-PORTAL-JOIN.md)
 
 原 C2 默认生命周期、C3 私有 Xvfb、凭据库十次独立验证与目标 OS compile/lint 均继续作为独立门槛。任何失败阻止打包。精确 `c904d87` 的凭据库十次各 2 项原生测试、C2/C3 各 **1 passed / 0 ignored** 均通过并完成归属清理。该提交的新 `.deb` 已只读核验，SHA256 为 `3c19e982612c80175bb5eef23ca4dcd838d80794264ef050c6d586a6441ffc16`，没有安装或启动。
 
-本轮新增的 C6 `PortalObservation` 提供只读状态与变更通知，见 [撤销观察接口](LINUX-PORTAL-SUPERVISION.md)。新增通知测试仍待包含本轮变更的精确 SHA CI，不能继承 C4 的成功结果。C5 [PipeWire 所有权诊断](LINUX-PIPEWIRE-QUALIFICATION.md) 同样单独验证，不构成生产采集或 FD 适配器批准。
+本轮新增的 C6 `PortalObservation` 提供只读状态与变更通知，见 [撤销观察接口](LINUX-PORTAL-SUPERVISION.md)。这些通知断言已在精确 `e87edf0` 的独立 Linux C4 门槛执行；同轮 Windows PTT 失败及后继结果见[实施台账](IMPLEMENTATION-PLAN.md)，不将 C4 历史成功继承给新切片。C5 [PipeWire 所有权诊断](LINUX-PIPEWIRE-QUALIFICATION.md) 同样单独验证，不构成生产采集或 FD 适配器批准。
+
+精确 `9f124a7` 的四 job、Linux 严格 lint、Tauri **144 passed / 0 failed / 5 ignored** 与精确包只读审核均通过。该版本 C4 enclosing test 显式 **1 passed / 0 failed / 0 ignored**，已扩为六组；新增 retained join 组验证失败转交保留原 owner、实际 FD EOF、阻塞真实 Close 时取消等待后回执仍保留，以及放行后真实 join，详见[清理回执](LINUX-PORTAL-JOIN.md)。内部组数不虚增原生测试通过数。
 
 ## 后续边界
 
-GTK 父窗口租约与 portal 会话尚未由 supervisor 绑定；Wayland export 未实现。PipeWire 单线程 owner、target/format 资格、SPA buffer 校验和回调内复制、resize epoch、raw ingress、编码/QUIC 与 UI 发送链路仍需继续实施。D01–D12、真实授权界面和长期性能均没有被本切片替代。
+[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已将原 GTK 父窗口租约、专用 connection 与 portal/remote 所有权纳入内部 supervisor；六条联合矩阵仍待新精确 SHA 原生执行，不能用旧 C3/C4 结果替代。Wayland export 未实现。PipeWire 单线程 owner、target/format 资格、SPA buffer 校验和回调内复制、resize epoch、raw ingress、编码/QUIC 与 UI 发送链路仍需继续实施。D01–D12、真实授权界面和长期性能均没有被本切片替代。
