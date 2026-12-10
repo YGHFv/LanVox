@@ -138,6 +138,7 @@ jobs:
           dbus-run-session -- xvfb-run -a \
             cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked -- --test-threads=1
       - name: Lint Tauri application strictly
+        id: linux_tauri_lint
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Test Linux vault against a private bus and owned keyring
         run: |
@@ -149,6 +150,9 @@ jobs:
             bash scripts/test-linux-vault.sh 2>&1 | tee ".packaging/linux-logs/vault-tests-${iteration}.log"
           done
       - name: Test Linux portal requests against an owned private bus
+        # Independent of vault runtime results, but require the actual Tauri
+        # build/lint. A failed vault gate still fails the job and blocks packaging.
+        if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
         run: |
           set -euo pipefail
           mkdir -p .packaging/linux-logs
