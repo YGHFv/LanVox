@@ -232,16 +232,63 @@ pub(super) struct ParentLease {
     control: Arc<Control>,
 }
 
-struct AcquisitionWait<'a> {
-    lease: &'a ParentLease,
+struct AcquisitionWait<'a, F: Fn()> {
+    control: &'a Control,
+    release: F,
     completed: bool,
 }
 
-impl Drop for AcquisitionWait<'_> {
+impl<F: Fn()> AcquisitionWait<'_, F> {
+    fn complete(
+        mut self,
+        result: Result<ParentIdentifier, ParentError>,
+    ) -> Result<ParentIdentifier, ParentError> {
+        if let Err(error) = result {
+            self.control.revoke(error);
+            (self.release)();
+        }
+        self.completed = true;
+        result
+    }
+}
+
+impl<F: Fn()> Drop for AcquisitionWait<'_, F> {
     fn drop(&mut self) {
         if !self.completed {
-            self.lease.revoke();
+            self.control.revoke(ParentError::Cancelled);
+            (self.release)();
         }
+    }
+}
+
+fn await_parent_owned<'a>(
+    control: &'a Control,
+    release: impl Fn() + 'a,
+    timeout: Duration,
+) -> impl Future<Output = Result<ParentIdentifier, ParentError>> + 'a {
+    // Construct before returning: even an unpolled future owns cancellation.
+    let wait = AcquisitionWait {
+        control,
+        release,
+        completed: false,
+    };
+    async move {
+        let mut changes = control.changed.subscribe();
+        let result = tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(parent) = control.parent()? {
+                    return Ok(parent);
+                }
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| ParentError::Unavailable)?;
+            }
+        })
+        .await
+        .unwrap_or(Err(ParentError::TimedOut));
+        // Consume the whole guard; field capture would drop it before polling.
+        wait.complete(result)
     }
 }
 
@@ -267,41 +314,13 @@ impl ParentLease {
     }
 
     pub fn await_parent(&self) -> impl Future<Output = Result<ParentIdentifier, ParentError>> + '_ {
-        // Construct before returning the future: dropping even an unpolled wait
-        // synchronously revokes the operation and retains owner cleanup.
-        let mut wait = AcquisitionWait {
-            lease: self,
-            completed: false,
-        };
-        async move {
-            let mut changes = self.control.changed.subscribe();
-            let result = tokio::time::timeout(MAIN_THREAD_TIMEOUT, async {
-                loop {
-                    if let Some(parent) = self.control.parent()? {
-                        return Ok(parent);
-                    }
-                    changes
-                        .changed()
-                        .await
-                        .map_err(|_| ParentError::Unavailable)?;
-                }
-            })
-            .await;
-            let result = match result {
-                Ok(result) => result,
-                Err(_) => {
-                    self.control.revoke(ParentError::TimedOut);
-                    self.dispatch_release();
-                    Err(ParentError::TimedOut)
-                }
-            };
-            if let Err(error) = result {
-                self.control.revoke(error);
+        await_parent_owned(
+            &self.control,
+            || {
                 self.dispatch_release();
-            }
-            wait.completed = true;
-            result
-        }
+            },
+            MAIN_THREAD_TIMEOUT,
+        )
     }
 
     pub fn is_current(&self, parent: &ParentIdentifier) -> bool {

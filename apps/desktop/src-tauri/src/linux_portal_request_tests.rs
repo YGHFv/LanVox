@@ -95,6 +95,120 @@ fn untrusted_dynamic_structures_and_session_paths_fail_without_tuple_panics() {
     );
 }
 
+#[test]
+fn raw_method_replies_require_original_envelope_before_body_interpretation() {
+    let client = ":1.42";
+    let owner = ":1.43";
+    let foreign = ":1.44";
+    let call = Message::method_call(DESKTOP, "CreateSession")
+        .sender(client)
+        .destination(owner)
+        .interface(SCREENCAST)
+        .build(&())
+        .unwrap();
+    let check = |reply: &Message| raw_reply_envelope(reply, &call, owner, client);
+    let returned = Message::method_return(&call.header())
+        .sender(owner)
+        .build(&())
+        .unwrap();
+    assert_eq!(check(&returned), Some(Ok(())));
+
+    for error in [
+        "org.freedesktop.DBus.Error.NotSupported",
+        "com.example.LanVoxFixture.Failed",
+    ] {
+        for sender in [owner, DBUS] {
+            // Even an unexpected Error body type must never be interpreted as
+            // a successful return or require decoding error text.
+            let reply = Message::error(&call.header(), error)
+                .sender(sender)
+                .build(&123u32)
+                .unwrap();
+            assert_eq!(check(&reply), Some(Err(PortalError::Unavailable)));
+        }
+    }
+    let dbus_return = Message::method_return(&call.header())
+        .sender(DBUS)
+        .build(&())
+        .unwrap();
+    assert_eq!(check(&dbus_return), None);
+    let missing_sender = Message::method_return(&call.header()).build(&()).unwrap();
+    assert_eq!(check(&missing_sender), None);
+    let wrong_destination = Message::method_return(&call.header())
+        .sender(owner)
+        .destination(foreign)
+        .build(&())
+        .unwrap();
+    assert_eq!(check(&wrong_destination), None);
+    let no_sender_call = Message::method_call(DESKTOP, "CreateSession")
+        .build(&())
+        .unwrap();
+    let missing_destination = Message::method_return(&no_sender_call.header())
+        .sender(owner)
+        .reply_serial(Some(call.primary_header().serial_num()))
+        .build(&())
+        .unwrap();
+    assert!(missing_destination.header().destination().is_none());
+    assert_eq!(check(&missing_destination), None);
+    assert_ne!(
+        no_sender_call.primary_header().serial_num(),
+        call.primary_header().serial_num()
+    );
+    for serial in [None, Some(no_sender_call.primary_header().serial_num())] {
+        let reply = Message::method_return(&call.header())
+            .sender(owner)
+            .reply_serial(serial)
+            .build(&())
+            .unwrap();
+        assert_eq!(check(&reply), None);
+    }
+    let signal = Message::signal(DESKTOP, REQUEST, "Response")
+        .sender(owner)
+        .destination(client)
+        .reply_serial(Some(call.primary_header().serial_num()))
+        .build(&())
+        .unwrap();
+    assert_eq!(check(&signal), None);
+
+    // A byte array has a four-byte length prefix. Exercise the inclusive body
+    // limit as well as one byte over it, including trusted routing Errors.
+    let at_limit = vec![0u8; MAX_BODY - 4];
+    let over_limit = vec![0u8; MAX_BODY - 3];
+    let reply = Message::method_return(&call.header())
+        .sender(owner)
+        .build(&at_limit)
+        .unwrap();
+    assert_eq!(reply.body().len(), MAX_BODY);
+    assert_eq!(check(&reply), Some(Ok(())));
+    for sender in [owner, DBUS, foreign] {
+        let reply = Message::error(&call.header(), "com.example.LanVoxFixture.Failed")
+            .sender(sender)
+            .build(&over_limit)
+            .unwrap();
+        assert_eq!(reply.body().len(), MAX_BODY + 1);
+        assert_eq!(
+            check(&reply),
+            if sender == foreign {
+                None
+            } else {
+                Some(Err(PortalError::Protocol))
+            }
+        );
+    }
+    for body in [&at_limit, &over_limit] {
+        let foreign_return = Message::method_return(&call.header())
+            .sender(foreign)
+            .build(body)
+            .unwrap();
+        assert_eq!(check(&foreign_return), None);
+    }
+    let oversized_return = Message::method_return(&call.header())
+        .sender(owner)
+        .build(&over_limit)
+        .unwrap();
+    assert_eq!(check(&oversized_return), Some(Err(PortalError::Protocol)));
+}
+
 fn private_fixture() -> String {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let uid = std::fs::metadata("/proc/self").unwrap().uid();
@@ -222,6 +336,7 @@ struct Behavior {
     closed_on_start: bool,
     no_reply_close: bool,
     hold_close: bool,
+    error: Option<(&'static str, &'static str)>,
 }
 impl Default for Behavior {
     fn default() -> Self {
@@ -233,6 +348,7 @@ impl Default for Behavior {
             closed_on_start: false,
             no_reply_close: false,
             hold_close: false,
+            error: None,
         }
     }
 }
@@ -244,6 +360,7 @@ struct Observed {
     release: watch::Sender<bool>,
     resources: Mutex<HashMap<String, String>>,
     request_paths: Mutex<Vec<String>>,
+    held_call: Mutex<Option<Message>>,
 }
 struct FakePortal {
     connection: Connection,
@@ -264,6 +381,7 @@ impl FakePortal {
             release: watch::channel(false).0,
             resources: Mutex::new(HashMap::new()),
             request_paths: Mutex::new(Vec::new()),
+            held_call: Mutex::new(None),
         });
         let state = observed.clone();
         let service = connection.clone();
@@ -417,15 +535,35 @@ async fn fake_call(
         .unwrap()
         .push(request.to_string());
     if behavior.hold == Some(member) {
+        *state.held_call.lock().unwrap() = Some(message.clone());
         state.entered.notify_one();
         let mut release = state.release.subscribe();
         release.wait_for(|ready| *ready).await.unwrap();
+    }
+    // A failed CreateSession has no session to disclose or clean up. Later
+    // stages can fail after the known session's request has been registered.
+    if let Some((_, error)) = behavior
+        .error
+        .filter(|(stage, _)| *stage == member && member == "CreateSession")
+    {
+        connection
+            .reply_error(&header, error, &"fixture failure")
+            .await
+            .unwrap();
+        return;
     }
     state
         .resources
         .lock()
         .unwrap()
         .insert(request.to_string(), session.to_string());
+    if let Some((_, error)) = behavior.error.filter(|(stage, _)| *stage == member) {
+        connection
+            .reply_error(&header, error, &"fixture failure")
+            .await
+            .unwrap();
+        return;
+    }
     let results = match member {
         "CreateSession" => HashMap::from([(
             "session_handle".into(),
@@ -499,6 +637,171 @@ async fn ready(operation: &OwnedScreenCast) {
     .expect("bounded fake portal result")
 }
 
+async fn method_error_boundaries(address: &str) {
+    for error in [
+        "org.freedesktop.DBus.Error.NotSupported",
+        "com.example.LanVoxFixture.Failed",
+    ] {
+        for stage in ["CreateSession", "SelectSources", "Start"] {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let fake = FakePortal::start(
+                    address,
+                    Behavior {
+                        error: Some((stage, error)),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let operation =
+                    OwnedScreenCast::start(connect(address).await, "x11:123".into()).unwrap();
+                loop {
+                    match operation.status() {
+                        PortalStatus::Pending => tokio::task::yield_now().await,
+                        PortalStatus::Ready(_) => panic!("genuine method Error granted Ready"),
+                        PortalStatus::Ended(error) => {
+                            assert_eq!(error, PortalError::Unavailable);
+                            break;
+                        }
+                    }
+                }
+                assert!(!operation.is_current());
+                let outcome = operation.stop_and_wait().await;
+                assert!(outcome.method_settled && outcome.client_disconnected);
+                assert_eq!(outcome.session_closed, stage != "CreateSession");
+                assert!(fake.observed.resources.lock().unwrap().is_empty());
+                assert_eq!(
+                    fake.observed.calls.load(Ordering::Relaxed),
+                    match stage {
+                        "CreateSession" => 1,
+                        "SelectSources" => 2,
+                        "Start" => 3,
+                        _ => unreachable!(),
+                    }
+                );
+                fake.close().await;
+            })
+            .await
+            .expect("bounded genuine method Error and cleanup");
+        }
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let fake = FakePortal::start(
+                address,
+                Behavior {
+                    hold: Some("Start"),
+                    error: Some(("Start", error)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let operation =
+                OwnedScreenCast::start(connect(address).await, "x11:123".into()).unwrap();
+            fake.observed.entered.notified().await;
+            operation.cancel();
+            let stopping = tokio::spawn(operation.stop_and_wait());
+            // Observe the provider receiving the first Close attempt while
+            // the original method is still held, before its object exists.
+            while fake.observed.request_closes.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!stopping.is_finished());
+            fake.observed.release.send_replace(true);
+            let outcome = stopping.await.unwrap();
+            assert!(
+                outcome.method_settled
+                    && outcome.request_closed
+                    && outcome.session_closed
+                    && outcome.client_disconnected
+            );
+            assert!(fake.observed.request_closes.load(Ordering::Relaxed) >= 2);
+            assert_eq!(fake.observed.session_closes.load(Ordering::Relaxed), 1);
+            assert!(fake.observed.resources.lock().unwrap().is_empty());
+            fake.close().await;
+        })
+        .await
+        .expect("bounded cancellation with a late genuine method Error");
+    }
+
+    for spoof_error in [true, false] {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let fake = FakePortal::start(
+                address,
+                Behavior {
+                    hold: Some("CreateSession"),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = connect(address).await;
+            let destination = client.unique_name().unwrap().to_string();
+            let operation = OwnedScreenCast::start(client.clone(), "x11:123".into()).unwrap();
+            fake.observed.entered.notified().await;
+            let call = fake.observed.held_call.lock().unwrap().clone().unwrap();
+            let serial = call.primary_header().serial_num();
+            assert_eq!(call.header().sender().unwrap().as_str(), destination);
+            assert_eq!(call.header().member().unwrap().as_str(), "CreateSession");
+            let foreign = connect(address).await;
+            let foreign_name = foreign.unique_name().unwrap().to_string();
+            let mut ingress = MessageStream::from(&client);
+            let expected_type = if spoof_error {
+                foreign
+                    .reply_error(
+                        &call.header(),
+                        "org.freedesktop.DBus.Error.NotSupported",
+                        &"foreign fixture failure",
+                    )
+                    .await
+                    .unwrap();
+                zbus::message::Type::Error
+            } else {
+                // Wrong result type would fail the owner if this same-serial
+                // foreign MethodReturn were accepted as the genuine reply.
+                foreign.reply(&call.header(), &123u32).await.unwrap();
+                zbus::message::Type::MethodReturn
+            };
+            loop {
+                let delivered = poll_fn(|cx| Pin::new(&mut ingress).poll_next(cx))
+                    .await
+                    .expect("client ingress stream ended")
+                    .unwrap();
+                let header = delivered.header();
+                if header.sender().map(|name| name.as_str()) != Some(foreign_name.as_str()) {
+                    continue;
+                }
+                assert_eq!(header.message_type(), expected_type);
+                assert_eq!(header.reply_serial(), Some(serial));
+                assert_eq!(
+                    header.destination().map(|name| name.as_str()),
+                    Some(destination.as_str())
+                );
+                break;
+            }
+            // This is a real client-ingress barrier, not an owner-processing
+            // acknowledgement. The eventual genuine Ready result below is the
+            // integration assertion that the spoof did not complete the call.
+            drop(ingress);
+            assert!(operation.is_current());
+            assert_eq!(operation.status(), PortalStatus::Pending);
+            fake.observed.release.send_replace(true);
+            ready(&operation).await;
+            assert!(operation.is_current());
+            let outcome = operation.stop_and_wait().await;
+            assert!(
+                outcome.method_settled
+                    && outcome.request_closed
+                    && outcome.session_closed
+                    && outcome.client_disconnected
+            );
+            assert_eq!(fake.observed.calls.load(Ordering::Relaxed), 3);
+            assert!(fake.observed.resources.lock().unwrap().is_empty());
+            foreign.close().await.unwrap();
+            fake.close().await;
+        })
+        .await
+        .expect("bounded foreign same-serial reply followed by genuine success");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires scripts/test-linux-portal-request.sh owned private bus"]
 async fn private_bus_owned_request_lifecycle() {
@@ -507,6 +810,8 @@ async fn private_bus_owned_request_lifecycle() {
     let absent = OwnedScreenCast::start(connect(&address).await, "x11:123".into()).unwrap();
     assert_eq!(ended(&absent).await, PortalError::Unavailable);
     assert!(absent.stop_and_wait().await.client_disconnected);
+
+    method_error_boundaries(&address).await;
 
     // Current-thread runtime: no owner task can run between start and cancel.
     let fake = FakePortal::start(&address, Behavior::default()).await;

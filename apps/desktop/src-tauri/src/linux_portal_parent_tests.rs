@@ -128,8 +128,155 @@ fn same_operation_cannot_be_reused_and_owner_table_is_bounded() {
     assert!(owners.insert(100, 1000, 100).is_ok());
 }
 
+#[test]
+fn unpolled_parent_wait_retains_cancellation_until_future_drop() {
+    let control = Control::new().unwrap();
+    let releases = std::cell::Cell::new(0);
+    let future = await_parent_owned(
+        &control,
+        || releases.set(releases.get() + 1),
+        MAIN_THREAD_TIMEOUT,
+    );
+    assert!(!control.revoked());
+    assert_eq!(releases.get(), 0);
+    drop(future);
+    assert_eq!(control.parent().err(), Some(ParentError::Cancelled));
+    assert_eq!(releases.get(), 1);
+    assert!(control.state.lock().unwrap().release.is_none());
+}
+
+#[tokio::test]
+async fn pending_parent_wait_drop_revokes_without_release_ack() {
+    use std::task::{Context, Poll, Waker};
+    let control = Control::new().unwrap();
+    let releases = std::cell::Cell::new(0);
+    let mut future = Box::pin(await_parent_owned(
+        &control,
+        || releases.set(releases.get() + 1),
+        MAIN_THREAD_TIMEOUT,
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
+    assert!(!control.revoked());
+    assert_eq!(releases.get(), 0);
+    drop(future);
+    assert_eq!(control.parent().err(), Some(ParentError::Cancelled));
+    assert_eq!(releases.get(), 1);
+    assert!(control.state.lock().unwrap().release.is_none());
+}
+
+#[tokio::test]
+async fn successful_parent_wait_keeps_original_parent_current() {
+    let control = Control::new().unwrap();
+    let parent = identifier(17);
+    assert!(control.install(parent.clone()));
+    let releases = std::cell::Cell::new(0);
+    let result = await_parent_owned(
+        &control,
+        || releases.set(releases.get() + 1),
+        MAIN_THREAD_TIMEOUT,
+    )
+    .await;
+    assert!(result == Ok(parent.clone()));
+    assert!(control.current(&parent));
+    assert_eq!(releases.get(), 0);
+    assert!(control.state.lock().unwrap().release.is_none());
+}
+
+#[tokio::test]
+async fn failed_parent_wait_preserves_first_reason_and_only_dispatches_release() {
+    for reason in [ParentError::TimedOut, ParentError::SurfaceInvalidated] {
+        let control = Control::new().unwrap();
+        if reason == ParentError::SurfaceInvalidated {
+            control.revoke(reason);
+        }
+        let releases = std::cell::Cell::new(0);
+        let result = await_parent_owned(
+            &control,
+            || releases.set(releases.get() + 1),
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(result.err(), Some(reason));
+        assert_eq!(releases.get(), 1);
+        control.revoke(ParentError::Cancelled);
+        assert_eq!(control.parent().err(), Some(reason));
+        assert!(control.state.lock().unwrap().release.is_none());
+    }
+}
+
+fn bounded_fixture_read(path: &std::path::Path, limit: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .expect("Cannot open fixture evidence")
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .expect("Cannot read fixture evidence");
+    assert!(bytes.len() <= limit, "Fixture evidence exceeds bound");
+    bytes
+}
+
+fn x11_listener_inode(raw: &str, path: &str) -> Result<u64, &'static str> {
+    if raw.len() > 1024 * 1024 {
+        return Err("Unix socket table exceeds byte bound");
+    }
+    let mut lines = raw.lines();
+    let header: Vec<_> = lines
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    if header
+        != [
+            "Num", "RefCount", "Protocol", "Flags", "Type", "St", "Inode", "Path",
+        ]
+    {
+        return Err("Unexpected Unix socket table header");
+    }
+    let mut found = None;
+    for (index, line) in lines.enumerate() {
+        if index >= 4096 {
+            return Err("Unix socket table exceeds entry bound");
+        }
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 8 || fields[7] != path {
+            continue;
+        }
+        let flags = u32::from_str_radix(fields[3], 16).map_err(|_| "Invalid socket flags")?;
+        // SO_ACCEPTCONN distinguishes the listener from accepted streams which
+        // can retain the same pathname. Never accept an abstract @pathname.
+        if flags & 0x0001_0000 == 0 || fields[4] != "0001" || fields[5] != "01" {
+            continue;
+        }
+        let inode = fields[6]
+            .parse::<u64>()
+            .map_err(|_| "Invalid socket inode")?;
+        if inode == 0 || found.replace(inode).is_some() {
+            return Err("Ambiguous Unix socket listener");
+        }
+    }
+    found.ok_or("Owned X11 listener missing")
+}
+
+#[test]
+fn x11_listener_requires_exact_path_listening_stream_and_unique_inode() {
+    let header = "Num RefCount Protocol Flags Type St Inode Path\n";
+    let path = "/tmp/.X11-unix/X31";
+    let unrelated = "0: 2 00000000 00010000 0001 01 80 /tmp/.X11-unix/X310\n";
+    let abstract_socket = "1: 2 00000000 00010000 0001 01 81 @/tmp/.X11-unix/X31\n";
+    let accepted = "2: 2 00000000 00000000 0001 03 82 /tmp/.X11-unix/X31\n";
+    let listener = "3: 2 00000000 00010000 0001 01 83 /tmp/.X11-unix/X31\n";
+    let raw = format!("{header}{unrelated}{abstract_socket}{accepted}{listener}");
+    assert_eq!(x11_listener_inode(&raw, path), Ok(83));
+    assert!(x11_listener_inode(&format!("{raw}{listener}"), path).is_err());
+    assert!(x11_listener_inode(&format!("{header}{accepted}{abstract_socket}"), path).is_err());
+    assert!(x11_listener_inode(&format!("{header}{}", unrelated.repeat(4097)), path).is_err());
+    assert!(x11_listener_inode(&"x".repeat(1024 * 1024 + 1), path).is_err());
+}
+
 fn assert_private_x11_fixture() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
     let uid = std::fs::metadata("/proc/self").unwrap().uid();
@@ -242,43 +389,62 @@ fn assert_private_x11_fixture() {
             .unwrap();
         assert!(pid > 1 && starttime > 0);
         let process = PathBuf::from(format!("/proc/{pid}"));
-        assert_eq!(std::fs::metadata(&process).unwrap().uid(), uid);
-        assert_eq!(
-            std::fs::read_link(process.join("exe"))
-                .unwrap()
-                .file_name()
-                .unwrap(),
-            executable
-        );
         let identity = || {
-            let stat = std::fs::read_to_string(process.join("stat")).unwrap();
+            assert_eq!(std::fs::metadata(&process).unwrap().uid(), uid);
+            assert_eq!(
+                std::fs::read_link(process.join("exe"))
+                    .unwrap()
+                    .file_name()
+                    .unwrap(),
+                executable
+            );
+            let stat = bounded_fixture_read(&process.join("stat"), 65536);
+            let stat = std::str::from_utf8(&stat).unwrap();
             let (head, fields) = stat.rsplit_once(") ").unwrap();
             assert!(head.starts_with(&format!("{pid} (")));
             assert_eq!(
                 fields.split_whitespace().nth(19).unwrap().parse::<u64>(),
                 Ok(starttime)
             );
+            let command = bounded_fixture_read(&process.join("cmdline"), 65536);
+            let actual: Vec<_> = command
+                .split(|byte| *byte == 0)
+                .filter(|field| !field.is_empty())
+                .skip(1)
+                .collect();
+            let expected: Vec<_> = arguments.iter().map(String::as_bytes).collect();
+            assert_eq!(actual, expected);
         };
         identity();
-        let command = std::fs::read(process.join("cmdline")).unwrap();
-        let actual: Vec<_> = command
-            .split(|byte| *byte == 0)
-            .filter(|field| !field.is_empty())
-            .skip(1)
-            .collect();
-        let expected: Vec<_> = arguments.iter().map(String::as_bytes).collect();
-        assert_eq!(actual, expected);
-        identity();
         if prefix == "XVFB" {
-            let lock = PathBuf::from(format!("/tmp/.X{number}-lock"));
-            let metadata = std::fs::symlink_metadata(&lock).unwrap();
-            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            // Xorg os/utils.c's -displayfd branch sets nolock=TRUE; readiness
+            // closes displayfd (os/connection.c). A .XN-lock assumption is wrong.
+            // Prove the exact filesystem listener belongs to the already checked
+            // owned Xvfb via kernel socket inode/fd evidence, without connecting.
+            let socket = PathBuf::from(format!("/tmp/.X11-unix/X{number}"));
+            assert_eq!(socket.canonicalize().unwrap(), socket);
+            let metadata = std::fs::symlink_metadata(&socket).unwrap();
+            assert!(metadata.file_type().is_socket());
             assert_eq!(metadata.uid(), uid);
-            assert_eq!(
-                std::fs::read_to_string(lock).unwrap().trim().parse::<u32>(),
-                Ok(pid)
-            );
+            let table = bounded_fixture_read(Path::new("/proc/net/unix"), 1024 * 1024);
+            let inode = x11_listener_inode(
+                std::str::from_utf8(&table).unwrap(),
+                socket.to_str().unwrap(),
+            )
+            .expect("Cannot prove private X11 listener");
+            let expected = PathBuf::from(format!("socket:[{inode}]"));
+            let mut owned = false;
+            for (index, entry) in std::fs::read_dir(process.join("fd")).unwrap().enumerate() {
+                assert!(index < 4096, "Owned Xvfb descriptor bound exceeded");
+                match std::fs::read_link(entry.unwrap().path()) {
+                    Ok(link) => owned |= link == expected,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => panic!("Cannot inspect owned Xvfb descriptor"),
+                }
+            }
+            assert!(owned, "X11 listener does not belong to owned Xvfb");
         }
+        identity();
     }
 }
 

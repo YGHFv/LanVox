@@ -608,3 +608,11 @@ Stage24B新增Linux专属Secret Service6/DH固定槽，沿用原生队列/来源
 8项生产状态纯回归和一个默认ignored真实GTK窗口生命周期门槛已加入。原生用例调用生产GTK acquisition seam，验证实际XID/原surface、冲突、取消、同步撤权、idle清理、unrealize、替代窗口及关闭；未覆盖真实Tauri wrapper循环/Drop或Wayland。`test-linux-portal-request.sh --parent-x11` 复用既有进程监督，新增自有displayfd Xvfb及完整守卫，WSL脚本语法和两个mode各8项守卫通过；没有在本机初始化GTK、连接用户display/bus或运行Rust原生门槛。
 
 C2另增加真实unique-owner替换回归：保留旧A连接，由B接管名，确认旧A撤权且清理仅到A，B仍可创建新操作。已明确记录zbus归约Error envelope后未完整校验原header的缺口；目前失败关闭，不授予Ready或伪报Close成功，raw envelope修复待后续。CI在格式通过后分别收集root、legacy、AEC、Tauri lint/test等独立结果，vault仍需Tauri test/lint通过，C2/C3需lint通过；没有continue-on-error，任一失败仍使job失败并阻止deb。上述新C3与回归结果等待后继精确SHA，不启用Linux屏幕发送，D01–D12和完整路线图仍未完成。
+
+## 2026-12-10 阶段24C3取消守卫与C2原始回复收口
+
+`8d19a5c5c09a1fdd611a4dad6d17ee784ae1d78a` 的 [CI 48504364997](https://github.com/YGHFv/LanVox/actions/runs/48504364997) Linux 根 core **150 passed**、legacy core **139 passed**，Tauri **121 passed / 4 ignored**；随后 Tauri strict lint 在父窗口 `await_parent` 的 `wait.completed` 捕获处失败。此处 future 只捕获布尔字段，会使具有 Drop 的取消守卫提前释放；不是通过放宽 lint 处理。vault 十次资格验证、C2/C3 私有原生门槛和 deb 均未执行。视频恢复用例本轮通过，只记录本轮事实，先前偶发恢复超时仍未唯一定位根因。
+
+后续修复将生产等待抽为真实 Control 与原 dispatcher 回调的 helper，由完成方法消费整个 guard，保留未 poll future 的取消语义；新增四条生产 helper 回归。本机抽取真实状态/等待/实际测试以缓存 Tokio 和 `rustc -D warnings` 验证 **12 passed**，不含 GTK；修正 Xvfb `-displayfd` 不创建锁文件的守卫，改以精确 listening socket inode 与自有 Xvfb fd 表核对，实际解析器纯回归 **1 passed**。完整 Linux lint 与 GTK 原生门槛仍待新 SHA。
+
+C2 四类方法改为发送前订阅原始回复，按 serial、目标 unique name、原 owner 校验，外来同序号 Error/Return 不完成原调用；可信 bus routing Error 失败关闭，应用层解释前检查 body 上限。保留连接方法超时在 send 完成后开始、原15秒外层界限、取消后 method task 与二次 Close。新增纯 envelope 矩阵和原生 genuine/迟到/外来回复回归，待真实 Linux 编译与私有 bus；独立 observer 只证明 client ingress，不冒称 owner 已处理。zbus reader 自身 Error 预解析仍不受应用上限控制。未连接系统 portal/PipeWire，未启用系统发送，D01–D12和性能目标仍待设备与测量证据。

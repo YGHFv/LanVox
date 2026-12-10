@@ -22,4 +22,10 @@ bash scripts/test-linux-portal-request.sh --parent-x11
 
 脚本复用 portal fixture 的进程监督与清理，不启动 portal 或 keyring。它创建独立 0700 HOME/XDG、无服务激活的私有 bus，以及 `-displayfd 1 -nolisten tcp` 的自有 Xvfb；原显示和用户 bus 不会被继承。测试先验证 marker、路径、UID、daemon PID/starttime、实际参数和显示编号，再初始化 GTK。精确 ignored 测试必须实际执行一项并通过，所有自有进程组及后代必须回收；失败或清理未确认保留日志与 fixture。
 
-当前源码和脚本已接入 Linux CI，**编译、纯测试、真实窗口生命周期结果均待后继精确 SHA 验证**。本机脚本两模式的隔离守卫各 8 项通过，仅证明监督守卫，不等于 GTK 或 portal 验收。没有 Wayland export、真实 portal 对话框父窗口、系统屏幕像素或长期性能证据。
+`-displayfd` 会禁用 X server 锁文件，不能用 `.XN-lock` 证明进程归属。后续守卫修正改为只读核对精确 `/tmp/.X11-unix/XN` 的 socket 类型与 UID、`/proc/net/unix` 的唯一 listening stream inode，以及该 inode 是否存在于自有 Xvfb 的 fd 表；前后重新核对 PID/starttime、exe 和完整参数，不连接 socket。读取和枚举均有限额，拒绝 abstract、同前缀路径和重复 listener。抽取实际解析器的本机纯回归 **1 passed**，不替代完整 Linux 守卫及真实 GTK 运行。
+
+`8d19a5c` 的 [CI 48504364997](https://github.com/YGHFv/LanVox/actions/runs/48504364997) 已通过 Linux 编译及 Tauri 普通测试 **121 passed / 4 ignored**，其中包含父窗口纯状态回归。随后严格 lint 发现 `await_parent` 的 async closure 只捕获守卫字段，守卫可能提前 Drop 并撤权；原生门槛因 lint 失败未运行。后续修复将真实等待逻辑抽为 `await_parent_owned`，以原 Control 和释放回调保留所有权，完成方法消费整个守卫，强制 future 持有其 Drop 所有权。四项新增测试覆盖未 poll 丢弃、Pending 后丢弃、成功保持租约、超时/原错误与无释放确认；原 Tauri 调用仍传原窗口 dispatcher 与 5 秒期限。
+
+本机抽取实际 Control、OwnerTable、guard、等待 helper 和实际纯测试，以缓存 Tokio 依赖经 `rustc -D warnings` 编译运行 **12 passed**；另有 socket 解析器 **1 passed**。该 probe 不含 GTK，也不替代完整 Linux/Tauri 编译或真实窗口生命周期。最初的最小 guard stub probe 仅用于定位语言捕获行为，最终验证已使用生产等待 helper。
+
+修复后的严格 lint 和真实窗口生命周期结果仍待后继精确 SHA。本机脚本两模式的隔离守卫各 8 项通过，仅证明监督守卫，不等于 GTK 或 portal 验收。没有 Wayland export、真实 portal 对话框父窗口、系统屏幕像素或长期性能证据。

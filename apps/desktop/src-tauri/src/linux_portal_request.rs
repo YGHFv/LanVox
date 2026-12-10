@@ -31,7 +31,7 @@ const METHOD_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTION_TIMEOUT: Duration = Duration::from_secs(300);
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 type Results = HashMap<String, OwnedVariant>;
-type MethodTask = JoinHandle<zbus::Result<Message>>;
+type MethodTask = JoinHandle<Result<Message, PortalError>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PortalError {
@@ -328,21 +328,20 @@ impl Owner {
         let reply = self
             .drive(
                 async move {
-                    connection
-                        .call_method(
-                            Some(DBUS),
-                            DBUS_PATH,
-                            Some(DBUS),
-                            "GetNameOwner",
-                            &(SERVICE,),
-                        )
-                        .await
+                    raw_call(
+                        &connection,
+                        DBUS,
+                        DBUS_PATH,
+                        DBUS,
+                        "GetNameOwner",
+                        &(SERVICE,),
+                    )
+                    .await
                 },
                 METHOD_TIMEOUT,
                 true,
             )
-            .await?
-            .map_err(|_| PortalError::Unavailable)?;
+            .await??;
         if reply.header().sender().map(|s| s.as_str()) != Some(DBUS)
             || reply.body().len() > MAX_BODY
         {
@@ -364,21 +363,20 @@ impl Owner {
         let reply = self
             .drive(
                 async move {
-                    connection
-                        .call_method(
-                            Some(owner),
-                            DESKTOP,
-                            Some("org.freedesktop.DBus.Properties"),
-                            "Get",
-                            &(SCREENCAST, name),
-                        )
-                        .await
+                    raw_call(
+                        &connection,
+                        &owner,
+                        DESKTOP,
+                        "org.freedesktop.DBus.Properties",
+                        "Get",
+                        &(SCREENCAST, name),
+                    )
+                    .await
                 },
                 METHOD_TIMEOUT,
                 true,
             )
-            .await?
-            .map_err(|_| PortalError::Unavailable)?;
+            .await??;
         self.check_reply(&reply)?;
         let value: OwnedVariant = reply
             .body()
@@ -420,16 +418,12 @@ impl Owner {
         let connection = self.connection.clone();
         let owner = self.unique_owner.clone().unwrap();
         self.method = Some(tokio::spawn(async move {
-            connection
-                .call_method(Some(owner), DESKTOP, Some(SCREENCAST), member, &body)
-                .await
+            raw_call(&connection, &owner, DESKTOP, SCREENCAST, member, &body).await
         }));
         let mut task = self.method.take().unwrap();
         let result = self.drive(&mut task, METHOD_TIMEOUT, true).await;
         let reply = match result {
-            Ok(reply) => reply
-                .map_err(|_| PortalError::Disconnected)?
-                .map_err(|_| PortalError::Unavailable)?,
+            Ok(reply) => reply.map_err(|_| PortalError::Disconnected)??,
             Err(error) => {
                 self.method = Some(task);
                 return Err(error);
@@ -622,9 +616,7 @@ impl Owner {
         match self
             .drive(
                 async move {
-                    connection
-                        .call_method(Some(owner), path, Some(interface), "Close", &())
-                        .await
+                    raw_call(&connection, &owner, path.as_str(), interface, "Close", &()).await
                 },
                 METHOD_TIMEOUT,
                 false,
@@ -685,6 +677,118 @@ impl Owner {
         }
         outcome
     }
+}
+
+/// Raw method exchange on the dedicated connection. The caller must drive this
+/// future with a deadline, and retain mutating exchanges through cancellation.
+/// No task or match-rule removal is detached when this future is dropped.
+async fn raw_call<B>(
+    connection: &Connection,
+    expected_sender: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    body: &B,
+) -> Result<Message, PortalError>
+where
+    B: serde::Serialize + zbus::DynamicType + Sync,
+{
+    let destination = connection.unique_name().ok_or(PortalError::Unavailable)?;
+    let call = Message::method_call(path, member)
+        .sender(destination)
+        .destination(expected_sender)
+        .interface(interface)
+        .build(body)
+        .map_err(|_| PortalError::Protocol)?;
+    // This synchronous subscription precedes send. It uses zbus's bounded
+    // unfiltered broadcast receiver, not AddMatch or pending_method_calls.
+    // A rule-free stream drops locally without enqueueing RemoveMatch tasks.
+    let mut replies = MessageStream::from(connection);
+    let send = connection.send(&call);
+    tokio::pin!(send);
+    let mut sent = false;
+    let mut reply = None;
+    let mut reply_deadline = None;
+    loop {
+        tokio::select! {
+            _ = connection.closed() => return Err(PortalError::Disconnected),
+            _ = async {
+                match reply_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => return Err(PortalError::Unavailable),
+            result = &mut send, if !sent => {
+                result.map_err(|_| PortalError::Unavailable)?;
+                sent = true;
+                if let Some(reply) = reply.take() {
+                    return reply;
+                }
+                // Match call_method: the configured timeout starts after send,
+                // so it cannot interrupt a partial write. Owner.drive still
+                // supplies the independent bound for sending and cleanup.
+                reply_deadline = connection.method_timeout()
+                    .map(|timeout| tokio::time::Instant::now() + timeout);
+            }
+            message = poll_fn(|cx| Pin::new(&mut replies).poll_next(cx)) => {
+                let message = message
+                    .ok_or(PortalError::Disconnected)?
+                    .map_err(|_| PortalError::Disconnected)?;
+                if let Some(result) = raw_reply_envelope(
+                    &message, &call, expected_sender, destination.as_str(),
+                ) {
+                    // Finish the in-flight send even if a reply arrived before
+                    // send completed; never cancel a writer upon an early reply.
+                    if sent {
+                        return result.map(|()| message);
+                    }
+                    if reply.is_none() {
+                        reply = Some(result.map(|()| message));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// None means unrelated or foreign: it must not settle the original call.
+/// Some validates the envelope only; callers decode a successful return body.
+fn raw_reply_envelope(
+    reply: &Message,
+    call: &Message,
+    expected_sender: &str,
+    destination: &str,
+) -> Option<Result<(), PortalError>> {
+    let header = reply.header();
+    let kind = header.message_type();
+    if !matches!(
+        kind,
+        zbus::message::Type::MethodReturn | zbus::message::Type::Error
+    ) || header.reply_serial() != Some(call.primary_header().serial_num())
+        || header.destination().map(|name| name.as_str()) != Some(destination)
+    {
+        return None;
+    }
+    let sender = header.sender().map(|name| name.as_str());
+    let original_sender = sender == Some(expected_sender);
+    let routing_error = kind == zbus::message::Type::Error && sender == Some(DBUS);
+    if !original_sender && !routing_error {
+        return None;
+    }
+    // Check before any application body interpretation, including Error. zbus
+    // itself converts Errors in its socket reader; its internal parsing is not
+    // controlled by this adapter. Do not call Error::from or read error text here.
+    if reply.body().len() > MAX_BODY {
+        return Some(Err(PortalError::Protocol));
+    }
+    if kind == zbus::message::Type::Error {
+        return Some(Err(if header.error_name().is_some() {
+            PortalError::Unavailable
+        } else {
+            PortalError::Protocol
+        }));
+    }
+    Some(Ok(()))
 }
 
 async fn next_message(stream: &mut Option<MessageStream>) -> Option<zbus::Result<Message>> {
