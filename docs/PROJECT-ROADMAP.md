@@ -4,13 +4,19 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）
+## 当前状态（2026-12-11）：54ca0c5 联合门槛失败，无新 Debian 包
 
-精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 已全部成功，精确 `.deb` 独立只读审核通过。C7a retained join/父窗口 dispatcher 已取得本 SHA 的 Linux 普通与原生门槛证据。[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成，六条联合 fixture 仍待包含此切片的新精确 SHA 编译与原生执行。精确计数、包哈希及历史失败统一见[实施台账](IMPLEMENTATION-PLAN.md)，不把旧 SHA 或静态检查当成本轮通过。
+精确 `54ca0c51c07161c84263d6cd9a0a1a929c37c805` 的 [CI 48614821613](https://github.com/YGHFv/LanVox/actions/runs/48614821613) 四 job 已结束：Windows、Android、Docker 成功，Linux 因新增 GTK/portal 联合原生门槛失败。Linux Tauri 普通测试 **150 passed / 0 failed / 6 ignored** 与严格 lint 通过；C2/C3/C4 独立原生门槛、十次 vault 和 C5 诊断均通过，C5 仍为 `production_approved:false`。
 
-`RemoteReady` 仅表示原父窗口/portal 租约下持有 FD，不是采集就绪。Linux 系统屏幕发送继续禁用；原生 PipeWire owner、真实帧与客户端发送连接、Wayland、D01–D12 和长期性能仍未完成。C5 为诊断，不授予生产 FD 所有权批准。
+联合门槛 **0 passed / 1 failed / 0 ignored**：GTK application 重复注册到 `/org/gtk/Application/anonymous`，对象已导出。runner **自有进程回收已确认（owned cleanup confirmed）**；回收成功不代表联合测试通过。Debian 构建/上传 **skipped**，无本 SHA 新包可审核。完整计数、日志与历史 `9f124a7` 成功、`e87edf0` 失败统一见[实施台账](IMPLEMENTATION-PLAN.md)。
 
-以下为历史精确 SHA 快照；其中“下一切片/待验证”仅表示当时状态。
+GTK fixture 最小修复已落盘，下一修复精确 SHA 的编译、lint、普通及原生门槛、跨平台 CI 与新 Debian 包仍待独立验证。Linux 系统屏幕发送继续禁用；原生 PipeWire、真实帧、Wayland、D01–D12 与长期性能未完成。
+
+## 历史 9f124a7（2026-12-11）：四平台及精确 Debian 审核成功
+
+精确 `9f124a722ef467aaaaa101036309c0182cecd4f3` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 成功，C7a retained join/父窗口 dispatcher 的普通与独立原生门槛通过，Tauri **144 passed / 0 failed / 5 ignored**。该 SHA `.deb` 只读审核通过，SHA256 **`70f7bb559937f7d79b40b004ad8caec3665f4452ca0595b50883cdd9830dcc3f`**，证据 `.packaging/validation/9f124a7/`，包 `.packaging/archives/20261211-stage24c7a-linux-9f124a7/`。未安装或启动。此历史成功不覆盖后继 `54ca0c5` 联合门槛失败或其缺失包。
+
+以下保留各精确 SHA 当时状态；“下一切片/待验证”仅表示当时，不覆盖顶部当前结果。
 
 ## 历史 e87edf0（2026-12-11）：Linux C5/C6 与包通过，Windows PTT 失败
 

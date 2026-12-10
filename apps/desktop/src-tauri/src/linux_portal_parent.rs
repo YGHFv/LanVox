@@ -655,7 +655,7 @@ pub(super) mod combined_fixture {
     }
 
     impl TestParentOwner {
-        pub(crate) fn begin() -> (Self, ParentLease) {
+        pub(crate) fn application() -> gtk::Application {
             // Validate owned bus, Xvfb, paths, env and process identities before
             // any GTK initialization or connection to native services.
             tests::assert_private_x11_fixture();
@@ -669,7 +669,23 @@ pub(super) mod combined_fixture {
             application
                 .register(None::<&gtk::gio::Cancellable>)
                 .unwrap();
-            let window = gtk::ApplicationWindow::new(&application);
+            assert!(application.is_registered());
+            application
+        }
+
+        pub(crate) fn begin(application: &gtk::Application) -> (Self, ParentLease) {
+            tests::assert_private_x11_fixture();
+            assert!(gtk::is_initialized_main_thread());
+            assert!(gtk::gdk::Display::default()
+                .unwrap()
+                .downcast::<gdkx11::X11Display>()
+                .is_ok());
+            assert!(application.is_registered());
+            assert!(
+                application.windows().is_empty(),
+                "previous case left a window"
+            );
+            let window = gtk::ApplicationWindow::new(application);
             window.set_title("LanVox combined parent fixture");
             window.set_default_size(160, 96);
             window.show_all();
@@ -696,7 +712,7 @@ pub(super) mod combined_fixture {
             let id = lease.id;
             (
                 Self {
-                    _application: application,
+                    _application: application.clone(),
                     window,
                     receiver,
                     id,
@@ -762,6 +778,10 @@ pub(super) mod combined_fixture {
             );
             self.window.close();
             self.pump();
+            assert!(
+                self._application.windows().is_empty(),
+                "case window was not closed"
+            );
         }
     }
 }

@@ -2,7 +2,7 @@
 
 当前状态：C5 CI-only 诊断已在精确 `e87edf0` 实际完成 C11 严格编译、四个独立原生案例与子进程回收；原“尚未编译或执行”的初始状态已被该证据替代。精确 `9f124a7` 的四 job 与 `.deb` 独立审核已通过，C5 四案例、实际加载库前后身份、三份源码哈希及子进程回收均重新核验；详情见[实施台账](IMPLEMENTATION-PLAN.md)。诊断始终 `production_approved:false`，不接入产品 UI、Rust FFI、真实 portal、daemon 或设备。
 
-[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已集成，但新 SHA 编译与六条联合原生矩阵尚未执行；它持有 portal FD，不创建 PipeWire stream。Linux 系统屏幕发送仍禁用。
+[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已在 `54ca0c5` 通过 Linux 编译和严格 lint，但联合原生测试因重复注册匿名 GTK Application 失败，修复后的新 SHA 仍待验证；同轮 C5 独立诊断通过。C7c 持有 portal FD，不创建 PipeWire stream。Linux 系统屏幕发送仍禁用。
 
 ## 目的与所有权边界
 

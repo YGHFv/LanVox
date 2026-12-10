@@ -2497,11 +2497,11 @@ fn combined_cleanup(
     remote_cleanup_complete(outcome, fake);
 }
 
-async fn combined_ready_stop(abandon_wait: bool) {
+async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
     use std::task::{Context, Waker};
-    let (mut parent, lease) = TestParentOwner::begin();
+    let (mut parent, lease) = TestParentOwner::begin(application);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2574,10 +2574,10 @@ async fn combined_ready_stop(abandon_wait: bool) {
     parent.finish();
 }
 
-async fn combined_unmap_pending_open() {
+async fn combined_unmap_pending_open(application: &gtk::Application) {
     use super::super::linux_portal_parent::{combined_fixture::TestParentOwner, ParentError};
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
-    let (mut parent, lease) = TestParentOwner::begin();
+    let (mut parent, lease) = TestParentOwner::begin(application);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2621,10 +2621,10 @@ async fn combined_unmap_pending_open() {
     parent.finish();
 }
 
-async fn combined_remote_closed() {
+async fn combined_remote_closed(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
-    let (mut parent, lease) = TestParentOwner::begin();
+    let (mut parent, lease) = TestParentOwner::begin(application);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2683,10 +2683,10 @@ async fn combined_remote_closed() {
     parent.finish();
 }
 
-async fn combined_unpolled_stop_drop() {
+async fn combined_unpolled_stop_drop(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason};
-    let (mut parent, lease) = TestParentOwner::begin();
+    let (mut parent, lease) = TestParentOwner::begin(application);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2736,10 +2736,10 @@ async fn combined_unpolled_stop_drop() {
     parent.finish();
 }
 
-async fn combined_owner_replacement() {
+async fn combined_owner_replacement(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
-    let (mut parent, lease) = TestParentOwner::begin();
+    let (mut parent, lease) = TestParentOwner::begin(application);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2828,14 +2828,27 @@ async fn combined_owner_replacement() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires owned private parent Xvfb/bus runner --parent-portal"]
 async fn private_x11_parent_portal_session_lifecycle() {
-    // Guard in TestParentOwner::begin runs before every GTK/native connection.
+    use crate::linux_portal_parent::combined_fixture::TestParentOwner;
+    use gtk::prelude::ApplicationExt;
+
+    // One registered application owns the sequential matrix; each case still
+    // creates and closes its own original window, lease and dispatcher.
+    // Both fixture entry points check isolation before touching GTK.
     tokio::time::timeout(Duration::from_secs(60), async {
-        combined_ready_stop(false).await;
-        combined_ready_stop(true).await;
-        combined_unmap_pending_open().await;
-        combined_remote_closed().await;
-        combined_unpolled_stop_drop().await;
-        combined_owner_replacement().await;
+        let application = TestParentOwner::application();
+        combined_ready_stop(&application, false).await;
+        eprintln!("combined case ready_stop: passed");
+        combined_ready_stop(&application, true).await;
+        eprintln!("combined case abandoned_wait: passed");
+        combined_unmap_pending_open(&application).await;
+        eprintln!("combined case unmap_pending_open: passed");
+        combined_remote_closed(&application).await;
+        eprintln!("combined case remote_closed: passed");
+        combined_unpolled_stop_drop(&application).await;
+        eprintln!("combined case unpolled_stop_drop: passed");
+        combined_owner_replacement(&application).await;
+        eprintln!("combined case owner_replacement: passed");
+        application.quit();
     })
     .await
     .expect("combined parent/portal matrix deadline");

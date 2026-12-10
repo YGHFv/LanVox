@@ -1,6 +1,6 @@
 # Linux 父窗口与 portal 联合会话
 
-Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor 和 owned remote FD 纳入一个内部 `OwnedPortalSession`。此源码切片已集成；本地静态审查和 runner 隔离守卫检查通过，Linux 类型检查和原生联合测试待新精确 SHA 的 CI 执行。没有新增产品命令、UI 或 Linux 系统屏幕发送，`RemoteReady` 只表示持有原 portal FD，不表示取得真实帧。
+Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor 和 owned remote FD 纳入一个内部 `OwnedPortalSession`。精确 `54ca0c5` 已通过 Linux 编译、严格 lint 与普通 Tauri 测试（150 passed / 6 ignored），但独立联合门槛失败，不能记为完成。没有新增产品命令、UI 或 Linux 系统屏幕发送，`RemoteReady` 只表示持有原 portal FD，不表示取得真实帧。
 
 ## 获取、撤销与终态
 
@@ -22,7 +22,11 @@ retained owner 顺序执行：关闭联合授权，释放 owned remote FD 并 aw
 
 首批矩阵检查真实原窗口 XID 被传入 Start、真实返回 socket 数量与 EOF、held Close 期间 parent registry 仍在、portal join 完成后才释放原 parent：正常 stop；实际 stop Pending 后丢弃并使用克隆回执；pending Open 时真实 GTK unmap；真实 Session.Closed 后仅等回执自动清理。Closed 分支在信号后不调用 status/cancel/stop，避免状态查询自身触发撤销掩盖监督缺陷。
 
-另外两条真实矩阵已写入测试：RemoteReady 后消费 stop 但从未 poll 即丢弃，以及 portal provider 替换。两者要求实际 join、parent release、socket EOF；替换路径以 GetNameOwner 确认新 owner，并验证新 provider 不收到原会话方法或 Close。六条矩阵均未执行，不能记录为通过。
+另外两条真实矩阵已写入测试：RemoteReady 后消费 stop 但从未 poll 即丢弃，以及 portal provider 替换。两者要求实际 join、parent release、socket EOF；替换路径以 GetNameOwner 确认新 owner，并验证新 provider 不收到原会话方法或 Close。
+
+精确 `54ca0c5` 的 [CI 48614821613](https://github.com/YGHFv/LanVox/actions/runs/48614821613) 实际执行联合 enclosing test，结果 **0 passed / 1 failed / 0 ignored**：重复注册匿名 GTK Application 时，`org.gtk.Application` 已导出在 `/org/gtk/Application/anonymous`，`TestParentOwner::begin` 因此失败。不能从该失败日志推断六个内部案例各自通过；runner 已确认自有子进程清理，并保留失败 fixture 日志。该轮 `.deb` 构建与上传均 skipped，没有新包可审核。
+
+修复将 Application 的注册生命周期提升到同一 current-thread 测试外层，六个案例顺序共享一次注册；每个案例继续使用独立原窗口、lease、dispatcher 和 registry entry。首次注册与每次窗口创建前均检查私有 fixture 身份，入口和关闭后检查 Application 窗口列表为空，最后才 quit 共享 Application。六个案例各自输出完成标记，仍只计一个 enclosing test。修复未延长超时或跳过矩阵；新精确 SHA 的联合原生执行结果待验。
 
 所有旧 vault/C2/C3/C4/C5 门槛保持独立；联合门槛失败阻止打包。当前格式、脚本参数/语法和 actionlint 通过不等于目标平台编译、Tauri 调度器或真实 portal/pixels 验收。Wayland、原生 PipeWire worker、raw buffer、编码/QUIC、客户端连接、D01–D12 和长期性能目标继续待办。
 主控实际执行了四种 runner 模式的隔离守卫 self-test，每种拒绝八个无效样本，并拒绝两种新增冲突模式；没有启动总线/Xvfb/Cargo。首次草稿为 CRLF 导致 Bash heredoc 语法失败，规范 LF 后实际检查通过。此失败和修正日志均本地保留。

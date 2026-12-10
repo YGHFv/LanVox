@@ -4,7 +4,21 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 2026-12-11 当前：9f124a7 四平台与包审核通过，C7c 已集成待新 SHA
+## 当前状态（2026-12-11）：54ca0c5 联合门槛失败，无新 Debian 包
+
+精确 `54ca0c51c07161c84263d6cd9a0a1a929c37c805` 的 [CI 48614821613](https://github.com/YGHFv/LanVox/actions/runs/48614821613) 四 job 已全部结束：Windows、Android 签名 APK/AAB、Docker 成功，Linux 失败，**不是全平台通过**。Windows 默认 core **149 passed / 0 failed**、legacy core **138 passed / 0 failed**，PTT 两模式明确通过，Tauri **118 passed / 0 failed / 6 ignored**；lint、前端、安装包与上传成功。
+
+Linux core **150 passed / 0 failed**、legacy core **139 passed / 0 failed**，PTT 两模式与 FEC 明确通过；根严格 lint、可选 echo、Tauri **150 passed / 0 failed / 6 ignored** 及 Tauri 严格 lint 通过。新增六项联合会话纯测试均明确通过，包含于 150 总数；默认 ignored 不算原生执行。十次独立 vault 每份两个显式 native 测试通过；C2/C3/C4 各 **1 passed / 0 failed / 0 ignored**，自有进程回收确认。C5 严格 C 编译及四案例重新通过，加载库前后身份与精确源码 hash 一致，四子进程回收；early/late 有界未见 EOF、success/halfclose 实际 EOF 的边界保持 `production_approved:false`。
+
+新增 `private_x11_parent_portal_session_lifecycle` 联合原生门槛为 **0 passed / 1 failed / 0 ignored**：`TestParentOwner::begin` 在 `linux_portal_parent.rs:671:18` 注册 GTK application 时返回 `org.gtk.Application` 对象已导出于 `/org/gtk/Application/anonymous`，栈进入 `combined_ready_stop`。日志不能区分 false/true 哪次调用，不声称六组联合矩阵已通过。runner 的 checked-fixture 失败日志标记与清理分支确认 **自有进程已回收（owned cleanup confirmed）**；最后通用失败信息源于测试非零退出，不能误写为回收未确认，也不能据回收成功写门槛通过。
+
+Debian 构建和上传均 **skipped**；最终 artifact 清单没有本 SHA Linux Debian 包，故无新包 hash 或包审核结果。完整收据、Linux/Windows 日志、十份 vault、C2/C3/C4、联合失败与 C5 证据位于 `.packaging/validation/54ca0c5/`，独立审计见该目录 `AUDIT.md`。历史 `9f124a7` 包仍只属于旧 SHA，不继承为本轮包。
+
+[C7c 联合会话](LINUX-PORTAL-SESSION.md) 源码已集成并取得上述普通测试结果，但原生资格未通过。GTK fixture 最小修复已落盘，下一修复精确 SHA 的编译、严格 lint、普通与全部原生门槛、跨平台 CI 和 Debian 审核仍待独立验证。
+
+`RemoteReady` 仅表示原父窗口/portal 租约下持有 FD，不是采集就绪。Linux 系统屏幕发送继续禁用；原生 PipeWire owner、真实帧与客户端发送连接、Wayland、D01–D12 和长期性能仍未完成。
+
+## 历史 9f124a7（2026-12-11）：四平台与包审核通过，C7c 当时待新 SHA
 
 精确 `9f124a722ef467aaaaa101036309c0182cecd4f3` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 四 job 均 completed/success：Windows、Linux、Android 签名 APK/AAB、Docker。Windows 默认 core **149 passed / 0 failed**、legacy core **138 passed / 0 failed / 0 ignored**，PTT 用例在两模式均明确 `ok`，后续 lint、Tauri、前端、安装包也成功。`e87edf0` 的 Windows **137 passed / 1 failed**、PTT **2 vs 1** 及后续步骤 skipped 必须保留为历史失败，本轮通过不改写旧收据。
 
