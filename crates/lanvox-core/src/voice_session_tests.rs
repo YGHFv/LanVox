@@ -1061,8 +1061,13 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     .unwrap();
     let _lost = encoder.encode(&frame, false).unwrap();
     let next = encoder.encode(&frame, false).unwrap();
-    a.send_video_packets_for_stream(&lease, packetizer.packetize(&next).unwrap())
-        .await;
+    let next_packets = packetizer.packetize(&next).unwrap();
+    let next_count = next_packets.len();
+    assert_eq!(
+        a.send_video_packets_for_stream(&lease, next_packets).await,
+        next_count,
+        "all deliberate reference-gap packets must enter the current stream queue"
+    );
     tokio::time::timeout(Duration::from_secs(3), async {
         while !a.take_video_keyframe_request().await {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1071,9 +1076,22 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     .await
     .expect("receiver requests H.264 recovery over authenticated QUIC");
     let recovered = encoder.encode(&frame, true).unwrap();
-    a.send_video_packets_for_stream(&lease, packetizer.packetize(&recovered).unwrap())
+    let recovery_packets = packetizer.packetize(&recovered).unwrap();
+    let recovery_count = recovery_packets.len();
+    let admitted = a
+        .send_video_packets_for_stream(&lease, recovery_packets)
         .await;
-    tokio::time::timeout(Duration::from_secs(3), async {
+    assert_eq!(
+        admitted,
+        recovery_count,
+        "recovery admission: frame={}, keyframe={}, current={}, A={:?}, B={:?}",
+        recovered.frame_id,
+        recovered.keyframe,
+        a.is_local_stream_current(&lease),
+        room_voice_fixture_messages(&a),
+        room_voice_fixture_messages(&b)
+    );
+    let recovery_result = tokio::time::timeout(Duration::from_secs(3), async {
         while !b
             .list_remote_video_peers()
             .await
@@ -1083,8 +1101,13 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("video recovers after a lost reference frame");
+    .await;
+    assert!(recovery_result.is_ok(),
+        "video recovers after a lost reference frame: frame={}, keyframe={}, admitted={admitted}/{recovery_count}, current={}, stats={:?}, A binds={}, B binds={}, A={:?}, B={:?}",
+        recovered.frame_id, recovered.keyframe, a.is_local_stream_current(&lease),
+        b.list_remote_video_peers().await, aa.media_binds.load(Ordering::Relaxed),
+        ba.media_binds.load(Ordering::Relaxed), room_voice_fixture_messages(&a),
+        room_voice_fixture_messages(&b));
     assert!(a.stop_local_stream(&lease));
     tokio::time::timeout(Duration::from_secs(3), async {
         while b.remote_video_preview("auto-alice").await.is_some() {
