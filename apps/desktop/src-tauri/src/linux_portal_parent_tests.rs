@@ -535,8 +535,15 @@ fn private_x11_parent_lifecycle() {
     let control = Control::new().unwrap();
     acquire_native_window(window.clone(), id, control.clone());
     let parent = control.parent().unwrap().unwrap();
+    let observer = ParentAuthorization::new(control.clone(), parent.clone()).unwrap();
+    let mut invalidation = Box::pin(observer.invalidated());
+    let mut poll_context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(invalidation.as_mut().poll(&mut poll_context).is_pending());
     window.hide();
     assert!(!control.current(&parent));
+    assert!(!observer.is_current());
+    assert!(invalidation.as_mut().poll(&mut poll_context).is_ready());
+    drop(invalidation);
     assert_eq!(
         control.parent().err(),
         Some(ParentError::SurfaceInvalidated)
@@ -549,6 +556,10 @@ fn private_x11_parent_lifecycle() {
     acquire_native_window(window.clone(), allocate(), conflict.clone());
     assert_eq!(conflict.parent().err(), Some(ParentError::Busy));
     drain_gtk_until(|| control.state.lock().unwrap().release.is_some());
+    // Observation retains only Control/permit, not the real GTK registry entry.
+    OWNERS.with(|owners| assert!(!owners.borrow().entries.contains_key(&id)));
+    assert!(!observer.is_current());
+    drop(observer);
     assert_eq!(Arc::strong_count(&control), 1);
 
     // Caller control can disappear after requesting retained cleanup; real GTK
@@ -610,4 +621,79 @@ fn private_x11_parent_lifecycle() {
     release_all_on_main_thread().unwrap();
     OWNERS.with(|owners| assert!(owners.borrow().entries.is_empty()));
     application.quit();
+}
+
+#[test]
+fn parent_observer_requires_exact_current_acquisition() {
+    let control = Control::new().unwrap();
+    let parent = identifier(90);
+    assert!(ParentAuthorization::new(control.clone(), parent.clone()).is_none());
+    assert!(control.install(parent.clone()));
+    assert!(ParentAuthorization::new(control.clone(), identifier(91)).is_none());
+    let mut wrong_surface = parent.clone();
+    wrong_surface.surface_generation += 1;
+    assert!(ParentAuthorization::new(control.clone(), wrong_surface).is_none());
+    let observer = ParentAuthorization::new(control.clone(), parent.clone()).unwrap();
+    let copy = observer.clone();
+    assert!(observer.is_current());
+    control.revoke(ParentError::SurfaceInvalidated);
+    assert!(!observer.is_current());
+    assert!(!copy.is_current());
+    assert!(ParentAuthorization::new(control, parent).is_none());
+}
+
+#[test]
+fn dropping_parent_observation_never_cancels_acquisition_or_dispatches_release() {
+    use std::task::{Context, Poll, Waker};
+    let control = Control::new().unwrap();
+    let parent = identifier(92);
+    assert!(control.install(parent.clone()));
+    let observer = ParentAuthorization::new(control.clone(), parent.clone()).unwrap();
+    drop(observer.invalidated()); // Never polled.
+    let mut future = Box::pin(observer.invalidated());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
+    drop(future);
+    drop(observer);
+    assert!(control.current(&parent));
+    let state = control.state.lock().unwrap();
+    assert!(!state.release_dispatched);
+    assert!(state.release.is_none());
+}
+
+#[test]
+fn parent_observation_wakes_on_real_revocation_and_handles_pre_poll_invalidation() {
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    for before_poll in [false, true] {
+        let control = Control::new().unwrap();
+        let parent = identifier(93);
+        assert!(control.install(parent.clone()));
+        let observer = ParentAuthorization::new(control.clone(), parent).unwrap();
+        let wake = Arc::new(Counter(AtomicUsize::new(0)));
+        let waker = Waker::from(wake.clone());
+        let mut context = Context::from_waker(&waker);
+        let mut future = Box::pin(observer.invalidated());
+        if !before_poll {
+            assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
+        }
+        control.revoke(ParentError::SurfaceInvalidated);
+        if !before_poll {
+            assert!(wake.0.load(Ordering::SeqCst) > 0);
+        }
+        assert!(matches!(
+            future.as_mut().poll(&mut context),
+            Poll::Ready(())
+        ));
+        assert!(!observer.is_current());
+        assert!(control.state.lock().unwrap().release.is_none());
+    }
 }

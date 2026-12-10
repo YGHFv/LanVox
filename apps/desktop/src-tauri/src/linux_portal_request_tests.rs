@@ -1552,6 +1552,7 @@ async fn remote_fd_wire_shape_index_and_message_ownership() {
 }
 
 async fn remote_success_and_unclaimed(address: &str) {
+    use std::task::{Context, Poll, Waker};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for action in 0..4 {
         let fake = FakePortal::start(
@@ -1564,17 +1565,42 @@ async fn remote_success_and_unclaimed(address: &str) {
         .await;
         let mut operation =
             OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        let mut observer = operation.observe();
         fake.observed.entered.notified().await;
         assert_eq!(operation.status(), PortalStatus::Pending);
         assert_eq!(fake.observed.calls.load(Ordering::Relaxed), 4);
+        let mut ready_change = Box::pin(observer.changed());
+        assert!(matches!(
+            ready_change
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
         fake.observed.release.send_replace(true);
         fake.observed.remote_sent.notified().await;
-        ready(&operation).await;
+        let ready_status = tokio::time::timeout(Duration::from_secs(3), ready_change)
+            .await
+            .expect("remote Ready notification");
+        assert!(matches!(ready_status, PortalStatus::Ready(_)));
+        assert!(matches!(observer.status(), PortalStatus::Ready(_)));
+        assert!(observer.is_current());
         assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+        // Ready's version has been consumed. A second registered wait must
+        // remain Pending until an actual terminal publication notifies it.
+        let mut ended_change = Box::pin(observer.changed());
+        assert!(matches!(
+            ended_change
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let mut ended_change = Some(ended_change);
         if action == 0 {
             let mut remote = operation
                 .try_into_remote()
                 .unwrap_or_else(|_| panic!("owned remote handoff"));
+            let transferred_observer = remote.observe();
+            assert!(transferred_observer.is_current());
             assert_eq!(remote.stream().node, 42);
             assert!(remote.is_current());
             assert!(matches!(remote.status(), PortalStatus::Ready(_)));
@@ -1595,6 +1621,7 @@ async fn remote_success_and_unclaimed(address: &str) {
             drop(socket);
             remote_cleanup_complete(remote.stop_and_wait().await, &fake);
             remote_eof(peer).await;
+            assert!(!transferred_observer.is_current());
         } else if action == 1 {
             let joined_owner = operation.task.take().unwrap();
             operation.cancel();
@@ -1606,6 +1633,12 @@ async fn remote_success_and_unclaimed(address: &str) {
             remote_peers_eof(&fake).await;
         } else if action == 2 {
             remote_closed(&fake, &operation).await;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), ended_change.take().unwrap())
+                    .await
+                    .expect("Closed must notify before explicit cancellation"),
+                PortalStatus::Ended(PortalError::SessionClosed)
+            );
             operation.cancel();
             assert_eq!(
                 operation.status(),
@@ -1616,6 +1649,12 @@ async fn remote_success_and_unclaimed(address: &str) {
         } else {
             let replacement = FakePortal::start(address, Behavior::default()).await;
             assert_eq!(ended(&operation).await, PortalError::OwnerChanged);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), ended_change.take().unwrap())
+                    .await
+                    .expect("owner replacement must notify before explicit cancellation"),
+                PortalStatus::Ended(PortalError::OwnerChanged)
+            );
             remote_cleanup_complete(operation.stop_and_wait().await, &fake);
             remote_peers_eof(&fake).await;
             assert_eq!(replacement.observed.calls.load(Ordering::Relaxed), 0);
@@ -1629,6 +1668,17 @@ async fn remote_success_and_unclaimed(address: &str) {
             );
             replacement.close().await;
         }
+        // This pre-transfer observer stays alive across socket EOF and joined
+        // cleanup: retaining observation must not retain an unclaimed FD.
+        if let Some(change) = ended_change.take() {
+            let final_status = tokio::time::timeout(Duration::from_secs(1), change)
+                .await
+                .expect("remote Ended notification");
+            assert!(matches!(final_status, PortalStatus::Ended(_)));
+        }
+        drop(ended_change);
+        assert!(!observer.is_current());
+        assert!(matches!(observer.status(), PortalStatus::Ended(_)));
         fake.close().await;
     }
 }
@@ -1851,6 +1901,7 @@ async fn remote_closed_before_publication(address: &str) {
     let session = owned_path(&client_name, "session", "lvx_publication").unwrap();
     let (cancel, receiver) = watch::channel(false);
     let shared = Arc::new(Mutex::new(Shared {
+        changed: watch::channel(()).0,
         status: PortalStatus::Pending,
         revoked: false,
         remote: None,
@@ -2081,4 +2132,60 @@ async fn private_bus_owned_remote_fd_lifecycle() {
         .await
         .expect("bounded remote FD lifecycle submatrix");
     }
+}
+
+#[test]
+fn portal_observer_drop_never_cancels_and_owner_drop_notifies_existing_observers() {
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let shared = Arc::new(Mutex::new(Shared {
+        changed: watch::channel(()).0,
+        status: PortalStatus::Pending,
+        revoked: false,
+        remote: None,
+    }));
+    let (cancel, _receiver) = watch::channel(false);
+    let operation = OwnedScreenCast {
+        id: 99,
+        acquisition: Acquisition::Remote,
+        shared: shared.clone(),
+        cancel,
+        task: None, // No actor is needed to exercise actual synchronous Drop.
+    };
+    let mut observer = operation.observe();
+    let retained = observer.clone();
+    drop(observer.changed());
+    let mut change = Box::pin(observer.changed());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(change.as_mut().poll(&mut context), Poll::Pending));
+    drop(change);
+    drop(observer);
+    assert!(operation.is_current());
+    assert_eq!(operation.status(), PortalStatus::Pending);
+    assert!(!*operation.cancel.borrow());
+    let mut existing = retained.clone();
+    let wakes = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut change = Box::pin(existing.changed());
+    assert!(matches!(change.as_mut().poll(&mut context), Poll::Pending));
+    drop(operation);
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(!retained.is_current());
+    assert_eq!(
+        retained.status(),
+        PortalStatus::Ended(PortalError::Cancelled)
+    );
+    assert!(matches!(
+        change.as_mut().poll(&mut context),
+        Poll::Ready(PortalStatus::Ended(PortalError::Cancelled))
+    ));
 }

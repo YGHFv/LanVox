@@ -1,6 +1,6 @@
 # Linux portal remote FD 边界（Stage24C4 前置切片）
 
-生产、测试、runner 与 CI 已集成，Linux 编译、严格 lint 和原生门槛待本切片的精确 SHA CI 执行。`OpenPipeWireRemote` 用原专用 connection、原 unique owner 和同一 session 获取一个 owned FD；该 FD 尚未连接到 PipeWire，不能说明已经拿到像素或支持系统屏幕发送。
+C4 已在精确提交 `c904d87` 的 [CI48600005177](https://github.com/YGHFv/LanVox/actions/runs/48600005177) 完成 Linux 编译、严格 lint 和原生门槛，四个 job 全部成功。`OpenPipeWireRemote` 用原专用 connection、原 unique owner 和同一 session 获取一个 owned FD；该 FD 尚未连接到 PipeWire，不能说明已经拿到像素或支持系统屏幕发送。
 
 ## 取得与转交
 
@@ -18,7 +18,7 @@
 
 ## 验证范围
 
-已加入普通纯解析回归和独立 ignored `private_bus_owned_remote_fd_lifecycle`，以及 `scripts/test-linux-portal-request.sh --remote-fd` 对应 runner/CI 门槛；尚未完成 Linux 编译或执行 C4 测试。该模式沿用 C2 的自有 0700 HOME/XDG、无 activation 私有 bus、进程归属与回收门槛。测试只传递 fixture 自有 Unix socketpair，不连接用户 portal 或 PipeWire；用实际字节交换和有界 EOF 检查所有权，不用 fd 整数或 shutdown 代替释放证据。
+已加入普通纯解析回归和独立 ignored `private_bus_owned_remote_fd_lifecycle`，以及 `scripts/test-linux-portal-request.sh --remote-fd` 对应 runner/CI 门槛；上述精确提交的原生用例实际执行 **1 passed / 0 ignored**，自有进程回收通过。该模式沿用 C2 的自有 0700 HOME/XDG、无 activation 私有 bus、进程归属与回收门槛。测试只传递 fixture 自有 Unix socketpair，不连接用户 portal 或 PipeWire；用实际字节交换和有界 EOF 检查所有权，不用 fd 整数或 shutdown 代替释放证据。
 
 纯解析测试覆盖合法 `h`、不同签名、错误 index、尾随正文，以及精确 `h` 携带零个或两个 ancillary FD。安全 `Message::from_parts` 使用标准库 `OwnedFd` 向量；两个 FD 的样本先通过 body 校验，再由适配器的单 FD 限制拒绝。缺失传入 FD 则单独标为依赖库拒绝，不能声称此样本到达适配器或穿过私有 bus。
 
@@ -26,9 +26,11 @@
 
 精确 Closed 用例先调用真实 `Owner::open_remote` 完成普通方法回复、信封检查和 FD 解析，再在测试调用栈上暂不驱动 owner。Closed 发送前，同一 connection 的同一 match rule 注册了两个 receiver；锁定 zbus 实现使它们共享广播队列。第二 receiver 收到 Closed 只证明该事件也在 owner 队列内，此时明确断言仍 Pending 且未处理 session_closed。随后调用生产路径实际使用的同步 `publish_ready`，要求其 drain 处理 Closed、返回 SessionClosed、保留 Ended 原因且资源槽为空，并在连接关闭前看到 FD peer EOF。没有生产测试暂停钩子，也没有把一般 ingress 收包当作 owner 已处理。
 
-上述边界用例提供已知 session，单独驱动真实 Open 和发布函数；它不在该用例中重跑完整 Create/Select/Start/cleanup，也不证明所有线程交错或远端 Close 确认。完整 `start_remote` 生命周期由其它组分别覆盖。源码审查已纠正 `from_parts` 与 `zbus::OwnedFd` 同名类型误判；本机两工作区格式、actionlint、脚本语法和三种模式各八项隔离守卫通过，互斥模式拒绝通过；这些检查未启动 bus、Cargo 原生测试或 PipeWire，仍没有 C4 的 Linux 类型检查、严格 lint 或运行成功结果。
+上述边界用例提供已知 session，单独驱动真实 Open 和发布函数；它不在该用例中重跑完整 Create/Select/Start/cleanup，也不证明所有线程交错或远端 Close 确认。完整 `start_remote` 生命周期由其它组分别覆盖。源码审查已纠正 `from_parts` 与 `zbus::OwnedFd` 同名类型误判；本机两工作区格式、actionlint、脚本语法和三种模式各八项隔离守卫通过，互斥模式拒绝通过；这些本机检查未启动 bus、Cargo 原生测试或 PipeWire。后续精确 `c904d87` Linux CI 已通过 Tauri **128 passed / 5 ignored**、严格 lint，以及独立显式执行的 C4 原生门槛；普通 suite 的 ignored 不计作原生通过。
 
-原 C2 默认生命周期、C3 私有 Xvfb、凭据库十次独立验证与目标 OS compile/lint 均继续作为独立门槛。任何失败阻止打包；详细成功结果必须在执行后按精确 SHA 补录，当前没有 C4 原生通过结果。
+原 C2 默认生命周期、C3 私有 Xvfb、凭据库十次独立验证与目标 OS compile/lint 均继续作为独立门槛。任何失败阻止打包。精确 `c904d87` 的凭据库十次各 2 项原生测试、C2/C3 各 **1 passed / 0 ignored** 均通过并完成归属清理。该提交的新 `.deb` 已只读核验，SHA256 为 `3c19e982612c80175bb5eef23ca4dcd838d80794264ef050c6d586a6441ffc16`，没有安装或启动。
+
+本轮新增的 C6 `PortalObservation` 提供只读状态与变更通知，见 [撤销观察接口](LINUX-PORTAL-SUPERVISION.md)。新增通知测试仍待包含本轮变更的精确 SHA CI，不能继承 C4 的成功结果。C5 [PipeWire 所有权诊断](LINUX-PIPEWIRE-QUALIFICATION.md) 同样单独验证，不构成生产采集或 FD 适配器批准。
 
 ## 后续边界
 

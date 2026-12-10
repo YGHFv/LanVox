@@ -232,6 +232,36 @@ pub(super) struct ParentLease {
     control: Arc<Control>,
 }
 
+/// Observation capability for one exact acquisition. It cannot release GTK
+/// resources or extend the validity of a revoked parent. Retains the bounded
+/// operation permit until all observers are dropped, but no native GTK objects.
+#[derive(Clone)]
+pub(super) struct ParentAuthorization {
+    control: Arc<Control>,
+    parent: ParentIdentifier,
+}
+
+impl ParentAuthorization {
+    fn new(control: Arc<Control>, parent: ParentIdentifier) -> Option<Self> {
+        control.current(&parent).then_some(Self { control, parent })
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.control.current(&self.parent)
+    }
+
+    /// Observation only: dropping this future or capability does not revoke
+    /// the owning ParentLease. Subscribe before checking authoritative state.
+    pub async fn invalidated(&self) {
+        let mut changes = self.control.changed.subscribe();
+        while self.is_current() {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 struct AcquisitionWait<'a, F: Fn()> {
     control: &'a Control,
     release: F,
@@ -325,6 +355,13 @@ impl ParentLease {
 
     pub fn is_current(&self, parent: &ParentIdentifier) -> bool {
         parent.operation == self.id && self.control.current(parent)
+    }
+
+    pub fn authorization(&self, parent: &ParentIdentifier) -> Option<ParentAuthorization> {
+        if parent.operation != self.id {
+            return None;
+        }
+        ParentAuthorization::new(self.control.clone(), parent.clone())
     }
 
     pub fn revoke(&self) {

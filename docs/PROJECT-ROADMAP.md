@@ -4,13 +4,21 @@
 
 ## 当前交付判断
 
-精确 `6866ebf82984f30cca9e1ec66f0fde0c0688ebfe` 的 [CI 48595248730](https://github.com/YGHFv/LanVox/actions/runs/48595248730) 已四 job 全结束且全部成功：Windows、Android 签名 APK/AAB、Docker、Linux。Linux 根工作区测试通过，FEC 回归明确 `ok`，core **150 passed / 0 failed / 0 ignored**；根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 与严格 lint 均通过。十次独立 vault runner 各创建新 fixture，十份日志每份无服务与私有 keyring 两项 native 测试均显式通过；C2 私有 bus 与 C3 私有 Xvfb 各 **1 passed / 0 failed / 0 ignored**，runner 均确认自有进程回收。普通测试中的 ignored 项不计为原生门槛通过。
+精确 `c904d87dd4dd8e74937443d86804ce4fe5540b7d` 的 [CI 48600005177](https://github.com/YGHFv/LanVox/actions/runs/48600005177) 已四 job 全结束且全部成功：Windows、Android 签名 APK/AAB、Docker、Linux。Linux 根工作区通过（core **150 passed / 0 failed**），根严格 lint、legacy（core **139 passed**）、可选 echo 通过；Tauri **128 passed / 5 ignored** 与严格 lint 通过，新增纯测试 `remote_fd_wire_shape_index_and_message_ownership` 明确 `ok`。十次独立 vault runner 各自新建 fixture，每份日志均有两个显式 native 测试通过；C2、C3 与新增 C4 `private_bus_owned_remote_fd_lifecycle` 各 **1 passed / 0 failed / 0 ignored**，runner 均确认自有进程回收。默认 ignored 项不计为原生执行；C4 单项测试内的矩阵不另虚增通过项数。
 
-同 SHA 的 `.deb` 已独立下载并只读检查：`lan-vox` 版本 `0.1.3`、`amd64`，可执行 ELF x64、desktop 入口与三个图标齐全，依赖 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0` 与包元数据一致，CI `ldd` 无缺失库。包 SHA256 为 `f4593ead1824bb0734a2fd0bc764584eda821c043faf4df6dcdc0417c74171b2`，与 artifact `SHA256SUMS` 一致；source-head 与本提交一致。最终 receipt、完整日志、逐份 gate 日志和检查证据保存在本地 `.packaging/validation/6866ebf/`，包保存在 `.packaging/archives/20261211-stage24-linux-6866ebf/`；未安装或启动。以上结果仅属于该 SHA，不证明后续改动已验证。
+本轮精确 SHA 的 `.deb` 已下载并只读检查：`lan-vox` 版本 `0.1.3`、`amd64`，ELF x64 可执行文件、desktop 入口与三个图标齐全，依赖 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0` 与元数据一致，CI `ldd` 无缺失库。包 SHA256 为 `3c19e982612c80175bb5eef23ca4dcd838d80794264ef050c6d586a6441ffc16`，与 `SHA256SUMS` 一致；source-head 为本提交，source-status 为空。最终 receipt、完整 Linux 日志、逐份 gate 与包检查保存在 `.packaging/validation/c904d87/`，包在 `.packaging/archives/20261211-stage24c4-linux-c904d87/`，未安装或启动。
 
-[C4 OpenPipeWireRemote 所有权合同](LINUX-PORTAL-REMOTE.md) 的生产源码、测试、runner/CI 与文档已集成，包含显式 remote 模式、单槽 owned FD 与完整租约转交、取消后迟到回复释放，以及真实 Open 后排队 Closed 的同步发布门槛；没有连接 PipeWire 或取得像素。包含 C4 的下一精确 SHA 的 Linux 编译、普通测试、严格 lint 和显式 `--remote-fd` 原生门槛仍待执行，同时必须独立重跑 vault 十次、C2/C3 与打包门槛。`6866ebf` 不包含本次 C4 集成，其通过结果不能继承给 C4。Linux 系统发送继续禁用，Wayland、PipeWire、D01–D12 与长期性能目标仍未完成。
+[C4 owned remote FD](LINUX-PORTAL-REMOTE.md) 已取得本 SHA 的 Linux 编译、严格 lint、纯解析与显式私有 bus 生命周期证据，覆盖本切片 FD 所有权合同。它未连接原生 PipeWire、未取得像素、未完成 GTK 父窗口监督集成或 native capture thread join。Linux 系统发送继续禁用，Wayland、D01–D12 与长期性能目标仍未完成。
 
-上一轮完整核验（历史记录）：`167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 四 job 均结束，Windows/Android/Docker 成功，Linux 失败。根 core **149 passed / 1 failed**，失败为 FEC 用例的 no-FEC peer PLC 断言；审查发现它只等待另一 peer 的恢复事件，存在同步缺口；测试同步修正已通过本机定向十次、核心库全量 149 项及严格 Clippy/fmt，该轮结束时新 SHA Linux 仍待验证，不认定生产 FEC 有缺陷；后续已确认步骤见上方 `6866ebf` 快照。根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 及严格 lint、十次独立 vault、C2 私有 bus 和 C3 自有 Xvfb 均通过；后两项各 **1 passed / 0 ignored** 且进程回收确认。根失败仍阻止 `.deb`，没有该 SHA 新包。目前 C4 owned OpenPipeWireRemote 源码、测试、runner/CI 已集成，下一精确 SHA Linux 门槛待执行；Linux 系统发送继续禁用，PipeWire、Wayland、D01–D12 与长期性能目标均未完成。
+下一切片 [C5 PipeWire CI 诊断](LINUX-PIPEWIRE-QUALIFICATION.md) 和 [C6 只读租约观察](LINUX-PORTAL-SUPERVISION.md) 诊断/源码、测试与文档已集成；C5 仅为 CI 诊断，C6 仅为只读 observer，不能宣称原生采集或完整 supervisor 已实现。未来包含这些变更的精确 SHA 编译、严格 lint、相应测试与原生门槛仍待验证，不能继承 `c904d87` 的结果。
+
+历史基线（不含 C4）：精确 `6866ebf82984f30cca9e1ec66f0fde0c0688ebfe` 的 [CI 48595248730](https://github.com/YGHFv/LanVox/actions/runs/48595248730) 已四 job 全结束且全部成功：Windows、Android 签名 APK/AAB、Docker、Linux。Linux 根工作区测试通过，FEC 回归明确 `ok`，core **150 passed / 0 failed / 0 ignored**；根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 与严格 lint 均通过。十次独立 vault runner 各创建新 fixture，十份日志每份无服务与私有 keyring 两项 native 测试均显式通过；C2 私有 bus 与 C3 私有 Xvfb 各 **1 passed / 0 failed / 0 ignored**，runner 均确认自有进程回收。普通测试中的 ignored 项不计为原生门槛通过。
+
+该历史 SHA 的 `.deb` 已独立下载并只读检查：`lan-vox` 版本 `0.1.3`、`amd64`，可执行 ELF x64、desktop 入口与三个图标齐全，依赖 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0` 与包元数据一致，CI `ldd` 无缺失库。包 SHA256 为 `f4593ead1824bb0734a2fd0bc764584eda821c043faf4df6dcdc0417c74171b2`，与 artifact `SHA256SUMS` 一致；source-head 与本提交一致。最终 receipt、完整日志、逐份 gate 日志和检查证据保存在本地 `.packaging/validation/6866ebf/`，包保存在 `.packaging/archives/20261211-stage24-linux-6866ebf/`；未安装或启动。这些历史结果与包哈希仅属于 `6866ebf`，不作为本轮 C4 的证据。
+
+C4 当前验证结论及下一 C5/C6 的边界见顶部精确 SHA 记录；历史基线不替代新切片门槛。
+
+上一轮完整核验（历史记录）：`167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 四 job 均结束，Windows/Android/Docker 成功，Linux 失败。根 core **149 passed / 1 failed**，失败为 FEC 用例的 no-FEC peer PLC 断言；审查发现它只等待另一 peer 的恢复事件，存在同步缺口；测试同步修正已通过本机定向十次、核心库全量 149 项及严格 Clippy/fmt，该轮结束时新 SHA Linux 仍待验证，不认定生产 FEC 有缺陷；后续结果见上方精确 SHA 记录。根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 及严格 lint、十次独立 vault、C2 私有 bus 和 C3 自有 Xvfb 均通过；后两项各 **1 passed / 0 ignored** 且进程回收确认。根失败仍阻止 `.deb`，没有该 SHA 新包。后续 C4 owned OpenPipeWireRemote 已在 `c904d87` 通过 Linux 编译/lint/纯测试与原生门槛；Linux 系统发送继续禁用，PipeWire、Wayland、D01–D12 与长期性能目标均未完成。
 
 此前 `8138928` / CI48507818182 的 Windows/Android/Docker、Linux Tauri/strict lint、十次凭据资格与 C3 成功；C2 因私有 bus 拒收 unsolicited reply 失败并阻止打包。该历史失败保留，fixture 策略修复的原生成功仅归于上述 `167f13d`，不回填旧 SHA。下文历史待验证状态以最新精确 SHA 记录为准。
 
@@ -30,7 +38,7 @@
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `6866ebf`四job、十次vault、C2/C3与新deb独立核验通过；[C4 owned FD](LINUX-PORTAL-REMOTE.md)源码/测试/runner/CI已集成，需下一精确SHA的Linux编译/lint/原生验证；Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
+| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `c904d87`四job、十次vault、C2/C3/C4与新deb独立核验通过；C5 CI诊断/C6只读observer已集成，新SHA门槛待验证；Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 
@@ -73,7 +81,7 @@ Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，14项布�
 
 ### 单元B：Linux24B/24C完成用户路径
 
-当前下一切片为 [C4 owned remote FD](LINUX-PORTAL-REMOTE.md)：`6866ebf` 全部 job 与新 `.deb` 独立核验已通过，C4 源码/测试/runner/CI 已集成；下一精确 SHA 的 Linux 编译/lint 尚待验证，必须实际执行 FD 纯解析与私有 bus 生命周期/EOF/排队 Closed 门槛。取得 FD 不代表 PipeWire 连接、线程 join 或系统屏幕发送完成。
+当前下一切片为 [C5 CI 诊断](LINUX-PIPEWIRE-QUALIFICATION.md) 与 [C6 只读观察](LINUX-PORTAL-SUPERVISION.md)，诊断/源码、测试与文档已集成，未来精确 SHA 门槛待验证。C4 已在 `c904d87` 通过 owned FD 门槛；取得 FD 不代表 PipeWire 连接、线程 join 或系统屏幕发送完成。
 
 先凭据槽，再portal捕获，避免一次加入两套D-Bus生命周期。portal Session必须由原始操作保留到实际关闭；PipeWire借用buffer在回调内校验并复制，绝不把借用指针送到编码线程。复用已有core绑定、发送fence与codec，抽取通用RGBA入口需单独回归Android，不能直接改名复用Android专用模块。
 

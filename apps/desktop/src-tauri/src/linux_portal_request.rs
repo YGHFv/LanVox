@@ -83,6 +83,7 @@ struct RemoteResource {
 }
 
 struct Shared {
+    changed: watch::Sender<()>,
     status: PortalStatus,
     revoked: bool,
     remote: Option<RemoteResource>,
@@ -129,6 +130,7 @@ impl OwnedScreenCast {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| PortalError::Unavailable)?;
         let shared = Arc::new(Mutex::new(Shared {
+            changed: watch::channel(()).0,
             status: PortalStatus::Pending,
             revoked: false,
             remote: None,
@@ -152,6 +154,10 @@ impl OwnedScreenCast {
         })
     }
 
+    pub fn observe(&self) -> PortalObservation {
+        PortalObservation::new(self.shared.clone())
+    }
+
     pub fn status(&self) -> PortalStatus {
         self.shared.lock().unwrap().status.clone()
     }
@@ -167,6 +173,7 @@ impl OwnedScreenCast {
             state.revoked = true;
             state.status = PortalStatus::Ended(PortalError::Cancelled);
         }
+        state.changed.send_replace(());
         self.cancel.send_replace(true);
     }
 
@@ -211,6 +218,39 @@ impl Drop for OwnedScreenCast {
     }
 }
 
+/// State observation without cancellation or descriptor access. Subscribe first,
+/// then inspect status; changes can coalesce and do not extend authorization.
+#[derive(Clone)]
+pub(super) struct PortalObservation {
+    shared: Arc<Mutex<Shared>>,
+    changes: watch::Receiver<()>,
+}
+
+impl PortalObservation {
+    fn new(shared: Arc<Mutex<Shared>>) -> Self {
+        let changes = shared.lock().unwrap().changed.subscribe();
+        Self { shared, changes }
+    }
+
+    pub fn status(&self) -> PortalStatus {
+        self.shared.lock().unwrap().status.clone()
+    }
+
+    pub fn is_current(&self) -> bool {
+        !self.shared.lock().unwrap().revoked
+    }
+
+    /// Always re-read authoritative state after notification; hold no watch
+    /// read guard while acquiring Shared. This is not a cleanup/join receipt.
+    /// Read status before waiting and stop on Ended: a new subscriber to an
+    /// already terminal operation has no future transition to wait for. This
+    /// observer retains Shared's sender, so closure cannot signal actor panic.
+    pub async fn changed(&mut self) -> PortalStatus {
+        let _ = self.changes.changed().await;
+        self.status()
+    }
+}
+
 /// A single FD coupled to its portal session lease. Neither Clone nor a bare-FD
 /// escape is provided. A future native owner must consume this entire wrapper.
 pub(super) struct OwnedPortalRemote {
@@ -220,6 +260,10 @@ pub(super) struct OwnedPortalRemote {
 }
 
 impl OwnedPortalRemote {
+    pub fn observe(&self) -> PortalObservation {
+        self.lease.as_ref().expect("owned portal lease").observe()
+    }
+
     pub fn stream(&self) -> &PortalStream {
         &self.stream
     }
@@ -313,6 +357,7 @@ impl Owner {
             state.revoked = true;
             state.status = PortalStatus::Ended(reason);
         }
+        state.changed.send_replace(());
     }
     fn cancelled(&self) -> bool {
         // Release the watch read guard before taking Shared: cancel() holds
@@ -466,6 +511,7 @@ impl Owner {
             fd,
         });
         state.status = PortalStatus::Ready(stream);
+        state.changed.send_replace(());
         Ok(())
     }
 

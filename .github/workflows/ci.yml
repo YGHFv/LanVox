@@ -63,7 +63,9 @@ jobs:
             libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libasound2-dev \
             cmake ninja-build nasm protobuf-compiler libprotobuf-dev patchelf xdg-utils \
-            binutils xvfb xauth dbus-x11 gnome-keyring
+            binutils xvfb xauth dbus-x11 gnome-keyring \
+            libpipewire-0.3-dev libspa-0.2-dev \
+            libpipewire-0.3-modules libspa-0.2-modules
           test -f /usr/include/google/protobuf/timestamp.proto
       - uses: arduino/setup-protoc@v3
         with:
@@ -180,6 +182,19 @@ jobs:
           set -euo pipefail
           mkdir -p .packaging/linux-logs
           bash scripts/test-linux-portal-request.sh --parent-x11 2>&1 | tee .packaging/linux-logs/portal-parent-tests.log
+      - name: Diagnose native PipeWire FD ownership without a daemon
+        id: linux_pipewire_diagnostic
+        # Independent diagnostic: preserve vault/C2/C3/C4 collection. Failure
+        # still fails Linux and blocks Debian packaging through success().
+        if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p .packaging/linux-logs
+          python3 -B scripts/pipewire-qualification/run-diagnostic.py \
+            --linux-ci-tools-ready \
+            --output "$GITHUB_WORKSPACE/.packaging/pipewire-qualification/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            2>&1 | tee .packaging/linux-logs/pipewire-diagnostic.log
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.
@@ -195,6 +210,9 @@ jobs:
           name: linux-gate-evidence-${{ github.sha }}
           path: |
             .packaging/linux-logs/*
+            .packaging/pipewire-qualification/ci-*/identity-and-results.json
+            .packaging/pipewire-qualification/ci-*/compiler.log
+            .packaging/pipewire-qualification/ci-*/*-stderr.log
             .packaging/linux-build/gate-*/*.txt
             .packaging/linux-build/gate-*/*.sha256
             .packaging/linux-build/gate-*/*.desktop

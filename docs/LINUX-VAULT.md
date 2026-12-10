@@ -2,13 +2,21 @@
 
 本切片接入 Linux 桌面的 Secret Service，复用 Windows/Android 的固定会话记录、主窗口来源校验和串行请求队列。源码与自动门槛的实际结果记录在实施台账；此文档描述后端行为，不代表所有桌面凭据提供者或设备已验收。
 
-精确 `6866ebf82984f30cca9e1ec66f0fde0c0688ebfe` 的 [CI 48595248730](https://github.com/YGHFv/LanVox/actions/runs/48595248730) 已四 job 全结束且全部成功：Windows、Android 签名 APK/AAB、Docker、Linux。Linux 根工作区测试通过，FEC 回归明确 `ok`，core **150 passed / 0 failed / 0 ignored**；根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 与严格 lint 均通过。十次独立 vault runner 各创建新 fixture，十份日志每份无服务与私有 keyring 两项 native 测试均显式通过；C2 私有 bus 与 C3 私有 Xvfb 各 **1 passed / 0 failed / 0 ignored**，runner 均确认自有进程回收。普通测试中的 ignored 项不计为原生门槛通过。
+精确 `c904d87dd4dd8e74937443d86804ce4fe5540b7d` 的 [CI 48600005177](https://github.com/YGHFv/LanVox/actions/runs/48600005177) 已四 job 全结束且全部成功：Windows、Android 签名 APK/AAB、Docker、Linux。Linux 根工作区通过（core **150 passed / 0 failed**），根严格 lint、legacy（core **139 passed**）、可选 echo 通过；Tauri **128 passed / 5 ignored** 与严格 lint 通过，新增纯测试 `remote_fd_wire_shape_index_and_message_ownership` 明确 `ok`。十次独立 vault runner 各自新建 fixture，每份日志均有两个显式 native 测试通过；C2、C3 与新增 C4 `private_bus_owned_remote_fd_lifecycle` 各 **1 passed / 0 failed / 0 ignored**，runner 均确认自有进程回收。默认 ignored 项不计为原生执行；C4 单项测试内的矩阵不另虚增通过项数。
 
-同 SHA 的 `.deb` 已独立下载并只读检查：`lan-vox` 版本 `0.1.3`、`amd64`，可执行 ELF x64、desktop 入口与三个图标齐全，依赖 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0` 与包元数据一致，CI `ldd` 无缺失库。包 SHA256 为 `f4593ead1824bb0734a2fd0bc764584eda821c043faf4df6dcdc0417c74171b2`，与 artifact `SHA256SUMS` 一致；source-head 与本提交一致。最终 receipt、完整日志、逐份 gate 日志和检查证据保存在本地 `.packaging/validation/6866ebf/`，包保存在 `.packaging/archives/20261211-stage24-linux-6866ebf/`；未安装或启动。以上结果仅属于该 SHA，不证明后续改动已验证。
+本轮精确 SHA 的 `.deb` 已下载并只读检查：`lan-vox` 版本 `0.1.3`、`amd64`，ELF x64 可执行文件、desktop 入口与三个图标齐全，依赖 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0` 与元数据一致，CI `ldd` 无缺失库。包 SHA256 为 `3c19e982612c80175bb5eef23ca4dcd838d80794264ef050c6d586a6441ffc16`，与 `SHA256SUMS` 一致；source-head 为本提交，source-status 为空。最终 receipt、完整 Linux 日志、逐份 gate 与包检查保存在 `.packaging/validation/c904d87/`，包在 `.packaging/archives/20261211-stage24c4-linux-c904d87/`，未安装或启动。
+
+[C4 owned remote FD](LINUX-PORTAL-REMOTE.md) 已取得本 SHA 的 Linux 编译、严格 lint、纯解析与显式私有 bus 生命周期证据，覆盖本切片 FD 所有权合同。它未连接原生 PipeWire、未取得像素、未完成 GTK 父窗口监督集成或 native capture thread join。Linux 系统发送继续禁用，Wayland、D01–D12 与长期性能目标仍未完成。
+
+下一切片 [C5 PipeWire CI 诊断](LINUX-PIPEWIRE-QUALIFICATION.md) 和 [C6 只读租约观察](LINUX-PORTAL-SUPERVISION.md) 诊断/源码、测试与文档已集成；C5 仅为 CI 诊断，C6 仅为只读 observer，不能宣称原生采集或完整 supervisor 已实现。未来包含这些变更的精确 SHA 编译、严格 lint、相应测试与原生门槛仍待验证，不能继承 `c904d87` 的结果。
+
+历史基线（不含 C4）：精确 `6866ebf82984f30cca9e1ec66f0fde0c0688ebfe` 的 [CI 48595248730](https://github.com/YGHFv/LanVox/actions/runs/48595248730) 已四 job 全结束且全部成功：Windows、Android 签名 APK/AAB、Docker、Linux。Linux 根工作区测试通过，FEC 回归明确 `ok`，core **150 passed / 0 failed / 0 ignored**；根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 与严格 lint 均通过。十次独立 vault runner 各创建新 fixture，十份日志每份无服务与私有 keyring 两项 native 测试均显式通过；C2 私有 bus 与 C3 私有 Xvfb 各 **1 passed / 0 failed / 0 ignored**，runner 均确认自有进程回收。普通测试中的 ignored 项不计为原生门槛通过。
+
+该历史 SHA 的 `.deb` 已独立下载并只读检查：`lan-vox` 版本 `0.1.3`、`amd64`，可执行 ELF x64、desktop 入口与三个图标齐全，依赖 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0` 与包元数据一致，CI `ldd` 无缺失库。包 SHA256 为 `f4593ead1824bb0734a2fd0bc764584eda821c043faf4df6dcdc0417c74171b2`，与 artifact `SHA256SUMS` 一致；source-head 与本提交一致。最终 receipt、完整日志、逐份 gate 日志和检查证据保存在本地 `.packaging/validation/6866ebf/`，包保存在 `.packaging/archives/20261211-stage24-linux-6866ebf/`；未安装或启动。这些历史结果与包哈希仅属于 `6866ebf`，不作为本轮 C4 的证据。
 
 十次独立凭据资格已经逐份日志核验，最终整轮 receipt 已归档，结果只归于该精确 SHA；不把步骤成功扩为 GNOME/KDE 用户桌面提示、重启恢复或全部提供者资格。
 
-[C4 owned remote FD](LINUX-PORTAL-REMOTE.md) 的源码、测试、runner/CI 已集成，不修改凭据库合同；包含 C4 的下一精确 SHA Linux 编译与原生门槛仍待执行，不能继承 `6866ebf` 结果，仍须独立执行十次 vault、C2/C3、C4 `--remote-fd`、Linux compile/lint 与打包门槛。Linux 系统发送、Wayland/PipeWire、D01–D12 和长期性能仍未完成。
+C4 已通过 `c904d87` 精确 SHA 门槛，不修改凭据库合同；C5/C6 集成后的新 SHA 仍须独立重跑十次 vault、C2/C3/C4、Linux 编译/lint 与打包门槛。GNOME/KDE 真实桌面凭据交互尚待验收。
 
 历史源码 `0d3b2cc` **Linux 门禁失败**：前序 Linux 编译、严格 Clippy、C1 原始像素及真实 H.264/认证 QUIC 回归通过，Tauri 测试为 **112 passed、3 ignored**；随后 vault 十次独立资格验证在第 1 次失败，正常写入的归属复查遇到四字段而预期三字段。C2 私有 bus 测试与 `.deb` 构建未运行。更早 `3a069c9` 的一次隔离测试通过不能证明这个间歇问题已修复。
 
