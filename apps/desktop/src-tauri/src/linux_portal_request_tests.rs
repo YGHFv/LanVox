@@ -337,6 +337,7 @@ struct Behavior {
     no_reply_close: bool,
     hold_close: bool,
     error: Option<(&'static str, &'static str)>,
+    remote_reply: RemoteReply,
 }
 impl Default for Behavior {
     fn default() -> Self {
@@ -349,6 +350,7 @@ impl Default for Behavior {
             no_reply_close: false,
             hold_close: false,
             error: None,
+            remote_reply: RemoteReply::Fd,
         }
     }
 }
@@ -361,6 +363,9 @@ struct Observed {
     resources: Mutex<HashMap<String, String>>,
     request_paths: Mutex<Vec<String>>,
     held_call: Mutex<Option<Message>>,
+    remote_peers: Mutex<Vec<std::os::unix::net::UnixStream>>,
+    remote_sent: Notify,
+    opens: AtomicUsize,
 }
 struct FakePortal {
     connection: Connection,
@@ -382,6 +387,9 @@ impl FakePortal {
             resources: Mutex::new(HashMap::new()),
             request_paths: Mutex::new(Vec::new()),
             held_call: Mutex::new(None),
+            remote_peers: Mutex::new(Vec::new()),
+            remote_sent: Notify::new(),
+            opens: AtomicUsize::new(0),
         });
         let state = observed.clone();
         let service = connection.clone();
@@ -494,6 +502,10 @@ async fn fake_call(
         return;
     }
     state.calls.fetch_add(1, Ordering::Relaxed);
+    if member == "OpenPipeWireRemote" {
+        fake_open_remote(connection, state, behavior, message).await;
+        return;
+    }
     let (session, options): (Option<OwnedObjectPath>, HashMap<String, OwnedVariant>) = match member
     {
         "CreateSession" => {
@@ -1167,4 +1179,906 @@ async fn private_bus_owned_request_lifecycle() {
     tokio::time::timeout(Duration::from_secs(3), fake_b.close())
         .await
         .expect("bounded successor fake shutdown");
+}
+
+// C4-only fixture behavior. Descriptor-mode C2 never enters this branch.
+#[derive(Clone, Copy)]
+enum RemoteReply {
+    Fd,
+    Integer,
+    Variant,
+    Structure,
+    Pair,
+    Empty,
+    NoReply,
+}
+
+fn build_remote_reply(
+    call: &Message,
+    sender: &str,
+    shape: RemoteReply,
+) -> (Message, Vec<std::os::unix::net::UnixStream>) {
+    use std::os::unix::net::UnixStream;
+    let builder = Message::method_return(&call.header()).sender(sender);
+    match shape {
+        RemoteReply::Integer => (builder.build(&123u32).unwrap(), vec![]),
+        RemoteReply::Empty => (builder.build(&()).unwrap(), vec![]),
+        RemoteReply::NoReply => panic!("no-reply has no message"),
+        _ => {
+            let (endpoint, peer) = UnixStream::pair().unwrap();
+            let (message, peers) = match shape {
+                RemoteReply::Fd => (
+                    builder.build(&zbus::Fd::from(&endpoint)).unwrap(),
+                    vec![peer],
+                ),
+                RemoteReply::Variant => (
+                    builder
+                        .build(&Variant::from(zbus::Fd::from(&endpoint)))
+                        .unwrap(),
+                    vec![peer],
+                ),
+                // The outer tuple is the method argument list. A single tuple
+                // (Fd,) by itself serializes as h, not a structure argument.
+                RemoteReply::Structure => (
+                    builder.build(&((zbus::Fd::from(&endpoint),),)).unwrap(),
+                    vec![peer],
+                ),
+                RemoteReply::Pair => {
+                    let (second, second_peer) = UnixStream::pair().unwrap();
+                    (
+                        builder
+                            .build(&(zbus::Fd::from(&endpoint), zbus::Fd::from(&second)))
+                            .unwrap(),
+                        vec![peer, second_peer],
+                    )
+                }
+                _ => unreachable!(),
+            };
+            // The builder owns its serialized descriptor references; endpoint
+            // and second are closed here. Only message and peers leave scope.
+            (message, peers)
+        }
+    }
+}
+
+async fn fake_open_remote(
+    connection: Connection,
+    state: Arc<Observed>,
+    behavior: Behavior,
+    message: Message,
+) {
+    let header = message.header();
+    assert_eq!(header.path().unwrap().as_str(), DESKTOP);
+    assert_eq!(
+        header.destination().unwrap().as_str(),
+        connection.unique_name().unwrap().as_str()
+    );
+    let (session, options): (OwnedObjectPath, HashMap<String, OwnedVariant>) =
+        message.body().deserialize().unwrap();
+    assert!(options.is_empty());
+    let expected = {
+        let resources = state.resources.lock().unwrap();
+        assert_eq!(resources.len(), 3);
+        let expected = resources.values().next().unwrap().clone();
+        assert!(resources.values().all(|value| value == &expected));
+        expected
+    };
+    assert_eq!(session.as_str(), expected);
+    assert_eq!(state.request_paths.lock().unwrap().len(), 3);
+    state.opens.fetch_add(1, Ordering::Relaxed);
+    if behavior.hold == Some("OpenPipeWireRemote") {
+        *state.held_call.lock().unwrap() = Some(message.clone());
+        state.entered.notify_one();
+        let mut release = state.release.subscribe();
+        release.wait_for(|released| *released).await.unwrap();
+    }
+    if let Some((_, error)) = behavior
+        .error
+        .filter(|(method, _)| *method == "OpenPipeWireRemote")
+    {
+        connection
+            .reply_error(&header, error, &"fixture remote failure")
+            .await
+            .unwrap();
+    } else if !matches!(behavior.remote_reply, RemoteReply::NoReply) {
+        let (reply, peers) = build_remote_reply(
+            &message,
+            connection.unique_name().unwrap().as_str(),
+            behavior.remote_reply,
+        );
+        state.remote_peers.lock().unwrap().extend(peers);
+        connection.send(&reply).await.unwrap();
+        drop(reply);
+    }
+    // No Response, request token or fourth request object exists for Open.
+    state.remote_sent.notify_one();
+}
+
+fn take_remote_peers(fake: &FakePortal) -> Vec<tokio::net::UnixStream> {
+    std::mem::take(&mut *fake.observed.remote_peers.lock().unwrap())
+        .into_iter()
+        .map(|peer| {
+            peer.set_nonblocking(true).unwrap();
+            tokio::net::UnixStream::from_std(peer).unwrap()
+        })
+        .collect()
+}
+
+async fn remote_eof(mut peer: tokio::net::UnixStream) {
+    use tokio::io::AsyncReadExt;
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), peer.read(&mut byte))
+            .await
+            .expect("all remote descriptor references close")
+            .unwrap(),
+        0
+    );
+}
+
+async fn remote_peers_eof(fake: &FakePortal) {
+    for peer in take_remote_peers(fake) {
+        remote_eof(peer).await;
+    }
+}
+
+fn remote_cleanup_complete(outcome: CleanupOutcome, fake: &FakePortal) {
+    assert!(
+        outcome.method_settled
+            && outcome.request_closed
+            && outcome.session_closed
+            && outcome.client_disconnected
+    );
+    assert!(fake.observed.resources.lock().unwrap().is_empty());
+    assert_eq!(fake.observed.session_closes.load(Ordering::Relaxed), 1);
+    assert_eq!(fake.observed.request_paths.lock().unwrap().len(), 3);
+}
+
+async fn remote_closed(fake: &FakePortal, lease: &OwnedScreenCast) {
+    let call = fake.observed.held_call.lock().unwrap().clone().unwrap();
+    let (session, _): (OwnedObjectPath, HashMap<String, OwnedVariant>) =
+        call.body().deserialize().unwrap();
+    let destination = call.header().sender().unwrap().to_string();
+    fake.connection
+        .emit_signal(
+            Some(destination.as_str()),
+            session,
+            SESSION,
+            "Closed",
+            &(Results::new(),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended(lease).await, PortalError::SessionClosed);
+}
+
+// Edit only the UNIX_FDS u32 in a known locally built method return. Walk the
+// header's declared fields, never search arbitrary body/string bytes for a tag.
+fn remote_reply_with_fd_count(source: &Message, count: u32) -> Vec<u8> {
+    assert_eq!(
+        source.header().message_type(),
+        zbus::message::Type::MethodReturn
+    );
+    assert_eq!(source.header().unix_fds(), Some(1));
+    assert_eq!(source.body().signature(), &zbus::Signature::Fd);
+    assert_eq!(source.body().len(), 4);
+    let mut bytes = source.data().bytes().to_vec();
+    assert!(bytes.len() <= 4096, "bounded locally built test reply");
+    let little = match bytes[0] {
+        b'l' => true,
+        b'B' => false,
+        _ => panic!("known reply byte order"),
+    };
+    let read_u32 = |offset: usize| {
+        let field: [u8; 4] = bytes[offset..offset + 4].try_into().unwrap();
+        if little {
+            u32::from_le_bytes(field)
+        } else {
+            u32::from_be_bytes(field)
+        }
+    };
+    let end = 16 + read_u32(12) as usize;
+    assert!(end <= bytes.len() - 4);
+    let mut position = 16;
+    let mut count_position = None;
+    while position < end {
+        position = (position + 7) & !7;
+        assert!(position + 4 <= end);
+        assert_eq!(bytes[position + 1], 1);
+        assert_eq!(bytes[position + 3], 0);
+        let code = bytes[position];
+        let kind = bytes[position + 2];
+        position += 4;
+        match (code, kind) {
+            (5 | 9, b'u') => {
+                assert!(position + 4 <= end);
+                if code == 9 {
+                    assert!(count_position.replace(position).is_none());
+                    assert_eq!(read_u32(position), 1);
+                }
+                position += 4;
+            }
+            (6 | 7, b's') => {
+                assert!(position + 4 <= end);
+                let length = read_u32(position) as usize;
+                position += 4 + length + 1;
+                assert!(position <= end);
+                assert_eq!(bytes[position - 1], 0);
+            }
+            (8, b'g') => {
+                assert!(position + 3 <= end);
+                assert_eq!(&bytes[position..position + 3], &[1, b'h', 0]);
+                position += 3;
+            }
+            _ => panic!("unexpected field in known remote reply"),
+        }
+    }
+    assert_eq!(position, end);
+    let position = count_position.expect("known UNIX_FDS field");
+    bytes[position..position + 4].copy_from_slice(&if little {
+        count.to_le_bytes()
+    } else {
+        count.to_be_bytes()
+    });
+    bytes
+}
+
+#[tokio::test]
+async fn remote_fd_wire_shape_index_and_message_ownership() {
+    use std::os::fd::AsFd;
+    let call = Message::method_call(DESKTOP, "OpenPipeWireRemote")
+        .sender(":1.42")
+        .destination(":1.43")
+        .interface(SCREENCAST)
+        .build(&())
+        .unwrap();
+    let (reply, mut peers) = build_remote_reply(&call, ":1.43", RemoteReply::Fd);
+    assert_eq!(reply.body().signature(), &zbus::Signature::Fd);
+    let retained = reply.clone();
+    let fd = remote_fd(reply).unwrap();
+    drop(fd);
+    let mut peer = peers.pop().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    // This deliberately retained Message owns the original received reference,
+    // separately from the duplicate obtained by OwnedFd deserialization.
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        std::io::Read::read(&mut peer, &mut byte)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(retained);
+    remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+
+    for shape in [
+        RemoteReply::Integer,
+        RemoteReply::Variant,
+        RemoteReply::Structure,
+        RemoteReply::Pair,
+        RemoteReply::Empty,
+    ] {
+        let (reply, peers) = build_remote_reply(&call, ":1.43", shape);
+        assert!(matches!(remote_fd(reply), Err(PortalError::Protocol)));
+        for peer in peers {
+            peer.set_nonblocking(true).unwrap();
+            remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+        }
+    }
+    // Keep exact h and four body bytes so rejection cannot be credited to a
+    // different signature/length. from_parts must admit the header before the
+    // adapter enforces its one-descriptor policy; no packet is sent to a bus.
+    for count in [0, 2] {
+        let (source, mut peers) = build_remote_reply(&call, ":1.43", RemoteReply::Fd);
+        let bytes = remote_reply_with_fd_count(&source, count);
+        let mut fds: Vec<std::os::fd::OwnedFd> = if count == 0 {
+            vec![]
+        } else {
+            source
+                .data()
+                .fds()
+                .iter()
+                .map(|fd| fd.as_fd().try_clone_to_owned().unwrap())
+                .collect()
+        };
+        if count == 2 {
+            let (endpoint, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let endpoint = std::os::fd::OwnedFd::from(endpoint);
+            fds.push(endpoint);
+            peers.push(peer);
+        }
+        drop(source);
+        let reply = Message::from_parts(bytes, &mut fds).unwrap();
+        assert!(fds.is_empty());
+        assert_eq!(reply.header().unix_fds(), Some(count));
+        assert_eq!(reply.data().fds().len(), count as usize);
+        assert_eq!(reply.body().signature(), &zbus::Signature::Fd);
+        assert_eq!(reply.body().len(), 4);
+        if count == 2 {
+            // Index zero is valid; the extra descriptor alone violates policy.
+            reply.body().validate().unwrap();
+        }
+        assert!(matches!(remote_fd(reply), Err(PortalError::Protocol)));
+        for peer in peers {
+            peer.set_nonblocking(true).unwrap();
+            remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+        }
+    }
+    for trailing in [false, true] {
+        let (source, peers) = build_remote_reply(&call, ":1.43", RemoteReply::Fd);
+        let mut bytes = source.data().bytes().to_vec();
+        let mut fds: Vec<std::os::fd::OwnedFd> = source
+            .data()
+            .fds()
+            .iter()
+            .map(|fd| fd.as_fd().try_clone_to_owned().unwrap())
+            .collect();
+        let endian = bytes[0];
+        if trailing {
+            bytes.extend_from_slice(&[0; 4]);
+            bytes[4..8].copy_from_slice(&if endian == b'l' {
+                8u32.to_le_bytes()
+            } else {
+                8u32.to_be_bytes()
+            });
+        } else {
+            let body = bytes.len() - 4;
+            bytes[body..].copy_from_slice(&if endian == b'l' {
+                1u32.to_le_bytes()
+            } else {
+                1u32.to_be_bytes()
+            });
+        }
+        drop(source);
+        // Safe from_parts validates the header, while the adapter checks body
+        // size and validates h's ancillary index. No unsafe raw-body builder.
+        let malformed = Message::from_parts(bytes, &mut fds).unwrap();
+        assert!(fds.is_empty());
+        assert!(matches!(remote_fd(malformed), Err(PortalError::Protocol)));
+        for peer in peers {
+            peer.set_nonblocking(true).unwrap();
+            remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+        }
+    }
+    let (source, peers) = build_remote_reply(&call, ":1.43", RemoteReply::Fd);
+    let mut missing: Vec<std::os::fd::OwnedFd> = vec![];
+    assert!(Message::from_parts(source.data().bytes().to_vec(), &mut missing).is_err());
+    // Dependency rejection, not an adapter-delivered malformed message.
+    drop(source);
+    for peer in peers {
+        peer.set_nonblocking(true).unwrap();
+        remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+    }
+}
+
+async fn remote_success_and_unclaimed(address: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for action in 0..4 {
+        let fake = FakePortal::start(
+            address,
+            Behavior {
+                hold: Some("OpenPipeWireRemote"),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut operation =
+            OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        fake.observed.entered.notified().await;
+        assert_eq!(operation.status(), PortalStatus::Pending);
+        assert_eq!(fake.observed.calls.load(Ordering::Relaxed), 4);
+        fake.observed.release.send_replace(true);
+        fake.observed.remote_sent.notified().await;
+        ready(&operation).await;
+        assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+        if action == 0 {
+            let mut remote = operation
+                .try_into_remote()
+                .unwrap_or_else(|_| panic!("owned remote handoff"));
+            assert_eq!(remote.stream().node, 42);
+            assert!(remote.is_current());
+            assert!(matches!(remote.status(), PortalStatus::Ready(_)));
+            let fd = remote.fd.take().unwrap();
+            let socket = std::os::unix::net::UnixStream::from(fd);
+            socket.set_nonblocking(true).unwrap();
+            let mut socket = tokio::net::UnixStream::from_std(socket).unwrap();
+            let mut peers = take_remote_peers(&fake);
+            assert_eq!(peers.len(), 1);
+            let mut peer = peers.pop().unwrap();
+            socket.write_all(b"A").await.unwrap();
+            let mut byte = [0; 1];
+            peer.read_exact(&mut byte).await.unwrap();
+            assert_eq!(&byte, b"A");
+            peer.write_all(b"B").await.unwrap();
+            socket.read_exact(&mut byte).await.unwrap();
+            assert_eq!(&byte, b"B");
+            drop(socket);
+            remote_cleanup_complete(remote.stop_and_wait().await, &fake);
+            remote_eof(peer).await;
+        } else if action == 1 {
+            let joined_owner = operation.task.take().unwrap();
+            operation.cancel();
+            assert!(matches!(
+                operation.try_into_remote(),
+                Err(PortalError::Cancelled)
+            ));
+            remote_cleanup_complete(joined_owner.await.unwrap(), &fake);
+            remote_peers_eof(&fake).await;
+        } else if action == 2 {
+            remote_closed(&fake, &operation).await;
+            operation.cancel();
+            assert_eq!(
+                operation.status(),
+                PortalStatus::Ended(PortalError::SessionClosed)
+            );
+            remote_cleanup_complete(operation.stop_and_wait().await, &fake);
+            remote_peers_eof(&fake).await;
+        } else {
+            let replacement = FakePortal::start(address, Behavior::default()).await;
+            assert_eq!(ended(&operation).await, PortalError::OwnerChanged);
+            remote_cleanup_complete(operation.stop_and_wait().await, &fake);
+            remote_peers_eof(&fake).await;
+            assert_eq!(replacement.observed.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                replacement.observed.request_closes.load(Ordering::Relaxed),
+                0
+            );
+            assert_eq!(
+                replacement.observed.session_closes.load(Ordering::Relaxed),
+                0
+            );
+            replacement.close().await;
+        }
+        fake.close().await;
+    }
+}
+
+async fn remote_cancel_drop_and_transfer(address: &str) {
+    // Cancellation after the Start call has entered, but before its response,
+    // proves a known session is closed without ever dispatching Open.
+    let fake = FakePortal::start(
+        address,
+        Behavior {
+            hold: Some("Start"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let operation =
+        OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+    fake.observed.entered.notified().await;
+    operation.cancel();
+    fake.observed.release.send_replace(true);
+    remote_cleanup_complete(operation.stop_and_wait().await, &fake);
+    assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 0);
+    fake.close().await;
+
+    for drop_handle in [false, true] {
+        let fake = FakePortal::start(
+            address,
+            Behavior {
+                hold: Some("OpenPipeWireRemote"),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut operation =
+            OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        fake.observed.entered.notified().await;
+        let shared = operation.shared.clone();
+        let joining = if drop_handle {
+            let joined_owner = operation.task.take().unwrap();
+            drop(operation);
+            joined_owner
+        } else {
+            operation.cancel();
+            tokio::spawn(operation.stop_and_wait())
+        };
+        while fake.observed.request_closes.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!joining.is_finished());
+        assert_eq!(
+            shared.lock().unwrap().status,
+            PortalStatus::Ended(PortalError::Cancelled)
+        );
+        fake.observed.release.send_replace(true);
+        fake.observed.remote_sent.notified().await;
+        remote_cleanup_complete(joining.await.unwrap(), &fake);
+        assert!(fake.observed.request_closes.load(Ordering::Relaxed) >= 2);
+        assert!(shared.lock().unwrap().remote.is_none());
+        assert_eq!(
+            shared.lock().unwrap().status,
+            PortalStatus::Ended(PortalError::Cancelled)
+        );
+        remote_peers_eof(&fake).await;
+        fake.close().await;
+    }
+
+    for drop_wrapper in [false, true] {
+        let fake = FakePortal::start(
+            address,
+            Behavior {
+                hold: Some("OpenPipeWireRemote"),
+                ..Default::default()
+            },
+        )
+        .await;
+        let operation =
+            OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        fake.observed.entered.notified().await;
+        fake.observed.release.send_replace(true);
+        fake.observed.remote_sent.notified().await;
+        ready(&operation).await;
+        let mut remote = operation
+            .try_into_remote()
+            .unwrap_or_else(|_| panic!("owned remote handoff"));
+        if drop_wrapper {
+            let joined_owner = remote.lease.as_mut().unwrap().task.take().unwrap();
+            drop(remote);
+            remote_cleanup_complete(joined_owner.await.unwrap(), &fake);
+        } else {
+            remote_closed(&fake, remote.lease.as_ref().unwrap()).await;
+            assert!(!remote.is_current());
+            assert!(
+                remote.fd.is_some(),
+                "actor cannot reclaim transferred ownership"
+            );
+            // Lease revocation is distinct from descriptor teardown. Recipient
+            // explicitly drops its descriptor through cancel before joining.
+            remote.cancel();
+            assert!(remote.fd.is_none());
+            assert_eq!(
+                remote.status(),
+                PortalStatus::Ended(PortalError::SessionClosed)
+            );
+            remote_cleanup_complete(remote.stop_and_wait().await, &fake);
+        }
+        remote_peers_eof(&fake).await;
+        fake.close().await;
+    }
+}
+
+async fn remote_foreign_replies(address: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for spoof_error in [false, true] {
+        let fake = FakePortal::start(
+            address,
+            Behavior {
+                hold: Some("OpenPipeWireRemote"),
+                ..Default::default()
+            },
+        )
+        .await;
+        let client = connect(address).await;
+        let destination = client.unique_name().unwrap().to_string();
+        let operation = OwnedScreenCast::start_remote(client.clone(), "x11:123".into()).unwrap();
+        fake.observed.entered.notified().await;
+        let call = fake.observed.held_call.lock().unwrap().clone().unwrap();
+        let serial = call.primary_header().serial_num();
+        let foreign = connect(address).await;
+        let sender = foreign.unique_name().unwrap().to_string();
+        let mut ingress = MessageStream::from(&client);
+        let mut foreign_peers = Vec::new();
+        let expected_type = if spoof_error {
+            foreign
+                .reply_error(
+                    &call.header(),
+                    "com.example.LanVoxFixture.Failed",
+                    &"foreign failure",
+                )
+                .await
+                .unwrap();
+            zbus::message::Type::Error
+        } else {
+            let (reply, peers) = build_remote_reply(&call, &sender, RemoteReply::Fd);
+            foreign_peers = peers;
+            foreign.send(&reply).await.unwrap();
+            drop(reply);
+            zbus::message::Type::MethodReturn
+        };
+        loop {
+            let delivered = poll_fn(|cx| Pin::new(&mut ingress).poll_next(cx))
+                .await
+                .expect("foreign reply client ingress stream ended")
+                .unwrap();
+            let header = delivered.header();
+            if header.sender().map(|name| name.as_str()) != Some(sender.as_str()) {
+                continue;
+            }
+            assert_eq!(header.message_type(), expected_type);
+            assert_eq!(header.reply_serial(), Some(serial));
+            assert_eq!(
+                header.destination().map(|name| name.as_str()),
+                Some(destination.as_str())
+            );
+            if !spoof_error {
+                assert_eq!(delivered.data().fds().len(), 1);
+            }
+            break;
+        }
+        drop(ingress);
+        assert_eq!(operation.status(), PortalStatus::Pending);
+        fake.observed.release.send_replace(true);
+        fake.observed.remote_sent.notified().await;
+        ready(&operation).await;
+        let mut remote = operation
+            .try_into_remote()
+            .unwrap_or_else(|_| panic!("genuine remote after foreign ingress"));
+        for peer in foreign_peers {
+            peer.set_nonblocking(true).unwrap();
+            remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+        }
+        // The genuine endpoint remains usable while the foreign endpoint has
+        // reached EOF; a foreign FD did not replace the genuine resource.
+        let mut peers = take_remote_peers(&fake);
+        assert_eq!(peers.len(), 1);
+        let mut peer = peers.pop().unwrap();
+        let socket = std::os::unix::net::UnixStream::from(remote.fd.take().unwrap());
+        socket.set_nonblocking(true).unwrap();
+        let mut socket = tokio::net::UnixStream::from_std(socket).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let to_client = [0x47, 0x43, u8::from(spoof_error), 0xA5];
+            let to_peer = [0x43, 0x47, u8::from(spoof_error), 0x5A];
+            let mut received = [0; 4];
+            peer.write_all(&to_client).await.unwrap();
+            socket.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, to_client);
+            socket.write_all(&to_peer).await.unwrap();
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, to_peer);
+        })
+        .await
+        .expect("genuine descriptor exchanges both fixture tokens");
+        // Return the same owned endpoint without duplication. Wrapper stop
+        // must close it; EOF below follows that ownership path, not a test drop.
+        remote.fd = Some(socket.into_std().unwrap().into());
+        remote_cleanup_complete(remote.stop_and_wait().await, &fake);
+        remote_eof(peer).await;
+        foreign.close().await.unwrap();
+        fake.close().await;
+    }
+}
+
+async fn remote_closed_before_publication(address: &str) {
+    // Drive the real Open exchange and production publication helper separately.
+    // This bounded fixture supplies an already-known session; full setup/cleanup
+    // stays covered by the start_remote lifecycle matrix above.
+    let client = connect(address).await;
+    let provider = connect(address).await;
+    let client_name = client.unique_name().unwrap().to_string();
+    let provider_name = provider.unique_name().unwrap().to_string();
+    let session = owned_path(&client_name, "session", "lvx_publication").unwrap();
+    let (cancel, receiver) = watch::channel(false);
+    let shared = Arc::new(Mutex::new(Shared {
+        status: PortalStatus::Pending,
+        revoked: false,
+        remote: None,
+    }));
+    let mut owner = Owner::new(
+        client.clone(),
+        receiver,
+        shared.clone(),
+        1,
+        Acquisition::Remote,
+    );
+    owner.unique_owner = Some(provider_name.clone());
+    owner.session = Some(session.clone());
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(provider_name.as_str())
+        .path_namespace(DESKTOP)
+        .build()
+        .unwrap();
+    owner.signals = Some(
+        MessageStream::for_match_rule(rule.clone(), &client, NonZeroUsize::new(16))
+            .await
+            .unwrap(),
+    );
+    // Equal rules on the same connection share a broadcast channel in locked
+    // zbus. Register both receivers before emitting Closed. A second registered
+    // subscription also accounts for its eventual RemoveMatch independently.
+    let mut queued = MessageStream::for_match_rule(rule, &client, NonZeroUsize::new(16))
+        .await
+        .unwrap();
+    let mut incoming = MessageStream::from(&provider);
+    let reply_once = async {
+        loop {
+            let call = poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx))
+                .await
+                .expect("publication fixture provider stream")
+                .unwrap();
+            let header = call.header();
+            if header.message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            assert_eq!(header.path().unwrap().as_str(), DESKTOP);
+            assert_eq!(header.interface().unwrap().as_str(), SCREENCAST);
+            assert_eq!(header.member().unwrap().as_str(), "OpenPipeWireRemote");
+            assert_eq!(header.sender().unwrap().as_str(), client_name);
+            assert_eq!(header.destination().unwrap().as_str(), provider_name);
+            let (requested, options): (OwnedObjectPath, HashMap<String, OwnedVariant>) =
+                call.body().deserialize().unwrap();
+            assert_eq!(requested, session);
+            assert!(options.is_empty());
+            let (reply, peers) = build_remote_reply(&call, &provider_name, RemoteReply::Fd);
+            provider.send(&reply).await.unwrap();
+            drop(reply);
+            break peers;
+        }
+    };
+    let (opened, peers) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(owner.open_remote(), reply_once)
+    })
+    .await
+    .expect("real Open completes before publication barrier");
+    let fd = opened.expect("validated ordinary Open reply owns one descriptor");
+    drop(incoming);
+    assert_eq!(shared.lock().unwrap().status, PortalStatus::Pending);
+    assert!(shared.lock().unwrap().remote.is_none());
+    assert!(owner.method.is_none());
+    assert!(!owner.session_closed);
+
+    // No owner future runs between Open completion and publish_ready below.
+    // Receiving from this SAME match-rule channel proves Closed is queued for
+    // the owner's separate cursor; it does not claim owner processing yet.
+    provider
+        .emit_signal(
+            Some(client_name.as_str()),
+            session.clone(),
+            SESSION,
+            "Closed",
+            &(Results::new(),),
+        )
+        .await
+        .unwrap();
+    {
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(3),
+            poll_fn(|cx| Pin::new(&mut queued).poll_next(cx)),
+        )
+        .await
+        .expect("Closed reaches shared signal queue")
+        .expect("publication queue receiver remains open")
+        .unwrap();
+        let header = delivered.header();
+        assert_eq!(header.message_type(), zbus::message::Type::Signal);
+        assert_eq!(header.sender().unwrap().as_str(), provider_name);
+        assert_eq!(header.path().unwrap().as_str(), session.as_str());
+        assert_eq!(header.interface().unwrap().as_str(), SESSION);
+        assert_eq!(header.member().unwrap().as_str(), "Closed");
+        assert!(delivered.data().fds().is_empty());
+    }
+    assert!(!owner.session_closed);
+    assert_eq!(shared.lock().unwrap().status, PortalStatus::Pending);
+    assert_eq!(
+        owner.publish_ready(stream_result(valid_stream(), 6).unwrap(), Some(fd)),
+        Err(PortalError::SessionClosed)
+    );
+    assert!(
+        owner.session_closed,
+        "production signal handler processed Closed"
+    );
+    assert_eq!(owner.reason, Some(PortalError::SessionClosed));
+    {
+        let state = shared.lock().unwrap();
+        assert!(state.revoked);
+        assert_eq!(
+            state.status,
+            PortalStatus::Ended(PortalError::SessionClosed)
+        );
+        assert!(state.remote.is_none());
+    }
+    // EOF precedes connection teardown, so closing transports cannot mask a
+    // leaked unpublished FD. The observer only retained a descriptor-free signal.
+    assert!(!client.is_closed() && !provider.is_closed());
+    assert_eq!(peers.len(), 1);
+    for peer in peers {
+        peer.set_nonblocking(true).unwrap();
+        remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+    }
+    zbus::AsyncDrop::async_drop(queued).await;
+    zbus::AsyncDrop::async_drop(owner.signals.take().unwrap()).await;
+    client.close().await.unwrap();
+    provider.close().await.unwrap();
+    drop(cancel);
+}
+
+async fn remote_failure_boundaries(address: &str) {
+    for error in [
+        "org.freedesktop.DBus.Error.NotSupported",
+        "com.example.LanVoxFixture.Failed",
+    ] {
+        let fake = FakePortal::start(
+            address,
+            Behavior {
+                error: Some(("OpenPipeWireRemote", error)),
+                ..Default::default()
+            },
+        )
+        .await;
+        let operation =
+            OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        assert_eq!(ended(&operation).await, PortalError::Unavailable);
+        remote_cleanup_complete(operation.stop_and_wait().await, &fake);
+        assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+        assert!(fake.observed.remote_peers.lock().unwrap().is_empty());
+        fake.close().await;
+    }
+    for shape in [
+        RemoteReply::Integer,
+        RemoteReply::Variant,
+        RemoteReply::Structure,
+        RemoteReply::Pair,
+        RemoteReply::Empty,
+    ] {
+        let fake = FakePortal::start(
+            address,
+            Behavior {
+                remote_reply: shape,
+                ..Default::default()
+            },
+        )
+        .await;
+        let operation =
+            OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        assert_eq!(ended(&operation).await, PortalError::Protocol);
+        remote_cleanup_complete(operation.stop_and_wait().await, &fake);
+        remote_peers_eof(&fake).await;
+        fake.close().await;
+    }
+    let fake = FakePortal::start(
+        address,
+        Behavior {
+            remote_reply: RemoteReply::NoReply,
+            ..Default::default()
+        },
+    )
+    .await;
+    let operation =
+        OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+    assert_eq!(ended(&operation).await, PortalError::Unavailable);
+    remote_cleanup_complete(operation.stop_and_wait().await, &fake);
+    assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+    fake.close().await;
+
+    let fake = FakePortal::start(
+        address,
+        Behavior {
+            hold: Some("OpenPipeWireRemote"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = connect(address).await;
+    let operation = OwnedScreenCast::start_remote(client.clone(), "x11:123".into()).unwrap();
+    fake.observed.entered.notified().await;
+    client.close().await.unwrap();
+    assert_eq!(ended(&operation).await, PortalError::Disconnected);
+    let outcome = operation.stop_and_wait().await;
+    assert!(outcome.client_disconnected);
+    assert!(!outcome.request_closed && !outcome.session_closed);
+    assert!(!fake.observed.resources.lock().unwrap().is_empty());
+    // Provider remains held; close aborts and joins the fixture handler without
+    // pretending a disconnected client received remote closure acknowledgements.
+    fake.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/test-linux-portal-request.sh --remote-fd owned private bus"]
+async fn private_bus_owned_remote_fd_lifecycle() {
+    let address = private_fixture();
+    for stage in 0..5 {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            match stage {
+                0 => remote_success_and_unclaimed(&address).await,
+                1 => remote_cancel_drop_and_transfer(&address).await,
+                2 => remote_foreign_replies(&address).await,
+                3 => remote_closed_before_publication(&address).await,
+                _ => remote_failure_boundaries(&address).await,
+            }
+        })
+        .await
+        .expect("bounded remote FD lifecycle submatrix");
+    }
 }

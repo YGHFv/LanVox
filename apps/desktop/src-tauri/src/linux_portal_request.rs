@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
+use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,14 +69,30 @@ pub(super) struct CleanupOutcome {
     pub method_settled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Acquisition {
+    Descriptor,
+    Remote,
+}
+
+// One unpublished application resource, never cloned into status snapshots.
+struct RemoteResource {
+    operation: u64,
+    stream: PortalStream,
+    fd: OwnedFd,
+}
+
 struct Shared {
     status: PortalStatus,
     revoked: bool,
+    remote: Option<RemoteResource>,
 }
 
 /// Dropping this handle requests cancellation; the retained owner task continues
 /// bounded cleanup. Only stop_and_wait acknowledges the joined local owner.
 pub(super) struct OwnedScreenCast {
+    id: u64,
+    acquisition: Acquisition,
     shared: Arc<Mutex<Shared>>,
     cancel: watch::Sender<bool>,
     task: Option<JoinHandle<CleanupOutcome>>,
@@ -85,6 +102,20 @@ impl OwnedScreenCast {
     /// The connection must be dedicated to this operation. Teardown closes it,
     /// including any caller-retained clones. Parent export lifetime stays outside.
     pub fn start(connection: Connection, parent: String) -> Result<Self, PortalError> {
+        Self::start_with(connection, parent, Acquisition::Descriptor)
+    }
+
+    /// Ready is published only after OpenPipeWireRemote returns an owned FD.
+    /// This does not connect to PipeWire or establish native capture readiness.
+    pub fn start_remote(connection: Connection, parent: String) -> Result<Self, PortalError> {
+        Self::start_with(connection, parent, Acquisition::Remote)
+    }
+
+    fn start_with(
+        connection: Connection,
+        parent: String,
+        acquisition: Acquisition,
+    ) -> Result<Self, PortalError> {
         if parent.len() > 512
             || !(parent.starts_with("x11:") || parent.starts_with("wayland:"))
             || parent
@@ -100,11 +131,12 @@ impl OwnedScreenCast {
         let shared = Arc::new(Mutex::new(Shared {
             status: PortalStatus::Pending,
             revoked: false,
+            remote: None,
         }));
         let (cancel, receiver) = watch::channel(false);
         let state = shared.clone();
         let task = tokio::spawn(async move {
-            let mut owner = Owner::new(connection, receiver, state, id);
+            let mut owner = Owner::new(connection, receiver, state, id, acquisition);
             let result = owner.run(parent).await;
             if let Err(reason) = result {
                 owner.revoke(reason);
@@ -112,6 +144,8 @@ impl OwnedScreenCast {
             owner.cleanup().await
         });
         Ok(Self {
+            id,
+            acquisition,
             shared,
             cancel,
             task: Some(task),
@@ -126,11 +160,45 @@ impl OwnedScreenCast {
     }
     pub fn cancel(&self) {
         let mut state = self.shared.lock().unwrap();
+        // Synchronous cancellation owns only an unclaimed slot. A transferred
+        // FD belongs to its recipient, which must stop/drop its native owner.
+        drop(state.remote.take());
         if !state.revoked {
             state.revoked = true;
             state.status = PortalStatus::Ended(PortalError::Cancelled);
         }
         self.cancel.send_replace(true);
+    }
+
+    /// Consumes this operation, including on failure/Pending. Poll status first.
+    /// Success transfers both the one owned descriptor and its original lease.
+    pub fn try_into_remote(self) -> Result<OwnedPortalRemote, PortalError> {
+        let resource = {
+            let mut state = self.shared.lock().unwrap();
+            if let PortalStatus::Ended(reason) = &state.status {
+                return Err(*reason);
+            }
+            if state.revoked || *self.cancel.borrow() {
+                return Err(PortalError::Cancelled);
+            }
+            if self.acquisition != Acquisition::Remote {
+                return Err(PortalError::Protocol);
+            }
+            let PortalStatus::Ready(stream) = &state.status else {
+                return Err(PortalError::Unavailable);
+            };
+            let resource = state.remote.as_ref().ok_or(PortalError::Protocol)?;
+            if resource.operation != self.id || &resource.stream != stream {
+                return Err(PortalError::Protocol);
+            }
+            state.remote.take().ok_or(PortalError::Protocol)?
+        };
+        // The lock is released before moving self (which implements Drop).
+        Ok(OwnedPortalRemote {
+            fd: Some(resource.fd),
+            stream: resource.stream,
+            lease: Some(self),
+        })
     }
     pub async fn stop_and_wait(mut self) -> CleanupOutcome {
         self.cancel();
@@ -143,11 +211,58 @@ impl Drop for OwnedScreenCast {
     }
 }
 
+/// A single FD coupled to its portal session lease. Neither Clone nor a bare-FD
+/// escape is provided. A future native owner must consume this entire wrapper.
+pub(super) struct OwnedPortalRemote {
+    fd: Option<OwnedFd>,
+    stream: PortalStream,
+    lease: Option<OwnedScreenCast>,
+}
+
+impl OwnedPortalRemote {
+    pub fn stream(&self) -> &PortalStream {
+        &self.stream
+    }
+
+    pub fn status(&self) -> PortalStatus {
+        self.lease.as_ref().expect("owned portal lease").status()
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.lease.as_ref().is_some_and(OwnedScreenCast::is_current)
+    }
+
+    pub fn cancel(&mut self) {
+        drop(self.fd.take());
+        if let Some(lease) = &self.lease {
+            lease.cancel();
+        }
+    }
+
+    /// Drops this wrapper's FD before waiting for the local portal actor.
+    /// The outcome is not an acknowledgement of a native PipeWire thread join.
+    pub async fn stop_and_wait(mut self) -> CleanupOutcome {
+        self.cancel();
+        self.lease
+            .take()
+            .expect("owned portal lease")
+            .stop_and_wait()
+            .await
+    }
+}
+
+impl Drop for OwnedPortalRemote {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 struct Owner {
     connection: Connection,
     cancel: watch::Receiver<bool>,
     shared: Arc<Mutex<Shared>>,
     id: u64,
+    acquisition: Acquisition,
     unique_owner: Option<String>,
     signals: Option<MessageStream>,
     changes: Option<MessageStream>,
@@ -168,12 +283,14 @@ impl Owner {
         cancel: watch::Receiver<bool>,
         shared: Arc<Mutex<Shared>>,
         id: u64,
+        acquisition: Acquisition,
     ) -> Self {
         Self {
             connection,
             cancel,
             shared,
             id,
+            acquisition,
             unique_owner: None,
             signals: None,
             changes: None,
@@ -191,13 +308,17 @@ impl Owner {
     fn revoke(&mut self, reason: PortalError) {
         self.reason.get_or_insert(reason);
         let mut state = self.shared.lock().unwrap();
+        drop(state.remote.take());
         if !state.revoked {
             state.revoked = true;
             state.status = PortalStatus::Ended(reason);
         }
     }
     fn cancelled(&self) -> bool {
-        *self.cancel.borrow() || self.shared.lock().unwrap().revoked
+        // Release the watch read guard before taking Shared: cancel() holds
+        // Shared while updating the watch value, so reverse nesting can block.
+        let cancelled = *self.cancel.borrow();
+        cancelled || self.shared.lock().unwrap().revoked
     }
 
     async fn run(&mut self, parent: String) -> Result<(), PortalError> {
@@ -310,17 +431,81 @@ impl Owner {
             .await?;
         let stream = stream_result(results, self.version)?;
         self.drain_queued()?;
-        {
-            let mut state = self.shared.lock().unwrap();
-            if state.revoked || *self.cancel.borrow() {
-                return Err(PortalError::Cancelled);
-            }
-            state.status = PortalStatus::Ready(stream);
-        }
+        let remote = if self.acquisition == Acquisition::Remote {
+            Some(self.open_remote().await?)
+        } else {
+            None
+        };
+        self.publish_ready(stream, remote)?;
         // Keep Closed/owner/disconnect subscriptions alive throughout the lease.
         loop {
             self.one_event(None, true).await?;
         }
+    }
+
+    fn publish_ready(
+        &mut self,
+        stream: PortalStream,
+        remote: Option<OwnedFd>,
+    ) -> Result<(), PortalError> {
+        if remote.is_some() {
+            // Open's Message has dropped. Apply queued invalidations again
+            // before installing the sole application resource slot.
+            self.drain_queued()?;
+        }
+        let mut state = self.shared.lock().unwrap();
+        if state.revoked || *self.cancel.borrow() {
+            return Err(PortalError::Cancelled);
+        }
+        if state.remote.is_some() {
+            return Err(PortalError::Protocol);
+        }
+        state.remote = remote.map(|fd| RemoteResource {
+            operation: self.id,
+            stream: stream.clone(),
+            fd,
+        });
+        state.status = PortalStatus::Ready(stream);
+        Ok(())
+    }
+
+    async fn open_remote(&mut self) -> Result<OwnedFd, PortalError> {
+        self.drain_queued()?;
+        if self.cancelled() {
+            return Err(self.reason.unwrap_or(PortalError::Cancelled));
+        }
+        if self.method.is_some() {
+            return Err(PortalError::Protocol);
+        }
+        let connection = self.connection.clone();
+        let owner = self.unique_owner.clone().ok_or(PortalError::Protocol)?;
+        let session = self.session.clone().ok_or(PortalError::Protocol)?;
+        let options: HashMap<String, OwnedVariant> = HashMap::new();
+        // Ordinary method: no handle_token/Response or new Request path. Keep
+        // Start's response_seen/request so duplicates still revoke the lease.
+        self.method = Some(tokio::spawn(async move {
+            raw_call(
+                &connection,
+                &owner,
+                DESKTOP,
+                SCREENCAST,
+                "OpenPipeWireRemote",
+                &(session, options),
+            )
+            .await
+        }));
+        let mut task = self.method.take().unwrap();
+        let reply = match self.drive(&mut task, METHOD_TIMEOUT, true).await {
+            Ok(reply) => reply.map_err(|_| PortalError::Disconnected)??,
+            Err(error) => {
+                // Cancellation cannot discard an uncertain Open dispatch. The
+                // existing cleanup waits for and drops any late reply/FD.
+                self.method = Some(task);
+                return Err(error);
+            }
+        };
+        self.check_reply(&reply)?;
+        remote_fd(reply)
     }
 
     async fn resolve_owner(&mut self) -> Result<String, PortalError> {
@@ -631,6 +816,8 @@ impl Owner {
     }
 
     async fn cleanup(&mut self) -> CleanupOutcome {
+        // Defensive disposal even if cleanup entered after earlier revocation.
+        drop(self.shared.lock().unwrap().remote.take());
         let mut outcome = CleanupOutcome {
             method_settled: self.method.is_none(),
             ..Default::default()
@@ -677,6 +864,28 @@ impl Owner {
         }
         outcome
     }
+}
+
+/// The raw exchange has already checked sender, serial and client destination.
+/// Consume the Message so its original ancillary references cannot escape here.
+fn remote_fd(reply: Message) -> Result<OwnedFd, PortalError> {
+    let fd = {
+        let body = reply.body();
+        if reply.header().message_type() != zbus::message::Type::MethodReturn
+            || body.signature() != &zbus::Signature::Fd
+            || body.len() != 4
+            || reply.header().unix_fds() != Some(1)
+            || reply.data().fds().len() != 1
+        {
+            return Err(PortalError::Protocol);
+        }
+        body.validate().map_err(|_| PortalError::Protocol)?;
+        let fd: zbus::OwnedFd = body.deserialize().map_err(|_| PortalError::Protocol)?;
+        // zbus deserialize duplicates fallibly; conversion to std only moves.
+        OwnedFd::from(fd)
+    };
+    drop(reply);
+    Ok(fd)
 }
 
 /// Raw method exchange on the dedicated connection. The caller must drive this

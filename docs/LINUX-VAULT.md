@@ -2,11 +2,19 @@
 
 本切片接入 Linux 桌面的 Secret Service，复用 Windows/Android 的固定会话记录、主窗口来源校验和串行请求队列。源码与自动门槛的实际结果记录在实施台账；此文档描述后端行为，不代表所有桌面凭据提供者或设备已验收。
 
+精确 `6866ebf82984f30cca9e1ec66f0fde0c0688ebfe` 的 [CI 48595248730](https://github.com/YGHFv/LanVox/actions/runs/48595248730) 已四 job 全结束且全部成功：Windows、Android 签名 APK/AAB、Docker、Linux。Linux 根工作区测试通过，FEC 回归明确 `ok`，core **150 passed / 0 failed / 0 ignored**；根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 与严格 lint 均通过。十次独立 vault runner 各创建新 fixture，十份日志每份无服务与私有 keyring 两项 native 测试均显式通过；C2 私有 bus 与 C3 私有 Xvfb 各 **1 passed / 0 failed / 0 ignored**，runner 均确认自有进程回收。普通测试中的 ignored 项不计为原生门槛通过。
+
+同 SHA 的 `.deb` 已独立下载并只读检查：`lan-vox` 版本 `0.1.3`、`amd64`，可执行 ELF x64、desktop 入口与三个图标齐全，依赖 `libasound2, libwebkit2gtk-4.1-0, libgtk-3-0` 与包元数据一致，CI `ldd` 无缺失库。包 SHA256 为 `f4593ead1824bb0734a2fd0bc764584eda821c043faf4df6dcdc0417c74171b2`，与 artifact `SHA256SUMS` 一致；source-head 与本提交一致。最终 receipt、完整日志、逐份 gate 日志和检查证据保存在本地 `.packaging/validation/6866ebf/`，包保存在 `.packaging/archives/20261211-stage24-linux-6866ebf/`；未安装或启动。以上结果仅属于该 SHA，不证明后续改动已验证。
+
+十次独立凭据资格已经逐份日志核验，最终整轮 receipt 已归档，结果只归于该精确 SHA；不把步骤成功扩为 GNOME/KDE 用户桌面提示、重启恢复或全部提供者资格。
+
+[C4 owned remote FD](LINUX-PORTAL-REMOTE.md) 的源码、测试、runner/CI 已集成，不修改凭据库合同；包含 C4 的下一精确 SHA Linux 编译与原生门槛仍待执行，不能继承 `6866ebf` 结果，仍须独立执行十次 vault、C2/C3、C4 `--remote-fd`、Linux compile/lint 与打包门槛。Linux 系统发送、Wayland/PipeWire、D01–D12 和长期性能仍未完成。
+
 历史源码 `0d3b2cc` **Linux 门禁失败**：前序 Linux 编译、严格 Clippy、C1 原始像素及真实 H.264/认证 QUIC 回归通过，Tauri 测试为 **112 passed、3 ignored**；随后 vault 十次独立资格验证在第 1 次失败，正常写入的归属复查遇到四字段而预期三字段。C2 私有 bus 测试与 `.deb` 构建未运行。更早 `3a069c9` 的一次隔离测试通过不能证明这个间歇问题已修复。
 
 固定 schema 修复 `2c8453d` 及跨 mtime 回归已随 `82bb1a1` 送达 main；[CI 48501052643](https://github.com/YGHFv/LanVox/actions/runs/48501052643) 最终 Windows、Android、Docker 成功，Linux 在更早的 core 视频恢复等待失败，尚未进入 Tauri/keyring/portal/打包，因此该轮固定 schema 尚未取得原生结果。GNOME keyring **40.0-3ubuntu3** 源码显示：缺省 schema 保存为兼容类型 0，文件重载后还原为 `org.freedesktop.Secret.Generic`，读取 Attributes 时再补入 `xdg:schema`；秒级文件 mtime 检测可影响何时观察到变化。这与失败数量吻合，但日志仅记录数量，不能单凭它确认新增键值。在该轮结束时，固定 schema 和跨 mtime 重载测试仍待真实 Linux 门禁，不能把后续成功回填该 SHA。
 
-最新 `167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 再次完成十次独立脚本资格验证，每次新 fixture 的 `native_missing_service_is_unavailable` 与 `native_private_keyring_roundtrip_and_boundaries` 均显式通过，十份日志保存于 `.packaging/validation/167f13d/`。同轮 Tauri **127 passed / 4 ignored**、严格 lint、C2/C3 显式原生门槛通过；Windows、Android、Docker 成功。Linux 仍因根 core FEC 用例失败（**149 passed / 1 failed**）而失败并跳过 `.deb`，该测试同步修正已过本机门槛，新 SHA Linux 仍待验证。凭据资格成功不等于整轮 Linux 或 GNOME/KDE 真实桌面验收成功。
+上一轮完整记录 `167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 再次完成十次独立脚本资格验证，每次新 fixture 的 `native_missing_service_is_unavailable` 与 `native_private_keyring_roundtrip_and_boundaries` 均显式通过，十份日志保存于 `.packaging/validation/167f13d/`。同轮 Tauri **127 passed / 4 ignored**、严格 lint、C2/C3 显式原生门槛通过；Windows、Android、Docker 成功。Linux 仍因根 core FEC 用例失败（**149 passed / 1 failed**）而失败并跳过 `.deb`，该测试同步修正已过本机门槛，该轮结束时新 SHA Linux 仍待验证，后续已确认步骤见顶部快照。凭据资格成功不等于整轮 Linux 或 GNOME/KDE 真实桌面验收成功。
 
 ## 用户行为
 

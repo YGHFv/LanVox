@@ -23,12 +23,16 @@ from xml.sax.saxutils import escape
 
 options = sys.argv[2:]
 parent_x11 = "--parent-x11" in options
-if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"]):
-    raise SystemExit("Use [--parent-x11] [--self-test]")
+remote_fd = "--remote-fd" in options
+if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"],
+                   ["--remote-fd"], ["--remote-fd", "--self-test"]):
+    raise SystemExit("Use [--parent-x11 | --remote-fd] [--self-test]")
 kind = "parent" if parent_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
+# Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
 TEST = ("linux_portal_parent::tests::private_x11_parent_lifecycle" if parent_x11 else
+        "linux_portal_request::tests::private_bus_owned_remote_fd_lifecycle" if remote_fd else
         "linux_portal_request::tests::private_bus_owned_request_lifecycle")
 repo = Path(sys.argv[1]).resolve(strict=True)
 runner_temp = os.environ.get("RUNNER_TEMP")

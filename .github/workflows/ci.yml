@@ -168,6 +168,12 @@ jobs:
           set -euo pipefail
           mkdir -p .packaging/linux-logs
           bash scripts/test-linux-portal-request.sh 2>&1 | tee .packaging/linux-logs/portal-request-tests.log
+      - name: Test owned portal remote descriptors against a private bus
+        if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .packaging/linux-logs
+          bash scripts/test-linux-portal-request.sh --remote-fd 2>&1 | tee .packaging/linux-logs/portal-remote-fd-tests.log
       - name: Test GTK X11 parent ownership on an owned private display
         if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
         run: |
