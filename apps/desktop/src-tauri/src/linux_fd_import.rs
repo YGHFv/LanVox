@@ -1,5 +1,4 @@
 //! Private Linux-only single-use socketpair import; no inherited-fd entrypoint.
-#![cfg(target_os = "linux")]
 // This private pre-integration slice has no product caller yet.
 #![allow(dead_code)]
 use std::io::{IoSlice, IoSliceMut};

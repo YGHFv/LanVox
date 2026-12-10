@@ -5,6 +5,7 @@ use tokio::sync::oneshot;
 
 fn control() -> Arc<Shared> {
     Arc::new(Shared {
+        authority: None,
         state: Mutex::new(State {
             status: SessionStatus::AcquiringParent,
             parent: None,
@@ -138,4 +139,34 @@ async fn cleanup_observer_survives_cancelled_consuming_stop() {
         .unwrap();
     assert_eq!(outcome.parent, ReleaseOutcome::Unconfirmed);
     assert!(outcome.portal.is_none());
+}
+
+#[test]
+fn common_revocation_fails_closed_without_latching_an_invented_cause() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    let shared = Shared {
+        authority: Some(authority.clone()),
+        state: Mutex::new(State {
+            status: SessionStatus::AcquiringParent,
+            parent: None,
+            portal: None,
+            actor: None,
+        }),
+        changed: watch::channel(()).0,
+        cancel: watch::channel(false).0,
+    };
+    authority.invalidate();
+    assert_eq!(
+        shared.status(),
+        SessionStatus::Ended(EndReason::SupervisorFailed)
+    );
+    assert_eq!(
+        shared.state.lock().unwrap().status,
+        SessionStatus::AcquiringParent
+    );
+    shared.end(EndReason::Portal(PortalError::SessionClosed));
+    assert_eq!(
+        shared.status(),
+        SessionStatus::Ended(EndReason::Portal(PortalError::SessionClosed))
+    );
 }

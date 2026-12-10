@@ -5,7 +5,9 @@
 //! Wayland is deliberately unavailable until export/unexport is qualified.
 #![allow(dead_code)]
 
+use super::linux_capture_authority::{self as authority, AuthorityGuard};
 use gtk::prelude::*;
+use lanvox_video::CaptureAuthority;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
@@ -80,6 +82,7 @@ struct State {
 }
 
 struct Control {
+    authority: Option<CaptureAuthority>,
     state: Mutex<State>,
     changed: watch::Sender<()>,
     // Retained by an accepted acquisition closure or GTK registry even if the
@@ -89,12 +92,17 @@ struct Control {
 
 impl Control {
     fn new() -> Result<Arc<Self>, ParentError> {
+        Self::new_with_authority(None)
+    }
+
+    fn new_with_authority(authority: Option<CaptureAuthority>) -> Result<Arc<Self>, ParentError> {
         OUTSTANDING
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < OWNER_LIMIT).then_some(count + 1)
             })
             .map_err(|_| ParentError::Busy)?;
         Ok(Arc::new(Self {
+            authority,
             state: Mutex::new(State {
                 phase: Phase::Queued,
                 revoked: false,
@@ -109,6 +117,7 @@ impl Control {
     }
 
     fn revoke(&self, reason: ParentError) {
+        authority::invalidate(&self.authority);
         {
             let mut state = self.state.lock().unwrap();
             state.revoked = true;
@@ -119,7 +128,7 @@ impl Control {
     }
 
     fn revoked(&self) -> bool {
-        self.state.lock().unwrap().revoked
+        !authority::current(&self.authority) || self.state.lock().unwrap().revoked
     }
 
     fn install(&self, parent: ParentIdentifier) -> bool {
@@ -127,7 +136,7 @@ impl Control {
             let mut state = self.state.lock().unwrap();
             debug_assert_eq!(state.phase, Phase::Queued);
             state.phase = Phase::Owned;
-            if state.revoked {
+            if state.revoked || !authority::current(&self.authority) {
                 false
             } else {
                 state.parent = Some(parent);
@@ -144,6 +153,7 @@ impl Control {
     }
 
     fn finish_release(&self, outcome: ReleaseOutcome) {
+        authority::invalidate(&self.authority);
         debug_assert_ne!(outcome, ReleaseOutcome::Unconfirmed);
         {
             let mut state = self.state.lock().unwrap();
@@ -171,7 +181,7 @@ impl Control {
 
     fn parent(&self) -> Result<Option<ParentIdentifier>, ParentError> {
         let state = self.state.lock().unwrap();
-        if state.revoked {
+        if state.revoked || !authority::current(&self.authority) {
             return Err(state.error.unwrap_or(ParentError::Cancelled));
         }
         Ok(state.parent.clone())
@@ -179,7 +189,9 @@ impl Control {
 
     fn current(&self, parent: &ParentIdentifier) -> bool {
         let state = self.state.lock().unwrap();
-        !state.revoked && state.parent.as_ref() == Some(parent)
+        authority::current(&self.authority)
+            && !state.revoked
+            && state.parent.as_ref() == Some(parent)
     }
 }
 
@@ -260,6 +272,24 @@ impl ParentAuthorization {
         self.control.current(&self.parent)
     }
 
+    // Cause observation only: common revocation must not invent a parent error.
+    pub fn original_failure(&self) -> Option<ParentError> {
+        let state = self.control.state.lock().unwrap();
+        (state.revoked || state.parent.as_ref() != Some(&self.parent))
+            .then_some(state.error.unwrap_or(ParentError::SurfaceInvalidated))
+    }
+
+    // The composite owner waits on the original lifecycle, not the shared token.
+    // A portal revocation must never wake this branch as a fake parent failure.
+    pub async fn original_invalidated(&self) {
+        let mut changes = self.control.changed.subscribe();
+        while self.original_failure().is_none() {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Observation only: dropping this future or capability does not revoke
     /// the owning ParentLease. Subscribe before checking authoritative state.
     pub async fn invalidated(&self) {
@@ -334,6 +364,13 @@ fn await_parent_owned<'a>(
 
 impl ParentLease {
     pub fn begin(original: tauri::WebviewWindow) -> Result<Self, ParentError> {
+        Self::begin_with_authority(original, None)
+    }
+
+    pub fn begin_with_authority(
+        original: tauri::WebviewWindow,
+        authority: Option<CaptureAuthority>,
+    ) -> Result<Self, ParentError> {
         let dispatch: ParentDispatcher = Arc::new(move |command| {
             let owner_window = original.clone();
             original
@@ -345,29 +382,45 @@ impl ParentLease {
                 })
                 .map_err(|_| ParentError::DispatchRejected)
         });
-        Self::begin_dispatched(dispatch)
+        Self::begin_dispatched_with_authority(dispatch, authority)
     }
 }
 
 impl ParentLease {
     fn begin_dispatched(dispatch: ParentDispatcher) -> Result<Self, ParentError> {
+        Self::begin_dispatched_with_authority(dispatch, None)
+    }
+
+    fn begin_dispatched_with_authority(
+        dispatch: ParentDispatcher,
+        authority: Option<CaptureAuthority>,
+    ) -> Result<Self, ParentError> {
+        let guard = AuthorityGuard::new(authority.clone());
+        if !authority::current(&authority) {
+            return Err(ParentError::Cancelled);
+        }
         let id = NEXT_OPERATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| ParentError::Unavailable)?;
-        let control = Control::new()?;
+        let control = Control::new_with_authority(authority)?;
         // No state lock or TLS borrow across dispatch: the production window
         // dispatcher may execute inline. Admission occurs before dispatch.
         dispatch(ParentCommand::Acquire {
             id,
             control: control.clone(),
         })?;
+        guard.disarm();
         Ok(Self {
             dispatch,
             id,
             control,
         })
+    }
+
+    pub fn authority(&self) -> Option<CaptureAuthority> {
+        self.control.authority.clone()
     }
 
     pub fn await_parent(&self) -> impl Future<Output = Result<ParentIdentifier, ParentError>> + '_ {
@@ -674,6 +727,13 @@ pub(super) mod combined_fixture {
         }
 
         pub(crate) fn begin(application: &gtk::Application) -> (Self, ParentLease) {
+            Self::begin_with_authority(application, None)
+        }
+
+        pub(crate) fn begin_with_authority(
+            application: &gtk::Application,
+            authority: Option<CaptureAuthority>,
+        ) -> (Self, ParentLease) {
             tests::assert_private_x11_fixture();
             assert!(gtk::is_initialized_main_thread());
             assert!(gtk::gdk::Display::default()
@@ -708,7 +768,7 @@ pub(super) mod combined_fixture {
                     .try_send(command)
                     .map_err(|_| ParentError::Unavailable)
             });
-            let lease = ParentLease::begin_dispatched(dispatch).unwrap();
+            let lease = ParentLease::begin_dispatched_with_authority(dispatch, authority).unwrap();
             let id = lease.id;
             (
                 Self {

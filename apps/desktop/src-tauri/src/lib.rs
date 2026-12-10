@@ -30,6 +30,8 @@ mod game_overlay;
 mod game_publication_tests;
 mod global_ptt;
 #[cfg(target_os = "linux")]
+mod linux_capture_authority;
+#[cfg(target_os = "linux")]
 mod linux_fd_import;
 #[cfg(target_os = "linux")]
 mod linux_portal_parent;

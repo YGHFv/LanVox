@@ -1,6 +1,6 @@
 # 原始采集来源的同步撤权
 
-C8b 为共享视频库增加不可重新开启的 `CaptureAuthority`，把外部采集所有者的撤权状态绑定到原始 `SourceIdentity`。源码和测试已集成，本地 Windows 上的视频库测试通过；Linux、Android 和下一精确 SHA 的完整 CI 尚待验证。现有产品调用仍使用原构造入口，GTK/portal 尚未接入此绑定，Linux 系统屏幕发送继续禁用。
+C8b 为共享视频库增加不可重新开启的 `CaptureAuthority`，把外部采集所有者的撤权状态绑定到原始 `SourceIdentity`。源码和测试已集成，本地 Windows 上的视频库测试通过；Linux、Android 和下一精确 SHA 的完整 CI 尚待验证。现有产品调用仍使用原构造入口；后续 C8c 已在内部 GTK/portal 联合会话接入同一绑定，尚待其自己的 Linux CI 验证，产品发送仍未启用。
 
 ## 一次绑定与原始身份
 
@@ -26,8 +26,18 @@ C8b 为共享视频库增加不可重新开启的 `CaptureAuthority`，把外部
 
 本地视频库完整测试为 **152 passed / 0 failed / 3 ignored**，另有 **2 doctests passed**；强化编码断言后的精确用例 **1 passed / 0 failed**。随后根工作区完整回归通过（core **149 passed**、video **152 passed / 3 ignored** 和两项 doctest），视频库 all-target/all-feature 严格 clippy 通过。忽略的设备用例不算真机通过。Windows 上通过 `cfg(test)` 执行的 Linux raw 逻辑也不代表 GTK、portal 或 PipeWire 原生验收。
 
-## 后续接入
+## C8c 桌面接入（已集成，Linux 待验）
 
-桌面 supervisor 必须在原 parent dispatch 和 portal spawn 之前创建并绑定同一 authority；构造失败、实际 GTK 失效、portal Closed/OwnerChanged 和 actor 终止须在锁、通知及 completion sender 关闭之前撤权。首次 poll 前的取消也必须由在 spawn 外创建的守卫覆盖。这些桌面接入和真实联合 fixture 仍待实施。
+内部 `OwnedPortalSession::begin_authorized` 在原 parent dispatch 前创建唯一 pair，将不可克隆 binding 交给原 raw source，session 从实际 ParentLease 取得同一 handle，再传入 portal actor。原独立入口仍使用无外部绑定行为。构造失败、原 GTK revoke/release、portal revoke/cancel/cleanup 和 owned remote FD 丢弃均先关闭 authority，再等待各自状态锁、通知或释放已持有资源。
+
+安全的 `AuthorityFuture` 使用 `Pin<Box<F>>`，显式 Drop 在 work 与尾部 completion sender 析构前撤权。worker 和 reaper 各自持有 wrapper；session Owner 在 spawn 外预构造且首字段为撤权守卫，portal Owner 的 Drop 覆盖自身资源。普通 completion 不是 join，实际 JoinHandle 仍是回执依据；runtime 销毁或 sender 丢失不能记为清理成功。wrapper 不承诺在任意 future 内部 panic 的所有局部析构前撤权，原生产 owner 仍有自己的守卫边界。
+
+共同 token 不携带原因。session 使用原 parent 的 `original_failure`/`original_invalidated` 与原 portal 状态决定原因；共同 token 关闭本身只返回不锁存的保守失败，避免 portal 尚未发布具体原因时被误报成父窗口失效。单独丢弃 binding 会撤销采集授权，但不会发出清理通知；不能据此声称资源已立即回收。
+
+原六组 GTK/private-bus 案例新增真实 raw ingress 的预先领取票据：unmap 后、首次 await/pump/status/cancel 前必须拒绝；Closed/换主在原 actor 处理或真实清理回执后验证，仍保留原 join、原父窗口释放及 socket EOF。合成 raw 字节不算原生采集帧。
+
+本地使用实际源码和真实核心 authority 执行 helper/retainer **11 passed / 0 failed**；抽取实际 parent control/dispatcher/lease 的 **23 项纯测试通过**，同一探针另含两项守卫测试，共 **25 passed / 0 failed**。未替换 GTK/Tauri 为假实现，探针也未编译这些原生部分。
+
+精确 `2022e68` 的 [CI 48622916122](https://github.com/YGHFv/LanVox/actions/runs/48622916122) 已完成四个 job：Linux root core **150 passed**、legacy core **139 passed**、video **136 passed**，C8b authority **10 项测试与 2 项编译失败 doctest**、C8a FD import **10 项实际测试**均通过；Tauri 普通测试 **160 passed / 6 ignored**。Linux strict Tauri Clippy 随后因 `linux_fd_import.rs` 内部 Linux cfg 与父模块 cfg 重复而失败，vault10、C2/C3/C4、联合六案例、C5 和 `.deb` 均未执行。Windows、Android、Docker job 成功。工作树已移除该重复内部属性，保留父模块 Linux cfg；该最小修复和 C8c 仍需在下一精确 SHA 重新验证，不能把本轮 Tauri 普通测试当作联合原生门槛。
 
 本切片提供逐次授权检查，不构成与网络写入的全局原子事务。当前桌面传输在取得 `LocalStreamLease` 后还会等待发送，不能据此保证撤权后零数据包，也不能撤回已交付给传输的字节。原生 worker、进程回收、Wayland、D01–D12 与长期性能仍需独立完成。

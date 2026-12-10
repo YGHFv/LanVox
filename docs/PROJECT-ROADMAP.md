@@ -4,13 +4,11 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：123478e 联合门槛通过，Linux 根与 legacy 失败，无新包
+## 当前状态（2026-12-11）：2022e68 四 job 闭合；Linux strict lint 失败，无新包
 
-精确 `123478e0f6a05c8251065ab206a0db71f274e554` 的 [CI 48618849028](https://github.com/YGHFv/LanVox/actions/runs/48618849028) 四 job 已结束：Windows、Android、Docker 成功；Linux 根与 legacy 均因房间自动连接测试的视频恢复累计计数等待超时失败。Tauri **150 passed / 0 failed / 6 ignored** 与严格 lint、十次 vault、C2/C3/C4 和 C5 诊断通过。
+精确 `2022e68c9af9b040c6ac9c3e9d459bdd95cf4714` 的 [CI 48622916122](https://github.com/YGHFv/LanVox/actions/runs/48622916122)：Windows、Android、Docker成功；Linux Tauri strict lint因 `linux_fd_import.rs:2` 与 `lib.rs:32` 重复 Linux `cfg` 失败。Windows core149/legacy138、Tauri118/6ignored；Linux root150、legacy139、Tauri160/6ignored均无测试失败，新增C8a 10项与C8b 10项+2 doctest通过。审计后本地已删除重复内层cfg，下一SHA待验证。
 
-C7c 联合门槛 **1 passed / 0 failed / 0 ignored**，六个实际完成标记齐全且自有进程回收确认；修复取得本 SHA 原生证据。Debian 构建/上传 **skipped**，无该 SHA 新包。完整计数、日志、视频恢复断言修正与 `54ca0c5`/`e87edf0` 失败、`9f124a7` 成功历史见[实施台账](IMPLEMENTATION-PLAN.md)。
-
-C8a 单次 FD import 与 C8b core authority 已审查并集成，包含它们及恢复断言修正的新精确 SHA CI 仍待执行，不能继承本轮门槛。Linux 系统屏幕发送继续禁用；原生 PipeWire、真实帧、Wayland、D01–D12 与长期性能未完成。
+Linux lint失败使vault10、C2/C3/C4、GTK/portal联合六组、C5和Debian构建/上传全部skipped；本SHA无新`.deb`。完整精确计数与`54ca0c5`、`9f124a7`、`e87edf0`历史见[实施台账](IMPLEMENTATION-PLAN.md)。C8c当前仅本地集成/独立审查与helper/core探针，未进精确SHA CI；下一拟推送含C8c、单行修复与状态docs，不含C8d1。Linux发送、PipeWire真实owner/帧、Wayland、D01–D12及长期性能仍未完成。
 
 ## 历史 54ca0c5（2026-12-11）：联合门槛失败，无新 Debian 包
 
@@ -115,7 +113,7 @@ Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，14项布�
 
 ### 单元B：Linux24B/24C完成用户路径
 
-C7a retained join/父窗口 dispatcher 已取得 `9f124a7` Linux 门槛证据。当前推进 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 的新 SHA 编译、六条真实 GTK/portal fixture 与包审核；已集成不表示已执行。后继原生 PipeWire 所有权方案仍在独立设计审查，未选择产品 helper/IPC 架构；取得 FD 不代表 PipeWire 连接、真实帧或系统屏幕发送完成。
+C7a retained join/父窗口 dispatcher 已取得 `9f124a7` Linux 门槛证据；C7c 六组 GTK/portal 联合门槛在精确 `123478e` 的 Linux CI 实际 **1 passed / 0 failed / 0 ignored**，带六个完成标记及自有进程回收确认。后继 `2022e68` 在 strict lint 前置失败，C7c 此轮为 skipped，不更新其执行结果。当前候选 C8c desktop 原始权限已在工作树集成并独立审查，下一精确 SHA 需完整 Linux 编译、lint、测试和原生门槛；原生 PipeWire 所有权方案仍独立，取得 FD 不代表真实帧或系统发送。
 
 先凭据槽，再portal捕获，避免一次加入两套D-Bus生命周期。portal Session必须由原始操作保留到实际关闭；PipeWire借用buffer在回调内校验并复制，绝不把借用指针送到编码线程。复用已有core绑定、发送fence与codec，抽取通用RGBA入口需单独回归Android，不能直接改名复用Android专用模块。
 

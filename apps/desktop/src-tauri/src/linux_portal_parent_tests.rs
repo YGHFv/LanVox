@@ -849,3 +849,99 @@ fn dispatched_native_parent_lifecycle(window: &gtk::ApplicationWindow) {
     assert!(window.is_mapped());
     assert_eq!(Arc::strong_count(&control), 1);
 }
+
+#[test]
+fn authority_is_installed_before_inline_dispatch_and_constructor_failure_revokes() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    let witness = authority.clone();
+    let dispatch: ParentDispatcher = Arc::new(move |command| {
+        let ParentCommand::Acquire { control, .. } = command else {
+            unreachable!()
+        };
+        assert!(authority::current(&control.authority));
+        assert!(witness.is_current());
+        control.revoke(ParentError::SurfaceInvalidated);
+        assert!(!witness.is_current());
+        Err(ParentError::DispatchRejected)
+    });
+    assert_eq!(
+        ParentLease::begin_dispatched_with_authority(dispatch, Some(authority.clone())).err(),
+        Some(ParentError::DispatchRejected)
+    );
+    assert!(!authority.is_current());
+
+    let (rejected, _binding) = CaptureAuthority::pair();
+    let dispatch: ParentDispatcher = Arc::new(|_| Err(ParentError::DispatchRejected));
+    assert!(
+        ParentLease::begin_dispatched_with_authority(dispatch, Some(rejected.clone())).is_err()
+    );
+    assert!(!rejected.is_current());
+}
+
+#[test]
+fn common_revocation_never_fabricates_original_parent_failure() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    let control = Control::new_with_authority(Some(authority.clone())).unwrap();
+    let parent = identifier(991);
+    assert!(control.install(parent.clone()));
+    let observation = ParentAuthorization::new(control.clone(), parent).unwrap();
+    authority.invalidate();
+    assert!(!observation.is_current());
+    assert_eq!(observation.original_failure(), None);
+    control.revoke(ParentError::SurfaceInvalidated);
+    assert_eq!(
+        observation.original_failure(),
+        Some(ParentError::SurfaceInvalidated)
+    );
+    control.revoke(ParentError::Cancelled);
+    assert_eq!(
+        observation.original_failure(),
+        Some(ParentError::SurfaceInvalidated)
+    );
+}
+
+#[test]
+fn preclosed_authority_never_dispatches_original_window() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    authority.invalidate();
+    let dispatch: ParentDispatcher = Arc::new(|_| panic!("revoked construction dispatched"));
+    assert_eq!(
+        ParentLease::begin_dispatched_with_authority(dispatch, Some(authority)).err(),
+        Some(ParentError::Cancelled)
+    );
+}
+
+#[test]
+fn original_parent_revoke_closes_authority_before_waiting_for_state_lock() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    let control = Control::new_with_authority(Some(authority.clone())).unwrap();
+    let state = control.state.lock().unwrap();
+    let original = control.clone();
+    let worker = std::thread::spawn(move || original.revoke(ParentError::SurfaceInvalidated));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while authority.is_current() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let revoked_while_locked = !authority.is_current();
+    assert!(!state.revoked, "state publication is still blocked");
+    drop(state);
+    worker.join().unwrap();
+    assert!(revoked_while_locked);
+}
+
+#[tokio::test]
+async fn original_parent_wait_does_not_wake_as_failure_for_common_token() {
+    use std::task::{Context, Waker};
+    let (authority, _binding) = CaptureAuthority::pair();
+    let control = Control::new_with_authority(Some(authority.clone())).unwrap();
+    let parent = identifier(992);
+    assert!(control.install(parent.clone()));
+    let observation = ParentAuthorization::new(control.clone(), parent).unwrap();
+    let mut wait = Box::pin(observation.original_invalidated());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    authority.invalidate();
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    control.revoke(ParentError::SurfaceInvalidated);
+    assert!(wait.as_mut().poll(&mut context).is_ready());
+}

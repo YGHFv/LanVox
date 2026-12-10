@@ -2045,6 +2045,35 @@ async fn remote_closed_before_publication(address: &str) {
 }
 
 async fn remote_failure_boundaries(address: &str) {
+    for preclosed in [false, true] {
+        let (authority, binding) = CaptureAuthority::pair();
+        let mut raw = BoundRawProbe::new(authority.clone(), binding);
+        if preclosed {
+            authority.invalidate();
+        }
+        let client = connect(address).await;
+        let error = OwnedScreenCast::start_remote_with_authority(
+            client.clone(),
+            if preclosed {
+                "x11:123"
+            } else {
+                "invalid-parent"
+            }
+            .into(),
+            Some(authority),
+        )
+        .err();
+        assert_eq!(
+            error,
+            Some(if preclosed {
+                PortalError::Cancelled
+            } else {
+                PortalError::Protocol
+            })
+        );
+        raw.assert_revoked();
+        client.close().await.unwrap();
+    }
     for error in [
         "org.freedesktop.DBus.Error.NotSupported",
         "com.example.LanVoxFixture.Failed",
@@ -2165,6 +2194,7 @@ fn portal_observer_drop_never_cancels_and_owner_drop_notifies_existing_observers
     let (cancel, _receiver) = watch::channel(false);
     let (_completion_sender, completion_receiver) = watch::channel(());
     let operation = OwnedScreenCast {
+        authority: None,
         id: 99,
         acquisition: Acquisition::Remote,
         shared: shared.clone(),
@@ -2224,6 +2254,7 @@ async fn observed_actor_panic_notifies_even_with_retained_state_sender() {
     });
     let (cancel, _cancel_receiver) = watch::channel(false);
     let operation = OwnedScreenCast {
+        authority: None,
         id: 101,
         acquisition: Acquisition::Remote,
         shared,
@@ -2292,6 +2323,7 @@ async fn failed_transfer_returns_original_owner_for_explicit_join() {
         }
     });
     let operation = OwnedScreenCast {
+        authority: None,
         id: 102,
         acquisition: Acquisition::Remote,
         shared,
@@ -2339,8 +2371,14 @@ async fn remote_retained_join(address: &str) {
             },
         )
         .await;
-        let operation =
-            OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        let (authority, binding) = CaptureAuthority::pair();
+        let mut raw = BoundRawProbe::new(authority.clone(), binding);
+        let operation = OwnedScreenCast::start_remote_with_authority(
+            connect(address).await,
+            "x11:123".into(),
+            Some(authority),
+        )
+        .unwrap();
         fake.observed.entered.notified().await;
         fake.observed.release.send_replace(true);
         fake.observed.remote_sent.notified().await;
@@ -2363,6 +2401,9 @@ async fn remote_retained_join(address: &str) {
             }
             _ => unreachable!(),
         };
+        // ended/remote_closed only read original actor state; no session or
+        // explicit cleanup is allowed to rescue a missing actor revocation.
+        raw.assert_revoked();
         let (operation, error) = match operation.try_into_remote_retained() {
             Err(value) => value,
             Ok(_) => panic!("terminal portal must reject transfer"),
@@ -2449,6 +2490,87 @@ async fn remote_retained_join(address: &str) {
     fake.close().await;
 }
 
+// Actual public core ingress. A preissued ticket remains held through native
+// event processing; no copied authority state machine or native pixel claim.
+struct BoundRawProbe {
+    authority: CaptureAuthority,
+    _capturer: lanvox_video::LinuxRawFrameCapturer,
+    ingress: lanvox_video::LinuxRawCaptureIngress,
+    gate: lanvox_video::CaptureGate,
+    ticket: Option<lanvox_video::LinuxRawBufferTicket>,
+}
+
+impl BoundRawProbe {
+    fn new(authority: CaptureAuthority, binding: lanvox_video::CaptureAuthorityBinding) -> Self {
+        use lanvox_video::*;
+        let (capturer, ingress, gate) = prepare_linux_raw_capture_with_authority(
+            LinuxRawCaptureOptions {
+                max_native: CaptureSize {
+                    width: 2,
+                    height: 2,
+                },
+                max_fps: 30,
+            },
+            binding,
+        )
+        .unwrap();
+        let slot = ingress.slot_handle();
+        gate.install_observer(Arc::new(move |_| slot.clear()))
+            .unwrap();
+        ingress
+            .format_ready(
+                1,
+                CaptureSize {
+                    width: 2,
+                    height: 2,
+                },
+                LinuxRawFormat::Rgba,
+            )
+            .unwrap();
+        let ticket = ingress
+            .reserve_buffer(1)
+            .expect("live operation must issue ticket");
+        assert!(authority.is_current());
+        assert_eq!(gate.terminal_reason(), None);
+        Self {
+            authority,
+            _capturer: capturer,
+            ingress,
+            gate,
+            ticket: Some(ticket),
+        }
+    }
+
+    fn assert_revoked(&mut self) {
+        use lanvox_video::*;
+        assert!(!self.authority.is_current());
+        assert_eq!(
+            self.gate.terminal_reason(),
+            Some(CaptureCloseReason::OwnerFailed)
+        );
+        if let Some(ticket) = self.ticket.take() {
+            assert!(!self
+                .ingress
+                .submit_rows(
+                    ticket,
+                    LinuxRawLayout {
+                        size: CaptureSize {
+                            width: 2,
+                            height: 2
+                        },
+                        format: LinuxRawFormat::Rgba,
+                        row_stride: 8,
+                        chunk_offset: 0,
+                        chunk_size: 16,
+                    },
+                    &[5; 16]
+                )
+                .unwrap());
+        }
+        assert!(self.ingress.reserve_buffer(1).is_none());
+    }
+}
+
 // C7c: real GTK acquisition + original parent capability + actual portal actor
 // and supervisor. Tokio uses the same thread that owns all GTK objects.
 async fn combined_drive<F: std::future::Future>(
@@ -2501,7 +2623,10 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
     use std::task::{Context, Waker};
-    let (mut parent, lease) = TestParentOwner::begin(application);
+    let (authority, binding) = CaptureAuthority::pair();
+    let (mut parent, lease) =
+        TestParentOwner::begin_with_authority(application, Some(authority.clone()));
+    let mut raw = BoundRawProbe::new(authority, binding);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2534,6 +2659,7 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_pending());
+    raw.assert_revoked();
     // This is an actual Close handler barrier, not just local enqueue/ingress.
     combined_drive(&mut parent, fake.observed.entered.notified()).await;
     assert!(
@@ -2577,7 +2703,10 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
 async fn combined_unmap_pending_open(application: &gtk::Application) {
     use super::super::linux_portal_parent::{combined_fixture::TestParentOwner, ParentError};
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
-    let (mut parent, lease) = TestParentOwner::begin(application);
+    let (authority, binding) = CaptureAuthority::pair();
+    let (mut parent, lease) =
+        TestParentOwner::begin_with_authority(application, Some(authority.clone()));
+    let mut raw = BoundRawProbe::new(authority, binding);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2597,7 +2726,8 @@ async fn combined_unmap_pending_open(application: &gtk::Application) {
     assert_eq!(session.status(), SessionStatus::AcquiringRemote);
     assert!(parent.registered());
     parent.unmap();
-    // No await/pump between actual GTK unmap and authoritative composite query.
+    raw.assert_revoked(); // No await, GTK pump, session query or cancel first.
+                          // No await/pump between actual GTK unmap and authoritative composite query.
     let reason = EndReason::Parent(ParentError::SurfaceInvalidated);
     assert_eq!(session.status(), SessionStatus::Ended(reason));
     assert!(!session.is_remote_current());
@@ -2624,7 +2754,10 @@ async fn combined_unmap_pending_open(application: &gtk::Application) {
 async fn combined_remote_closed(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
-    let (mut parent, lease) = TestParentOwner::begin(application);
+    let (authority, binding) = CaptureAuthority::pair();
+    let (mut parent, lease) =
+        TestParentOwner::begin_with_authority(application, Some(authority.clone()));
+    let mut raw = BoundRawProbe::new(authority, binding);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2668,6 +2801,7 @@ async fn combined_remote_closed(application: &gtk::Application) {
     // owner notices Closed/actor completion and cleans up autonomously.
     let mut receipt = session.observe_cleanup();
     let cleanup = combined_drive(&mut parent, receipt.wait()).await.unwrap();
+    raw.assert_revoked(); // receipt processing, without status/cancel rescue
     assert_eq!(session.status(), SessionStatus::Ended(reason));
     assert!(!session.is_remote_current());
     combined_cleanup(cleanup, reason, &fake);
@@ -2686,7 +2820,10 @@ async fn combined_remote_closed(application: &gtk::Application) {
 async fn combined_unpolled_stop_drop(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason};
-    let (mut parent, lease) = TestParentOwner::begin(application);
+    let (authority, binding) = CaptureAuthority::pair();
+    let (mut parent, lease) =
+        TestParentOwner::begin_with_authority(application, Some(authority.clone()));
+    let mut raw = BoundRawProbe::new(authority, binding);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2711,6 +2848,7 @@ async fn combined_unpolled_stop_drop(application: &gtk::Application) {
     // No pin, poll, explicit cancel, or synthetic worker. Dropping the actual
     // consuming async future must drop its captured real session and revoke it.
     drop(session.stop_and_wait());
+    raw.assert_revoked();
     combined_drive(&mut parent, fake.observed.entered.notified()).await;
     assert!(receipt.snapshot().is_none(), "actual portal Close is held");
     assert!(parent.registered());
@@ -2728,6 +2866,7 @@ async fn combined_unpolled_stop_drop(application: &gtk::Application) {
     assert_eq!(parent.release_commands(), 0);
     fake.observed.release.send_replace(true);
     let cleanup = combined_drive(&mut parent, receipt.wait()).await.unwrap();
+    raw.assert_revoked(); // receipt processing, without status/cancel rescue
     assert_eq!(receipt.snapshot(), Some(Ok(cleanup)));
     combined_cleanup(cleanup, EndReason::Cancelled, &fake);
     assert!(!parent.registered());
@@ -2739,7 +2878,10 @@ async fn combined_unpolled_stop_drop(application: &gtk::Application) {
 async fn combined_owner_replacement(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
-    let (mut parent, lease) = TestParentOwner::begin(application);
+    let (authority, binding) = CaptureAuthority::pair();
+    let (mut parent, lease) =
+        TestParentOwner::begin_with_authority(application, Some(authority.clone()));
+    let mut raw = BoundRawProbe::new(authority, binding);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
     let fake = FakePortal::start_with_parent(
         &address,
@@ -2784,6 +2926,7 @@ async fn combined_owner_replacement(application: &gtk::Application) {
     // No status query/cancel/stop after replacement: only the existing actor
     // completion/portal change observations may wake production supervision.
     let cleanup = combined_drive(&mut parent, receipt.wait()).await.unwrap();
+    raw.assert_revoked(); // receipt processing, without status/cancel rescue
     let reason = EndReason::Portal(PortalError::OwnerChanged);
     combined_cleanup(cleanup, reason, &fake);
     assert_eq!(session.status(), SessionStatus::Ended(reason));
@@ -2852,4 +2995,46 @@ async fn private_x11_parent_portal_session_lifecycle() {
     })
     .await
     .expect("combined parent/portal matrix deadline");
+}
+
+#[tokio::test]
+async fn authority_actor_abort_before_first_poll_revokes_before_completion_closes() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    let (task, mut completion) =
+        spawn_observed_actor_with_authority(std::future::pending(), Some(authority.clone()));
+    assert!(authority.is_current());
+    task.abort();
+    completion.terminated().await;
+    assert!(!authority.is_current());
+    assert!(task.await.is_err());
+}
+
+#[tokio::test]
+async fn authority_actor_outside_lock_panic_revokes_before_completion_closes() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    let (task, mut completion) = spawn_observed_actor_with_authority(
+        async { panic!("controlled outside-lock actor panic") },
+        Some(authority.clone()),
+    );
+    let operation = OwnedScreenCast {
+        authority: Some(authority.clone()),
+        id: 1,
+        acquisition: Acquisition::Remote,
+        shared: Arc::new(Mutex::new(Shared {
+            changed: watch::channel(()).0,
+            status: PortalStatus::Pending,
+            revoked: false,
+            remote: None,
+        })),
+        cancel: watch::channel(false).0,
+        task: Some(task),
+        completion: completion.clone(),
+    };
+    completion.terminated().await;
+    assert!(!authority.is_current());
+    // Only after proving fail-closed do we request the real retained join.
+    assert_eq!(
+        operation.retained_stop().wait().await,
+        Ok(PortalJoinOutcome::ActorFailed)
+    );
 }

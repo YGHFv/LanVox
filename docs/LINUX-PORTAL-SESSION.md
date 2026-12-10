@@ -30,3 +30,10 @@ retained owner 顺序执行：关闭联合授权，释放 owned remote FD 并 aw
 
 所有旧 vault/C2/C3/C4/C5 门槛保持独立且在 `123478e` 通过；该 SHA 因根/legacy 的视频恢复计数等待失败而跳过打包。当前格式、脚本参数/语法和 actionlint 通过不等于目标平台编译、Tauri 调度器或真实 portal/pixels 验收。Wayland、原生 PipeWire worker、raw buffer、编码/QUIC、客户端连接、D01–D12 和长期性能目标继续待办。
 主控实际执行了四种 runner 模式的隔离守卫 self-test，每种拒绝八个无效样本，并拒绝两种新增冲突模式；没有启动总线/Xvfb/Cargo。首次草稿为 CRLF 导致 Bash heredoc 语法失败，规范 LF 后实际检查通过。此失败和修正日志均本地保留。
+
+
+## C8c 原始采集 authority 接线（Linux 待验）
+
+内部授权入口在原 parent dispatch 前创建一次绑定，同一不可重开 authority 经实际 ParentLease、portal actor 和 retained session owner 传递到核心 raw source。它把原 GTK/portal 撤权直接带入原始 source/stamp 检查，避免只等 supervisor 通知才拒绝旧票据。原始生命周期原因独立于共同 token，完成回执仍要求实际 join；详见[采集授权合同](CAPTURE-AUTHORITY.md)。
+
+源码与扩展后的六组真实联合矩阵已集成，本地纯 helper/parent 测试通过，但 C8c 不包含在 `123478e` 或 `2022e68` 的 CI 中。精确 `2022e68` 的 Tauri 普通测试 **160 passed / 6 ignored**，严格 Clippy 在前置 FD import 模块的重复 cfg 属性处失败；因此联合六案例、vault/C2/C3/C4/C5 和 `.deb` 均跳过。该 SHA 不能作为 C8c 的原生验证。删除重复内部 cfg 的最小修复已在下一工作树切片，仍需新精确 SHA 的完整 Linux lint、联合原生门槛和包检查。产品命令、原生 PipeWire 帧与系统发送仍未接入。

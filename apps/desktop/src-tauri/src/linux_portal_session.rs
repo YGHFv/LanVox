@@ -2,6 +2,8 @@
 //! RemoteReady is a held portal descriptor, never product CaptureReady.
 #![allow(dead_code)]
 
+use super::linux_capture_authority::{self as authority, AuthorityGuard};
+use lanvox_video::{CaptureAuthority, CaptureAuthorityBinding};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,6 +57,7 @@ struct State {
 }
 
 struct Shared {
+    authority: Option<CaptureAuthority>,
     state: Mutex<State>,
     changed: watch::Sender<()>,
     cancel: watch::Sender<bool>,
@@ -62,6 +65,7 @@ struct Shared {
 
 impl Shared {
     fn end(&self, reason: EndReason) -> EndReason {
+        authority::invalidate(&self.authority);
         let reason = {
             let mut state = self.state.lock().unwrap();
             match state.status {
@@ -87,18 +91,18 @@ impl Shared {
             && (state.parent.is_none() || state.portal.is_none() || state.actor.is_none());
         let failure = if incomplete_remote {
             Some(EndReason::SupervisorFailed)
-        } else if state
+        } else if let Some(reason) = state
             .parent
             .as_ref()
-            .is_some_and(|parent| !parent.is_current())
+            .and_then(ParentAuthorization::original_failure)
         {
-            Some(EndReason::Parent(ParentError::SurfaceInvalidated))
+            Some(EndReason::Parent(reason))
         } else if let Some(portal) = &state.portal {
             // Normal actor exit follows its terminal status. Preserve that
             // concrete portal reason before using completion as a fallback.
             portal_failure(
                 portal.status(),
-                portal.is_current(),
+                portal.original_current(),
                 state.actor.as_ref().is_none_or(ActorCompletion::is_running),
                 state.status == SessionStatus::RemoteReady,
             )
@@ -112,15 +116,32 @@ impl Shared {
             None
         };
         if let Some(reason) = failure {
+            authority::invalidate(&self.authority);
             state.status = SessionStatus::Ended(reason);
         }
-        let status = state.status;
+        // An atomic common revocation does not identify which owner failed.
+        // Fail closed without latching a fabricated cause ahead of its publisher.
+        let status = if failure.is_none() && !authority::current(&self.authority) {
+            SessionStatus::Ended(EndReason::SupervisorFailed)
+        } else {
+            state.status
+        };
         drop(state);
         if failure.is_some() {
             self.changed.send_replace(());
             self.cancel.send_replace(true);
         }
         status
+    }
+
+    // Cleanup cause selection ignores the non-latching common-token fallback.
+    // Only original observations or an explicit end publication name the cause.
+    fn recorded_failure(&self) -> Option<EndReason> {
+        let _ = self.status();
+        match self.state.lock().unwrap().status {
+            SessionStatus::Ended(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     fn advance(&self, next: SessionStatus) {
@@ -133,6 +154,7 @@ impl Shared {
     }
 
     fn cancel(&self) {
+        authority::invalidate(&self.authority);
         // Preserve a previously authoritative terminal reason before cancellation.
         let _ = self.status();
         // Close the composite gate before waking the retained cleanup owner.
@@ -197,14 +219,27 @@ impl OwnedPortalSession {
         Ok(Self::from_parent(parent, Connection::session()))
     }
 
+    /// Creates the common one-way authority before original-window dispatch.
+    /// The binding must be consumed by the real raw source; abandoning it revokes.
+    pub fn begin_authorized(
+        original: tauri::WebviewWindow,
+    ) -> Result<(Self, CaptureAuthorityBinding), ParentError> {
+        tokio::runtime::Handle::try_current().map_err(|_| ParentError::Unavailable)?;
+        let (authority, binding) = CaptureAuthority::pair();
+        let parent = ParentLease::begin_with_authority(original, Some(authority))?;
+        Ok((Self::from_parent(parent, Connection::session()), binding))
+    }
+
     // A connector future creates exactly one dedicated connection. The same
     // production owner is used for a future private-address integration fixture.
     fn from_parent(
         parent: ParentLease,
         connect: impl Future<Output = zbus::Result<Connection>> + Send + 'static,
     ) -> Self {
+        let authority = parent.authority();
         let (cancel, cancellation) = watch::channel(false);
         let shared = Arc::new(Shared {
+            authority: authority.clone(),
             state: Mutex::new(State {
                 status: SessionStatus::AcquiringParent,
                 parent: None,
@@ -215,17 +250,16 @@ impl OwnedPortalSession {
             cancel,
         });
         let owner_state = shared.clone();
-        let owner = RetainedTask::spawn(async move {
-            Owner {
-                parent,
-                shared: owner_state,
-                cancel: cancellation,
-                portal: None,
-                connection: None,
-            }
-            .run(connect)
-            .await
-        });
+        // Construct the owner guard before spawn, not inside its first poll.
+        let work = Owner {
+            _authority_guard: AuthorityGuard::new(authority.clone()),
+            parent,
+            shared: owner_state,
+            cancel: cancellation,
+            portal: None,
+            connection: None,
+        };
+        let owner = RetainedTask::spawn_with_authority(work.run(connect), authority);
         let changes = shared.changed.subscribe();
         Self {
             shared,
@@ -292,6 +326,8 @@ impl PortalOwner {
 }
 
 struct Owner {
+    // First field drops before any original owner/connection on unwinding.
+    _authority_guard: AuthorityGuard,
     parent: ParentLease,
     shared: Arc<Shared>,
     cancel: watch::Receiver<bool>,
@@ -307,10 +343,7 @@ impl Owner {
         let reason = self.acquire_and_wait(connect).await;
         // An actor completion/cancellation wake can race a concrete terminal
         // publication. Prefer the authoritative reason before latching fallback.
-        let reason = match self.shared.status() {
-            SessionStatus::Ended(reason) => reason,
-            _ => reason,
-        };
+        let reason = self.shared.recorded_failure().unwrap_or(reason);
         let reason = self.shared.end(reason);
         let portal = match self.portal.take() {
             Some(owner) => Some(owner.stop_and_wait().await),
@@ -365,7 +398,7 @@ impl Owner {
         let connection = tokio::select! {
             biased;
             _ = cancelled(&mut self.cancel) => return EndReason::Cancelled,
-            _ = authorization.invalidated() => return EndReason::Parent(ParentError::SurfaceInvalidated),
+            _ = authorization.original_invalidated() => return EndReason::Parent(ParentError::SurfaceInvalidated),
             result = tokio::time::timeout(CONNECT_TIMEOUT, connect) => match result {
                 Ok(Ok(connection)) => connection,
                 Ok(Err(_)) => return EndReason::ConnectionFailed,
@@ -373,14 +406,17 @@ impl Owner {
             },
         };
         self.connection = Some(connection.clone());
-        if let SessionStatus::Ended(reason) = self.shared.status() {
+        if let Some(reason) = self.shared.recorded_failure() {
             return reason;
         }
-        let operation =
-            match OwnedScreenCast::start_remote(connection, identifier.as_str().to_owned()) {
-                Ok(operation) => operation,
-                Err(error) => return EndReason::Portal(error),
-            };
+        let operation = match OwnedScreenCast::start_remote_with_authority(
+            connection,
+            identifier.as_str().to_owned(),
+            self.shared.authority.clone(),
+        ) {
+            Ok(operation) => operation,
+            Err(error) => return EndReason::Portal(error),
+        };
         let mut observation = operation.observe();
         let mut completion = operation.observe_completion();
         {
@@ -391,7 +427,7 @@ impl Owner {
         self.portal = Some(PortalOwner::Acquiring(operation));
         self.shared.advance(SessionStatus::AcquiringRemote);
         loop {
-            if let SessionStatus::Ended(reason) = self.shared.status() {
+            if let Some(reason) = self.shared.recorded_failure() {
                 return reason;
             }
             match observation.status() {
@@ -400,7 +436,7 @@ impl Owner {
                     if matches!(self.portal, Some(PortalOwner::Acquiring(_))) =>
                 {
                     // Recheck immediately before transfer and again after it.
-                    if let SessionStatus::Ended(reason) = self.shared.status() {
+                    if let Some(reason) = self.shared.recorded_failure() {
                         return reason;
                     }
                     let Some(PortalOwner::Acquiring(operation)) = self.portal.take() else {
@@ -413,7 +449,7 @@ impl Owner {
                             return EndReason::Portal(error);
                         }
                     }
-                    if let SessionStatus::Ended(reason) = self.shared.status() {
+                    if let Some(reason) = self.shared.recorded_failure() {
                         return reason;
                     }
                     self.shared.advance(SessionStatus::RemoteReady);
@@ -423,11 +459,8 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = cancelled(&mut self.cancel) => return EndReason::Cancelled,
-                _ = authorization.invalidated() => return EndReason::Parent(ParentError::SurfaceInvalidated),
-                _ = completion.terminated() => return match self.shared.status() {
-                    SessionStatus::Ended(reason) => reason,
-                    _ => EndReason::PortalActorTerminated,
-                },
+                _ = authorization.original_invalidated() => return EndReason::Parent(ParentError::SurfaceInvalidated),
+                _ = completion.terminated() => return self.shared.recorded_failure().unwrap_or(EndReason::PortalActorTerminated),
                 _ = observation.changed() => {},
             }
         }

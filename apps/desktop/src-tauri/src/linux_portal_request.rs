@@ -20,7 +20,9 @@ use zbus::{
     Variant,
 };
 
+use super::linux_capture_authority::{self as authority, AuthorityFuture, AuthorityGuard};
 use super::linux_retained_task::RetainedTask;
+use lanvox_video::CaptureAuthority;
 
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
@@ -94,6 +96,7 @@ struct Shared {
 /// Dropping this handle requests cancellation; the retained owner task continues
 /// bounded cleanup. Only stop_and_wait acknowledges the joined local owner.
 pub(super) struct OwnedScreenCast {
+    authority: Option<CaptureAuthority>,
     id: u64,
     acquisition: Acquisition,
     shared: Arc<Mutex<Shared>>,
@@ -115,11 +118,32 @@ impl OwnedScreenCast {
         Self::start_with(connection, parent, Acquisition::Remote)
     }
 
+    pub fn start_remote_with_authority(
+        connection: Connection,
+        parent: String,
+        authority: Option<CaptureAuthority>,
+    ) -> Result<Self, PortalError> {
+        Self::start_with_authority(connection, parent, Acquisition::Remote, authority)
+    }
+
     fn start_with(
         connection: Connection,
         parent: String,
         acquisition: Acquisition,
     ) -> Result<Self, PortalError> {
+        Self::start_with_authority(connection, parent, acquisition, None)
+    }
+
+    fn start_with_authority(
+        connection: Connection,
+        parent: String,
+        acquisition: Acquisition,
+        authority: Option<CaptureAuthority>,
+    ) -> Result<Self, PortalError> {
+        let guard = AuthorityGuard::new(authority.clone());
+        if !authority::current(&authority) {
+            return Err(PortalError::Cancelled);
+        }
         if parent.len() > 512
             || !(parent.starts_with("x11:") || parent.starts_with("wayland:"))
             || parent
@@ -140,15 +164,28 @@ impl OwnedScreenCast {
         }));
         let (cancel, receiver) = watch::channel(false);
         let state = shared.clone();
-        let (task, completion) = spawn_observed_actor(async move {
-            let mut owner = Owner::new(connection, receiver, state, id, acquisition);
-            let result = owner.run(parent).await;
-            if let Err(reason) = result {
-                owner.revoke(reason);
-            }
-            owner.cleanup().await
-        });
+        let actor_authority = authority.clone();
+        let (task, completion) = spawn_observed_actor_with_authority(
+            async move {
+                let mut owner = Owner::new_with_authority(
+                    connection,
+                    receiver,
+                    state,
+                    id,
+                    acquisition,
+                    actor_authority,
+                );
+                let result = owner.run(parent).await;
+                if let Err(reason) = result {
+                    owner.revoke(reason);
+                }
+                owner.cleanup().await
+            },
+            authority.clone(),
+        );
+        guard.disarm();
         Ok(Self {
+            authority,
             id,
             acquisition,
             shared,
@@ -163,16 +200,17 @@ impl OwnedScreenCast {
     }
 
     pub fn observe(&self) -> PortalObservation {
-        PortalObservation::new(self.shared.clone())
+        PortalObservation::new_with_authority(self.shared.clone(), self.authority.clone())
     }
 
     pub fn status(&self) -> PortalStatus {
         self.shared.lock().unwrap().status.clone()
     }
     pub fn is_current(&self) -> bool {
-        !self.shared.lock().unwrap().revoked
+        !self.shared.lock().unwrap().revoked && authority::current(&self.authority)
     }
     pub fn cancel(&self) {
+        authority::invalidate(&self.authority);
         let mut state = self.shared.lock().unwrap();
         // Synchronous cancellation owns only an unclaimed slot. A transferred
         // FD belongs to its recipient, which must stop/drop its native owner.
@@ -212,7 +250,7 @@ impl OwnedScreenCast {
         if let PortalStatus::Ended(reason) = &state.status {
             return Err(*reason);
         }
-        if state.revoked || *self.cancel.borrow() {
+        if !authority::current(&self.authority) || state.revoked || *self.cancel.borrow() {
             return Err(PortalError::Cancelled);
         }
         if self.acquisition != Acquisition::Remote {
@@ -232,7 +270,8 @@ impl OwnedScreenCast {
     /// returning; dropping or cancelling a receipt waiter cannot abort cleanup.
     pub fn retained_stop(self) -> RetainedTask<PortalJoinOutcome> {
         self.cancel();
-        RetainedTask::spawn(self.stop_and_wait_joined())
+        let authority = self.authority.clone();
+        RetainedTask::spawn_with_authority(self.stop_and_wait_joined(), authority)
     }
 
     async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
@@ -261,12 +300,15 @@ impl Drop for OwnedScreenCast {
 fn spawn_observed_actor(
     work: impl Future<Output = CleanupOutcome> + Send + 'static,
 ) -> (JoinHandle<CleanupOutcome>, ActorCompletion) {
+    spawn_observed_actor_with_authority(work, None)
+}
+
+fn spawn_observed_actor_with_authority(
+    work: impl Future<Output = CleanupOutcome> + Send + 'static,
+    authority: Option<CaptureAuthority>,
+) -> (JoinHandle<CleanupOutcome>, ActorCompletion) {
     let (sender, changes) = watch::channel(());
-    let task = tokio::spawn(async move {
-        // Captured before polling; abort-before-first-poll also drops sender.
-        let _completion_sender = sender;
-        work.await
-    });
+    let task = tokio::spawn(AuthorityFuture::new(authority, work, sender));
     (task, ActorCompletion { changes })
 }
 
@@ -299,14 +341,23 @@ pub(super) enum PortalJoinOutcome {
 /// then inspect status; changes can coalesce and do not extend authorization.
 #[derive(Clone)]
 pub(super) struct PortalObservation {
+    authority: Option<CaptureAuthority>,
     shared: Arc<Mutex<Shared>>,
     changes: watch::Receiver<()>,
 }
 
 impl PortalObservation {
     fn new(shared: Arc<Mutex<Shared>>) -> Self {
+        Self::new_with_authority(shared, None)
+    }
+
+    fn new_with_authority(shared: Arc<Mutex<Shared>>, authority: Option<CaptureAuthority>) -> Self {
         let changes = shared.lock().unwrap().changed.subscribe();
-        Self { shared, changes }
+        Self {
+            shared,
+            changes,
+            authority,
+        }
     }
 
     pub fn status(&self) -> PortalStatus {
@@ -314,6 +365,12 @@ impl PortalObservation {
     }
 
     pub fn is_current(&self) -> bool {
+        !self.shared.lock().unwrap().revoked && authority::current(&self.authority)
+    }
+
+    // Original portal reason/admission only, for composite reason precedence.
+    // This never authorizes a frame or transfers a descriptor.
+    pub fn original_current(&self) -> bool {
         !self.shared.lock().unwrap().revoked
     }
 
@@ -348,7 +405,11 @@ impl OwnedPortalRemote {
     /// receipt clone to retry waiting after cancellation. Requires live Tokio.
     pub fn retained_stop(mut self) -> RetainedTask<PortalJoinOutcome> {
         self.cancel();
-        RetainedTask::spawn(self.stop_and_wait_joined())
+        let authority = self
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.authority.clone());
+        RetainedTask::spawn_with_authority(self.stop_and_wait_joined(), authority)
     }
 
     async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
@@ -377,6 +438,9 @@ impl OwnedPortalRemote {
     }
 
     pub fn cancel(&mut self) {
+        if let Some(lease) = &self.lease {
+            authority::invalidate(&lease.authority);
+        }
         drop(self.fd.take());
         if let Some(lease) = &self.lease {
             lease.cancel();
@@ -402,6 +466,7 @@ impl Drop for OwnedPortalRemote {
 }
 
 struct Owner {
+    authority: Option<CaptureAuthority>,
     connection: Connection,
     cancel: watch::Receiver<bool>,
     shared: Arc<Mutex<Shared>>,
@@ -421,6 +486,12 @@ struct Owner {
     version: u32,
 }
 
+impl Drop for Owner {
+    fn drop(&mut self) {
+        authority::invalidate(&self.authority);
+    }
+}
+
 impl Owner {
     fn new(
         connection: Connection,
@@ -429,7 +500,19 @@ impl Owner {
         id: u64,
         acquisition: Acquisition,
     ) -> Self {
+        Self::new_with_authority(connection, cancel, shared, id, acquisition, None)
+    }
+
+    fn new_with_authority(
+        connection: Connection,
+        cancel: watch::Receiver<bool>,
+        shared: Arc<Mutex<Shared>>,
+        id: u64,
+        acquisition: Acquisition,
+        authority: Option<CaptureAuthority>,
+    ) -> Self {
         Self {
+            authority,
             connection,
             cancel,
             shared,
@@ -450,6 +533,7 @@ impl Owner {
         }
     }
     fn revoke(&mut self, reason: PortalError) {
+        authority::invalidate(&self.authority);
         self.reason.get_or_insert(reason);
         let mut state = self.shared.lock().unwrap();
         drop(state.remote.take());
@@ -463,7 +547,7 @@ impl Owner {
         // Release the watch read guard before taking Shared: cancel() holds
         // Shared while updating the watch value, so reverse nesting can block.
         let cancelled = *self.cancel.borrow();
-        cancelled || self.shared.lock().unwrap().revoked
+        !authority::current(&self.authority) || cancelled || self.shared.lock().unwrap().revoked
     }
 
     async fn run(&mut self, parent: String) -> Result<(), PortalError> {
@@ -593,13 +677,14 @@ impl Owner {
         stream: PortalStream,
         remote: Option<OwnedFd>,
     ) -> Result<(), PortalError> {
+        let publication = AuthorityGuard::new(self.authority.clone());
         if remote.is_some() {
             // Open's Message has dropped. Apply queued invalidations again
             // before installing the sole application resource slot.
             self.drain_queued()?;
         }
         let mut state = self.shared.lock().unwrap();
-        if state.revoked || *self.cancel.borrow() {
+        if !authority::current(&self.authority) || state.revoked || *self.cancel.borrow() {
             return Err(PortalError::Cancelled);
         }
         if state.remote.is_some() {
@@ -612,6 +697,7 @@ impl Owner {
         });
         state.status = PortalStatus::Ready(stream);
         state.changed.send_replace(());
+        publication.disarm();
         Ok(())
     }
 
@@ -650,8 +736,11 @@ impl Owner {
                 return Err(error);
             }
         };
-        self.check_reply(&reply)?;
-        remote_fd(reply)
+        if let Err(error) = self.check_reply(&reply) {
+            self.revoke(error);
+            return Err(error);
+        }
+        remote_fd_with_authority(reply, self.authority.clone())
     }
 
     async fn resolve_owner(&mut self) -> Result<String, PortalError> {
@@ -962,6 +1051,7 @@ impl Owner {
     }
 
     async fn cleanup(&mut self) -> CleanupOutcome {
+        authority::invalidate(&self.authority);
         // Defensive disposal even if cleanup entered after earlier revocation.
         drop(self.shared.lock().unwrap().remote.take());
         let mut outcome = CleanupOutcome {
@@ -1015,6 +1105,16 @@ impl Owner {
 /// The raw exchange has already checked sender, serial and client destination.
 /// Consume the Message so its original ancillary references cannot escape here.
 fn remote_fd(reply: Message) -> Result<OwnedFd, PortalError> {
+    remote_fd_with_authority(reply, None)
+}
+
+fn remote_fd_with_authority(
+    reply: Message,
+    authority: Option<CaptureAuthority>,
+) -> Result<OwnedFd, PortalError> {
+    // On parse failure this local drops before the Message argument and its
+    // ancillary references. Successful duplication/transfer keeps admission open.
+    let parsing = AuthorityGuard::new(authority);
     let fd = {
         let body = reply.body();
         if reply.header().message_type() != zbus::message::Type::MethodReturn
@@ -1030,6 +1130,7 @@ fn remote_fd(reply: Message) -> Result<OwnedFd, PortalError> {
         // zbus deserialize duplicates fallibly; conversion to std only moves.
         OwnedFd::from(fd)
     };
+    parsing.disarm();
     drop(reply);
     Ok(fd)
 }

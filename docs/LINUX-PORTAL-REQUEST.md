@@ -1,12 +1,10 @@
 # Linux portal 请求协议层（Stage24C2 前置切片）
 
-## 当前状态（2026-12-11）：123478e 联合门槛通过，Linux 根与 legacy 失败，无新包
+## 当前状态（2026-12-11）：2022e68 四 job 闭合；Linux strict lint 失败，无新包
 
-精确 `123478e0f6a05c8251065ab206a0db71f274e554` 的 [CI 48618849028](https://github.com/YGHFv/LanVox/actions/runs/48618849028) 四 job 已结束：Windows、Android、Docker 成功；Linux 根与 legacy 均因房间自动连接测试的视频恢复累计计数等待超时失败。Tauri **150 passed / 0 failed / 6 ignored** 与严格 lint、十次 vault、C2/C3/C4 和 C5 诊断通过。
+精确 `2022e68c9af9b040c6ac9c3e9d459bdd95cf4714` 的 [CI 48622916122](https://github.com/YGHFv/LanVox/actions/runs/48622916122)：Windows、Android、Docker成功；Linux Tauri strict lint因 `linux_fd_import.rs:2` 与 `lib.rs:32` 重复 Linux `cfg` 失败。Windows core149/legacy138、Tauri118/6ignored；Linux root150、legacy139、Tauri160/6ignored均无测试失败，新增C8a 10项与C8b 10项+2 doctest通过。审计后本地已删除重复内层cfg，下一SHA待验证。
 
-C7c 联合门槛 **1 passed / 0 failed / 0 ignored**，六个实际完成标记齐全且自有进程回收确认；修复取得本 SHA 原生证据。Debian 构建/上传 **skipped**，无该 SHA 新包。完整计数、日志、视频恢复断言修正与 `54ca0c5`/`e87edf0` 失败、`9f124a7` 成功历史见[实施台账](IMPLEMENTATION-PLAN.md)。
-
-C8a 单次 FD import 与 C8b core authority 已审查并集成，包含它们及恢复断言修正的新精确 SHA CI 仍待执行，不能继承本轮门槛。Linux 系统屏幕发送继续禁用；原生 PipeWire、真实帧、Wayland、D01–D12 与长期性能未完成。
+Linux lint失败使vault10、C2/C3/C4、GTK/portal联合六组、C5和Debian构建/上传全部skipped；本SHA无新`.deb`。完整精确计数与`54ca0c5`、`9f124a7`、`e87edf0`历史见[实施台账](IMPLEMENTATION-PLAN.md)。C8c当前仅本地集成/独立审查与helper/core探针，未进精确SHA CI；下一拟推送含C8c、单行修复与状态docs，不含C8d1。Linux发送、PipeWire真实owner/帧、Wayland、D01–D12及长期性能仍未完成。
 
 ## 历史 54ca0c5（2026-12-11）：联合门槛失败，无新 Debian 包
 
@@ -82,4 +80,4 @@ bash scripts/test-linux-portal-request.sh
 
 测试源码覆盖服务缺失、Response/方法回复两种顺序、派发前取消、Create/Select/Start 在途取消和迟到注册、Drop 保留清理、Close 无 Response/无回复、重复响应、错误路径/session、提前 Closed、Ready 断连和 owner 丢失。新增源码覆盖 owner 替换、各阶段已知/自定义 Error、取消后的迟到 Error，以及同序号外来 Error/MethodReturn 后原 provider 仍可成功完成。外来方法回复以独立原始流观察实际 client ingress，不冒充 owner handler 的处理确认；既有 foreign signal 用例仍只有 yield 调度观察。上述矩阵已在 `167f13d` 的显式私有 bus 门槛通过；AddMatch 无回复、底层 writer 卡死及 wire flood 尚无完整覆盖。WSL 中的脚本与自有 bus smoke 只证明隔离监督流程，不代替 Rust 生命周期门槛。
 
-[C7c](LINUX-PORTAL-SESSION.md) 已在源码中连接原 GTK3 X11 父窗口租约与 portal，包含实际 portal join 与 parent release 回执，目标 Linux 编译/联合原生矩阵待新 SHA。后续仍需实现持有 remote FD 的原生 PipeWire owner、native join、SPA buffer 校验与回调内复制，再连接已有 raw ingress、H.264、认证 QUIC 和原绑定撤销机制。[C4 OpenPipeWireRemote 所有权合同](LINUX-PORTAL-REMOTE.md) 的生产/测试/runner/CI 已集成，包含真实 Open 后排队 Closed 的同队列屏障与实际同步发布函数测试。`c904d87` 四 job 与新 `.deb` 独立核验已通过，FD 解析及包含转交、EOF、排队 Closed 的 C4 私有 bus 矩阵已有显式执行证据；C5/C6 已在 `e87edf0` 通过 Linux 门槛，同轮 Windows PTT 失败；C7a/父窗口接口已在 `9f124a7` 取得 Linux 门槛证据，C7c 联合矩阵待新 SHA。Wayland/X11 授权交互、撤权、resize、实际像素和长期成本都需独立验收；完整 Stage24C 尚未完成。
+[C7c](LINUX-PORTAL-SESSION.md) 已在源码中连接原 GTK3 X11 父窗口租约与 portal，实际 portal join 与 parent release 回执、六组联合原生矩阵在精确 `123478e` Linux CI 通过 **1/0/0**，六个完成标记与自有进程回收确认齐全；后续 `2022e68` 因更早 strict lint 失败而将联合门槛 skipped。后续仍需实现持有 remote FD 的原生 PipeWire owner、native join、SPA buffer 校验与回调内复制，再连接已有 raw ingress、H.264、认证 QUIC 和原绑定撤销机制。[C4 OpenPipeWireRemote 所有权合同](LINUX-PORTAL-REMOTE.md) 的生产/测试/runner/CI 已集成，包含真实 Open 后排队 Closed 的同队列屏障与实际同步发布函数测试。`c904d87` 四 job 与新 `.deb` 独立核验已通过，FD 解析及包含转交、EOF、排队 Closed 的 C4 私有 bus 矩阵已有显式执行证据；C5/C6 已在 `e87edf0` 通过 Linux 门槛，同轮 Windows PTT 失败；C7a/父窗口接口已在 `9f124a7` 取得 Linux 门槛证据，C7c 联合矩阵待新 SHA。Wayland/X11 授权交互、撤权、resize、实际像素和长期成本都需独立验收；完整 Stage24C 尚未完成。

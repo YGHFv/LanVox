@@ -1,5 +1,7 @@
 //! Private retained join helper; no abort handle is exported.
 #![allow(dead_code)]
+use super::linux_capture_authority::AuthorityFuture;
+use lanvox_video::CaptureAuthority;
 use std::future::Future;
 use tokio::sync::watch;
 
@@ -18,12 +20,26 @@ impl<T: Clone + Send + Sync + 'static> RetainedTask<T> {
     /// Requires a live Tokio runtime. The reaper owns and actually awaits the
     /// worker JoinHandle even when all public result waiters are dropped.
     pub fn spawn(work: impl Future<Output = T> + Send + 'static) -> Self {
-        let worker = tokio::spawn(work);
+        Self::spawn_with_authority(work, None)
+    }
+
+    pub fn spawn_with_authority(
+        work: impl Future<Output = T> + Send + 'static,
+        authority: Option<CaptureAuthority>,
+    ) -> Self {
+        let worker = tokio::spawn(AuthorityFuture::new(authority.clone(), work, ()));
         let (sender, result) = watch::channel(None);
-        tokio::spawn(async move {
-            let joined = worker.await.map_err(|_| WorkerFailure::WorkerJoinFailed);
-            sender.send_replace(Some(joined));
-        });
+        let publish = sender.clone();
+        // Runtime destruction can drop the reaper before the worker. Both own
+        // revocation, and the last receipt sender lives outside the async body.
+        tokio::spawn(AuthorityFuture::new(
+            authority,
+            async move {
+                let joined = worker.await.map_err(|_| WorkerFailure::WorkerJoinFailed);
+                publish.send_replace(Some(joined));
+            },
+            sender,
+        ));
         Self { result }
     }
 

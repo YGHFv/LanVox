@@ -4,23 +4,17 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：123478e 联合门槛通过，Linux 根与 legacy 失败，无新包
+## 当前状态（2026-12-11）：2022e68 四 job 闭合；Linux strict Tauri lint 失败，无新包
 
-精确 `123478e0f6a05c8251065ab206a0db71f274e554` 的 [CI 48618849028](https://github.com/YGHFv/LanVox/actions/runs/48618849028) 四 job 已全部结束：Windows、Android 签名 APK/AAB、Docker 成功，Linux 失败，**不是全平台通过**。Windows 默认 core **149 passed / 0 failed**、legacy **138 passed / 0 failed**，房间自动连接视频恢复与 PTT 在两模式均明确通过；Tauri **118 passed / 0 failed / 6 ignored**，后续 lint、前端、安装包和上传成功。
+精确 `2022e68c9af9b040c6ac9c3e9d459bdd95cf4714` 的 [CI 48622916122](https://github.com/YGHFv/LanVox/actions/runs/48622916122) 四 job 已全部结束：Windows、Android 签名 APK/AAB、Docker 成功，Linux 失败。Windows core **149 passed / 0 failed**、legacy **138 passed / 0 failed**，PTT 与房间视频恢复均明确通过；Tauri **118 passed / 0 failed / 6 ignored**。Android、Docker 构建成功。
 
-Linux 根 core **149 passed / 1 failed**、legacy **138 passed / 1 failed**，两次均在 `room_presence_authenticates_names_and_starts_bidirectional_voice_automatically` 的 `voice_session_tests.rs:1105` 等待恢复后累计解码数达到 2 时超时。实际诊断均为 frame=3、keyframe=true、admitted=3/3、current=true，接收 packets=3、decoded=1、drops=0、keyframe_requested=false，两端 media binds=1。这不证明生产根因；同端点 cross-dial 连接替换可重建 decoder/计数，但本轮日志没有记录该交错。FEC 和 PTT 均明确通过，根严格 lint、可选 echo、Tauri **150 passed / 0 failed / 6 ignored** 和严格 lint 通过。六项联合会话纯测试包含在 150 内。
+Linux root core **150 passed / 0 failed**、legacy **139 passed / 0 failed**，FEC、PTT 与房间视频恢复明确通过；根 strict lint、optional echo 成功。C8a `linux_fd_import` 十项新增测试全部通过；C8b core authority 十项新增测试与两项 compile-fail doctest 通过。Linux Tauri **160 passed / 0 failed / 6 ignored**，但 strict Tauri lint 在 `linux_fd_import.rs:2` 报 duplicated `cfg(target_os="linux")`，与 `lib.rs:32` 外层模块 cfg 重复，CI `-D warnings` 因而失败（完整日志4011–4034）。审计后最小修复已在本地移除文件内层 cfg，保留 `lib.rs` 外层 cfg；该修复不属于2022e68 SHA，须由下一精确 SHA 验证。
 
-十次独立 vault 每份两个显式 native 测试通过；C2/C3/C4 各 **1 passed / 0 failed / 0 ignored**，自有进程回收确认。C7c 修复后联合 enclosing test **1 passed / 0 failed / 0 ignored**，并逐条记录六个完成标记：`ready_stop`、`abandoned_wait`、`unmap_pending_open`、`remote_closed`、`unpolled_stop_drop`、`owner_replacement`；runner 明确 `owned processes reaped`。六组不是另计六个 Rust 测试。历史 `54ca0c5` 匿名 GTK application 重复注册失败及其无包结果保留，不由本轮通过改写。
+严格 Tauri lint 失败后，vault十次、C2/C3/C4、C7联合 GTK/portal 六组、C5 和 Debian构建/上传均为 **skipped**。最终 artifacts清单没有该SHA的 Linux gate后续产物或 `.deb`；无新包 hash、检查或安装结果。完整最终收据、四份 job日志、gate artifact、artifact清单和分步结论位于 `.packaging/validation/2022e68/`，详见同目录 `AUDIT.md`。此前 `54ca0c5` Linux GTK失败与无包、`9f124a7`旧SHA成功包、`e87edf0` Windows PTT失败继续保留为各自历史，不改变本轮结果。
 
-C5 严格 C 编译、四独立案例和自有子进程回收通过，精确源码 hash 与实际加载库前后身份已交叉核对。early `NULL/95`、late `NULL/17` 均有界 `no_eof_in_350ms`，success disconnect 后 EOF，halfclose native error 与显式 disconnect 前 EOF。相关二进制/源包为 `0.3.48-1ubuntu3.2`；apt 本次事务没有安装 PipeWire daemon 包，此结论不扩展为全局进程断言。保持 `production_approved:false`。
+视频恢复测试已改成等待实际 remote preview 精确等于独立真实 decoder 生成的恢复帧；本机十次 exact-preview 与完整 legacy core **138 passed / 0 failed**、core strict clippy、双 workspace fmt、Node和diff检查通过。此改动在2022e68 Linux根/legacy实际通过，但 CI strict Tauri lint 阻断了之后各门槛。
 
-Debian 构建/上传 **skipped**，最终 artifact 清单没有本 SHA Linux 包，无新包 hash 或审核结果。最终收据、全部四 job 日志、十份 vault、C2/C3/C4、六标记联合日志与 C5 证据在 `.packaging/validation/123478e/`，详见 `AUDIT.md`。`9f124a7` 的成功包只属于历史 SHA。
-
-后续视频恢复测试已窄改为独立真实 decoder 生成预期，并等待实际 remote preview 精确匹配不同时间戳/像素的恢复 keyframe，保持原 3 秒、PLI、完整 admission 与 stop 断言。该修正经独立只读审查，本机十次独立 exact-preview 测试通过；随后本地全 legacy core **138 passed / 0 failed**、core 严格 clippy、两工作区 fmt、Node 检查与 diff 检查通过。这些本地结果不替代下一精确 SHA 的 Linux CI。旧测试本机十次也通过，未复现 CI 的具体调度。此修改不是已证实生产故障修复。
-
-下一切片 C8a 私有单次 FD import 与 C8b core CaptureAuthority 已审查并集成，尚无包含它们的新精确 SHA CI。C8b 本机实际 video suite **152 passed / 3 ignored** 与两项 doctest 通过属于本地验证；原始 authority、单次 binding、真实 raw/codec admission 不等于已接线 GTK/portal 或传输终点授权。新 SHA 必须独立通过编译、严格 lint、各原生门槛、跨平台 CI 与 Debian 审核。C8c 尚在本地设计实施中，不属于本次交付。
-
-Linux 系统屏幕发送继续禁用；原生 PipeWire owner、真实帧、Wayland、D01–D12 和长期性能仍未完成。以下历史状态仅表示当时，不覆盖顶部当前结果。
+C8a FD import 与 C8b CaptureAuthority 在2022e68实际 Linux普通/Tauri测试通过。C8c desktop 原始权限候选目前主工作树本地集成并经独立只读审查；主控报告 helper的11项 retained-task与25项 parent actual-core探针通过，另有实际 C8b rlib 的helper11项通过。C8c 尚未进入任何精确SHA CI，Linux GTK/portal原生矩阵未执行；下个拟交付 SHA 包含C8c、上述单行lint修复与状态文档，C8d1不纳入。它们都不能继承本轮被跳过的原生门槛。Linux系统屏幕发送继续禁用；原生PipeWire owner/帧、Wayland、D01–D12及长期性能仍未完成。
 
 ## 历史 54ca0c5（2026-12-11）：联合门槛失败，无新 Debian 包
 

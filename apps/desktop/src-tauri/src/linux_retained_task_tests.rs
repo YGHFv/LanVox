@@ -94,3 +94,39 @@ async fn cloned_result_observer_receives_actual_join_after_original_drop() {
         Ok(18)
     );
 }
+
+#[tokio::test]
+async fn bound_real_worker_join_receipt_follows_revocation() {
+    let (authority, _binding) = lanvox_video::CaptureAuthority::pair();
+    let mut task = RetainedTask::spawn_with_authority(async { 21_u32 }, Some(authority.clone()));
+    assert_eq!(task.wait().await, Ok(21));
+    assert!(!authority.is_current());
+}
+
+#[tokio::test]
+async fn bound_controlled_panic_reports_join_error_and_revokes() {
+    let (authority, _binding) = lanvox_video::CaptureAuthority::pair();
+    let mut task = RetainedTask::<()>::spawn_with_authority(
+        async { panic!("controlled outside-lock panic") },
+        Some(authority.clone()),
+    );
+    assert_eq!(task.wait().await, Err(WorkerFailure::WorkerJoinFailed));
+    assert!(!authority.is_current());
+}
+
+#[test]
+fn runtime_destruction_revokes_before_missing_receipt_is_observable() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (authority, _binding) = lanvox_video::CaptureAuthority::pair();
+    let task = {
+        let _runtime = runtime.enter();
+        RetainedTask::<()>::spawn_with_authority(std::future::pending(), Some(authority.clone()))
+    };
+    // No first poll for either task. Runtime shutdown is not a successful join.
+    assert!(authority.is_current());
+    drop(runtime);
+    assert_eq!(task.snapshot(), Some(Err(WorkerFailure::ReaperLost)));
+    assert!(!authority.is_current());
+}
