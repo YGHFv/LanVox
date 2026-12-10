@@ -8,6 +8,8 @@
 
 已在完整 Stage24C8 通过基线 `03b3d4058bbf0025147bfaf3ca990126785d8075` 上接入受 feature gate 保护的 C8d1 Linux 子进程 owner 生命周期诊断。诊断覆盖实际 child fixture、精确 wait/reap、取消与 deadline、固定 finalizer、异常后的 quarantine、隔离 subreaper 以及 parent-death SIGKILL 收据；它保持 `production_approved:false`，不接入 PipeWire、GTK/portal capture、Wayland 或 Linux 系统屏幕发送。
 
+精确 `2a6f684` 的 CI `48649328688` 因三个新增 Rust 文件缺少末尾换行而在 Windows/Linux 格式门槛失败，C8d1 与后续 Linux 门槛均未执行；Android 构建另因 `Cargo.lock` 直接依赖条目漂移失败。后续修复已补齐换行，并将 `libc` 锁依赖从 `lanvox-core` 移到 `lanvox-desktop`，待新精确 SHA 独立验证。
+
 C8d1 的 detached patch apply/hash 和独立静态语义审查已完成；新精确 SHA 的 Linux Cargo 编译、严格 lint、ignored 生命周期矩阵、parent-death fixture、四平台 CI 与 Debian 包审查仍待执行。Windows 主机没有可用 Cargo/rustc，不能把本地静态检查写成 Linux 通过。旧 SHA 的原生门槛和 `.deb` 不继承到本轮。D01–D12 真机授权、Wayland、PipeWire 真实帧链路和长期性能目标仍未完成。
 
 ## 历史 2022e68（2026-12-11）：四 job 闭合；Linux strict lint 失败，无新包

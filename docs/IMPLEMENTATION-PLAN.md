@@ -8,6 +8,8 @@
 
 基于已通过完整 Stage24C8 基线 `03b3d4058bbf0025147bfaf3ca990126785d8075`，本轮接入了 opt-in 的 C8d1 子进程 owner 生命周期诊断。该切片包含受 feature gate 保护的 Linux Rust owner/child wait 实验、实际 fixture child、隔离 runner、parent-death 收据和打包前 Linux CI 步骤。它只验证 child spawn、精确 wait/reap、取消/截止时间、固定 finalizer、异常 quarantine 以及父进程死亡信号；不连接 PipeWire、GTK capture、Wayland 或产品屏幕发送，`production_approved` 保持 `false`。
 
+精确 `2a6f68431bf126ea65b4f609fe3b3c578a14185f` 的 CI `48649328688` 已结束失败：Windows/Linux 仅在 Rust 格式检查发现三个新增文件缺少末尾换行，后续 C8d1、vault、C2–C5 和 Debian 均 skipped；Android APK/AAB 构建完成但锁文件守卫发现 `apps/desktop/src-tauri/Cargo.lock` 依赖条目漂移。已在后续工作树修复末尾换行，并把 `libc` 从错误的 `lanvox-core` 锁块移到 `lanvox-desktop` 锁块；这些修复尚未取得新精确 SHA 的 CI 证据。
+
 本轮尚未取得新精确 SHA 的 Linux 编译、严格 lint、实际 ignored 生命周期矩阵或 parent-death 执行结果；Windows 主机无可用 Cargo/rustc，不能以本地静态检查替代 Linux 门槛。C8d1 corrected CI patch 的 detached apply/hash 检查已通过，独立语义审查未发现具体 Rust 编译/lint 阻断。提交后必须等待新 CI 四 job 完成，并以实际收据决定是否继续修复；不能继承旧 SHA 的包或原生门槛。Linux 系统屏幕发送、PipeWire/Wayland、D01–D12 真机验收及长期性能仍未完成。
 
 ## 历史 2022e68（2026-12-11）：四 job 闭合；Linux strict Tauri lint 失败，无新包
