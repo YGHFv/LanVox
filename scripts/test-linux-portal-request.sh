@@ -252,11 +252,22 @@ def run():
         require(len(os.fsencode(fixture / "bus")) < 104, "Fixture Unix socket path is too long")
         # No include/servicedir/standard_session_servicedirs: no activation of a
         # user's portal or any other host service, including the absent test.
+        # The C2 adversarial cases must deliver foreign same-serial replies to
+        # the client. An allow rule defaults requested_reply to true, so the
+        # wildcard destination/sender rules alone silently reject those replies.
+        # Permit only reply message types on this owned, isolated test bus; the
+        # production adapter must still reject their foreign sender. C3 keeps
+        # its existing policy and does not need unsolicited replies.
+        reply_policy = "" if parent_x11 else '''
+<allow send_type="method_return" send_requested_reply="false"/>
+<allow send_type="error" send_requested_reply="false"/>
+<allow receive_type="method_return" receive_requested_reply="false"/>
+<allow receive_type="error" receive_requested_reply="false"/>'''
         config = fixture / "bus.conf"
         config.write_text(f'''<busconfig><type>session</type>
 <listen>{escape(env["DBUS_SESSION_BUS_ADDRESS"])}</listen><auth>EXTERNAL</auth>
 <policy context="default"><allow own="*"/><allow send_destination="*"/>
-<allow receive_sender="*"/></policy></busconfig>''', encoding="utf-8")
+<allow receive_sender="*"/>{reply_policy}</policy></busconfig>''', encoding="utf-8")
         pending.write_text("Owned process cleanup has not been confirmed.\n", encoding="utf-8")
         with (fixture / "bus.log").open("wb") as bus_log:
             bus = spawn_owned(["dbus-daemon", "--nofork", f"--config-file={config}"], children,

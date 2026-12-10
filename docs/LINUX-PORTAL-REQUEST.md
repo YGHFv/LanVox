@@ -6,6 +6,8 @@
 
 本切片尚未接入 GTK 父窗口导出、PipeWire、帧采集、ScreenShareManager 或产品入口，Linux 屏幕发送继续禁用。
 
+`8138928` 的 [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182) 已完成：Windows、Android、Docker 成功；Linux Tauri **127 passed / 4 ignored**、strict lint、凭据库十次独立验证及 C3 私有 Xvfb 成功，C2 失败并阻止 `.deb`。失败位于外来同序号回复的 client ingress 等待；私有 dbus-daemon 明确拒绝 `requested_reply=0` 的 Error。原 wildcard allow 默认只允许 requested replies，测试消息没有抵达客户端。现仅在 C2 自有总线配置中显式允许 MethodReturn/Error 的 unsolicited send/receive，保留生产 sender/serial/destination 校验、原超时和隔离监督。修复后的完整生命周期门槛仍待新 SHA Linux CI，不把 fixture 修复或既有普通测试当作原生成功。
+
 `8d19a5c` 的 [CI 48504364997](https://github.com/YGHFv/LanVox/actions/runs/48504364997) 根 core **150 passed**、legacy core **139 passed**、Tauri **121 passed / 4 ignored**。随后父窗口 `await_parent` 取消守卫的 capture 警告导致 Tauri strict lint 失败，vault、C2/C3 原生门槛及 `.deb` 未执行；这轮结果不能代替原生协议验证。
 
 调用者提供专用 zbus connection 和仍有效的父窗口标识；适配器不会自行连接用户 bus。它先订阅 owner 变化，再解析并固定原 unique owner，按 connection 的 unique sender 与单调 token 预测 Request/Session 路径。成功方法返回、信号 sender/header 和精确路径均检查；服务 owner 变化、Session.Closed、冲突重复 Response 或连接断开会撤销原操作，不向后继 provider 迁移。新增 Ready 后服务名被不同连接接管、旧 owner 定向清理及继任可新建回归，待原生门槛运行。

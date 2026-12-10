@@ -6,6 +6,8 @@ Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](htt
 
 ## 源码能力与设备边界
 
+最新已核对的 `8138928` / [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182)：Windows、Android、Docker 成功；Linux 编译、普通测试、严格 lint、固定 schema 十次独立 keyring 验证及 C3 私有 Xvfb 门槛成功。C2 外来回复测试被私有 bus 的 requested-reply 默认策略阻断，Linux job 失败，未生成新 `.deb`。C2 fixture 策略正在修复，完整 portal 生命周期仍待后继门槛；Linux 系统屏幕发送继续禁用。
+
 共享 Rust、Tauri/React 与软件编解码代码可以用于 Linux 构建，但当前平台能力仍有明确缺口：
 
 | 范围 | 当前源码事实与待验证项 |
@@ -13,7 +15,7 @@ Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](htt
 | 观看 | 共用软件 H.264 接收与 JPEG IPC/Canvas 存在；Linux GTK/WebKit 启动和实际观看尚无本阶段运行证据，不是 GPU 零拷贝或硬解 |
 | 语音 | CPAL 0.15.3 的 Linux 路径依赖 ALSA；原生录音、播放、路由、权限和设备生命周期仍需真实桌面验收，不是已实现的 PipeWire 原生后端 |
 | 屏幕发送 | Linux 原生 source 枚举与捕获尚未接入；不显示伪造 LIVE、不使用 Android JNI 或 Windows HWND 代替 portal |
-| 账户记忆 | Secret Service 固定槽、串行写删；隔离 keyring 单次通过后再次暴露属性校验失败，固定 schema 修复待十次独立资格验证；桌面提示与重启恢复待验收，缺失或锁定时保留内存会话 |
+| 账户记忆 | Secret Service 固定槽、串行写删；固定 schema 修复已在 `8138928` 通过十次独立资格验证；桌面提示与重启恢复待验收，缺失或锁定时保留内存会话 |
 | 平台操作 | Windows 全局 PTT、只读 HUD、GDI 子窗口、进程 loopback 不能作为 Linux 实现；macOS/iOS 工具链与客户端独立推进 |
 | AEC | Stage22B 可选软件 AEC 已接线；真实设备仍 Unaligned／保真旁路，不从 Linux 构建成功推定声学配对 |
 

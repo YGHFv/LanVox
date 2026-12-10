@@ -28,4 +28,4 @@ bash scripts/test-linux-portal-request.sh --parent-x11
 
 本机抽取实际 Control、OwnerTable、guard、等待 helper 和实际纯测试，以缓存 Tokio 依赖经 `rustc -D warnings` 编译运行 **12 passed**；另有 socket 解析器 **1 passed**。该 probe 不含 GTK，也不替代完整 Linux/Tauri 编译或真实窗口生命周期。最初的最小 guard stub probe 仅用于定位语言捕获行为，最终验证已使用生产等待 helper。
 
-修复后的严格 lint 和真实窗口生命周期结果仍待后继精确 SHA。本机脚本两模式的隔离守卫各 8 项通过，仅证明监督守卫，不等于 GTK 或 portal 验收。没有 Wayland export、真实 portal 对话框父窗口、系统屏幕像素或长期性能证据。
+修复后的 `8138928` 在 [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182) 通过 Tauri **127 passed / 4 ignored** 和严格 lint，显式 C3 `private_x11_parent_lifecycle` **1 passed / 0 ignored**，runner 确认自有进程全部回收。这是 GTK X11 私有显示器生命周期证据；同轮 C2 私有总线失败，Linux job 失败且未打包。本机脚本两模式的隔离守卫各 8 项通过仅证明监督守卫。没有 Wayland export、真实 portal 对话框父窗口、系统屏幕像素或长期性能证据。

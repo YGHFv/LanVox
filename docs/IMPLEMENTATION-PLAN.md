@@ -4,6 +4,16 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
+## 2026-12-11 阶段24接续：原生门槛核对与 C2 fixture 修复
+
+精确 `8138928e3279e6dcff9dea6060509546259c3ad3` 的 [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182) 已四 job 全结束：Windows、Android、Docker success，Linux failure。Linux 根测试/严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 和严格 lint 通过；十次独立 vault qualification 每次两个显式 native 测试均通过，首次完成固定 schema 与跨 mtime 回归资格；C3 自有 Xvfb **1 passed / 0 ignored**，进程回收确认。完整日志、十份 vault 日志和 run receipt 保存于本地 `.packaging/validation/8138928/`。
+
+C2 在 `linux_portal_request_tests.rs:765` 等待 foreign Error 实际 client ingress 时失败；dbus-daemon 明确以 `requested_reply=0` 拒收。私有总线 wildcard allow 的默认 requested-reply 限制挡住了测试注入。修复仅为 C2 fixture 的 MethodReturn/Error 显式增加 send/receive unsolicited reply 规则；C3 配置、生产 raw envelope 来源校验、超时与隔离/进程归属门槛保持原行为。后继 Linux 原生结果待收集，不以静态审查替代。该轮 `.deb` skipped，无新包可核验，旧包哈希不可继承。
+
+OpenPipeWireRemote 的 C4 所有权方案已经复审，仍只有本地设计；先收口本轮 C2，再实现 FD 获取/转交及独立生命周期门槛。Linux 系统屏幕发送保持禁用，Wayland、PipeWire、D01–D12 和长期性能目标继续待完成。每十分钟心跳最多十二小时用于本线程恢复检查，最新恢复点保留在 ignored checkpoints；不承诺宿主离线可运行。
+
+本机集中验证：WSL 预装 libdbus/dbus-daemon 的四案例真实 wire probe 复现旧策略拦截 foreign Error/MethodReturn、新策略两者实际抵达客户端，且后续 genuine 同 serial 回复仍抵达；这是总线策略证据，不能替代 Rust C2。两模式 runner 守卫各 **8 项**拒绝用例通过，内嵌 Python 语法、actionlint、diff-check 通过。DrvFS 的 0700/Unix socket 限制首次验证失败已保留；改在自有 WSL 原生临时目录验证并清理，未安装工具或修改用户 bus。源码、补丁、哈希和日志归档于 `.packaging/archives/20261211-stage24c2-policy/`，新提交/CI 状态另记。
+
 ## 2026-12-09 路线图顺序0：设备基线与恢复维护
 
 新增 [DEVICE-ACCEPTANCE.md](DEVICE-ACCEPTANCE.md)，固定 Windows↔Windows、Windows↔Android 及 Android 发送方向的 D01–D12 用例、来源校验、授权/停止/重入/旋转/后台/切网/伴音/反复启停/长期测量步骤和逐次记录模板。所有设备项目仍待验收；性能环节缺少计时或拷贝计数时明确记未测，不填入推算的优化收益。核对本地归档中 `a4e6541` 的精确 CI 48288673126 三 job 成功收据，以及远端 main 的文档基线 `cb71e93`；这些均为历史版本证据，不计为本切片的新 CI。

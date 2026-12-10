@@ -4,6 +4,8 @@
 
 ## 当前交付判断
 
+2026-12-11 接续核验：`8138928` 的 CI48507818182 四 job 已结束，Windows/Android/Docker 成功；Linux Tauri 普通测试与 strict lint、固定 schema 十次独立凭据验证、C3 自有 Xvfb 生命周期成功。C2 foreign reply 用例因私有 bus 拒收 unsolicited reply 失败，`.deb` 跳过；当前先修 fixture 策略并重新收集原生门槛，再进入 C4 owned OpenPipeWireRemote。C4 仍只有设计，PipeWire、Wayland、D01–D12 与长期性能目标均未完成。下文历史待验证状态以该精确 SHA 更新为准。
+
 项目已具备 Windows/Android 主路径的源码闭环和自动构建基础，距离全部客户端及性能目标完成仍有明显缺口。优先把现有两端做成可重复验收的产品，再补齐 Linux/macOS，随后扩展硬件媒体和多人拓扑。不用测试数量估算产品完成百分比。
 
 | 模块 | 当前实际实现 | 尚缺的交付证据或功能 |
@@ -20,7 +22,7 @@
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | 凭据库固定schema稳定性门槛待验证；portal私有bus生命周期、GTK X11父窗口租约已接入源码待真实门槛，Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
+| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | 固定schema十次资格与GTK X11私有生命周期门槛在`8138928`通过；portal私有bus仍需修复fixture后验证，Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 
