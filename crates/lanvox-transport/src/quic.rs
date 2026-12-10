@@ -16,7 +16,9 @@ use crate::send_fence::poll_fenced;
 use crate::socket::{DatagramIo, UDP_MTU};
 use crate::tls::{self, CertificateFingerprint, QuicIdentity};
 use crate::{
-    MediaRecoveryChannel, MediaSendFence, PrioritySendQueue, QueuedMediaPacket, RecoveryTelemetry,
+    decode_nack_feedback, encode_nack_feedback, MediaRecoveryChannel, MediaSendFence,
+    PrioritySendQueue,
+    QueuedMediaPacket, RecoveryTelemetry, VIDEO_STREAM_ID, MAX_NACK_FEEDBACK_PAYLOAD,
     RETRANSMIT_HISTORY,
 };
 
@@ -806,6 +808,35 @@ impl QuicPeerSession {
         self.recovery.lock().unwrap().telemetry()
     }
 
+    /// Queue one bounded video NACK batch through the normal control-feedback
+    /// priority class. The batch is deliberately a media datagram so it shares
+    /// the same authenticated QUIC session and cannot block the voice stream.
+    pub fn enqueue_nack_feedback(&self, nacks: &[(u8, u16)]) -> Result<(), TransportError> {
+        let payload = encode_nack_feedback(nacks)
+            .map_err(|error| {
+                TransportError::Protocol(format!("invalid NACK feedback: {error:?}"))
+            })?;
+        let payload_len = u16::try_from(payload.len()).map_err(|_| {
+            TransportError::Protocol("NACK feedback exceeds media payload length".into())
+        })?;
+        debug_assert!(payload.len() <= MAX_NACK_FEEDBACK_PAYLOAD);
+        self.enqueue_media(
+            MediaPacketHeader {
+                version: lanvox_proto::media::MEDIA_PROTO_VERSION,
+                packet_type: MediaPacketType::Feedback,
+                flags: lanvox_proto::MediaFlags::default(),
+                stream_id: VIDEO_STREAM_ID,
+                packet_seq: 0,
+                frame_id: 0,
+                timestamp: 0,
+                frag_index: 0,
+                frag_count: 1,
+                payload_len,
+            },
+            payload,
+        )
+    }
+
     /// Enqueue a video retransmission through the SAME priority queue. False means
     /// the sequence is unknown/expired or belongs to voice (which never NACKs).
     pub fn retransmit(&self, stream_id: u8, seq: u16) -> Result<bool, TransportError> {
@@ -872,6 +903,13 @@ fn validate_media(header: &MediaPacketHeader, payload: &[u8]) -> Result<(), Tran
     {
         return Err(TransportError::Protocol(
             "invalid media version, payload length or fragment index".into(),
+        ));
+    }
+    if header.packet_type == MediaPacketType::Feedback
+        && (header.stream_id != VIDEO_STREAM_ID || payload.len() > MAX_NACK_FEEDBACK_PAYLOAD)
+    {
+        return Err(TransportError::Protocol(
+            "invalid video feedback stream or payload size".into(),
         ));
     }
     Ok(())
@@ -1078,7 +1116,10 @@ mod tests {
             version: MEDIA_PROTO_VERSION,
             packet_type: kind,
             flags: MediaFlags::default(),
-            stream_id: kind as u8,
+            stream_id: match kind {
+                MediaPacketType::Video | MediaPacketType::Feedback => VIDEO_STREAM_ID,
+                _ => kind as u8,
+            },
             packet_seq: seq,
             frame_id: 1,
             timestamp: 42,
@@ -1915,16 +1956,10 @@ mod tests {
                         incoming.nacks_due().is_empty(),
                         "no duplicate NACK before the retry interval"
                     );
-                    let mut payload = Vec::new();
-                    ciborium::into_writer(&nacks, &mut payload).unwrap();
-                    let mut feedback = header(MediaPacketType::Feedback, 0);
-                    feedback.payload_len = payload.len() as u16;
-                    incoming
-                        .enqueue_media(feedback, Bytes::from(payload))
-                        .unwrap();
+                    incoming.enqueue_nack_feedback(&nacks).unwrap();
                     let (received, payload) = outgoing.recv_media().await.unwrap();
                     assert_eq!(received.packet_type, MediaPacketType::Feedback);
-                    let decoded: Vec<(u8, u16)> = ciborium::from_reader(payload.as_ref()).unwrap();
+                    let decoded = decode_nack_feedback(payload.as_ref()).unwrap();
                     // Even duplicated wire requests select only one repair.
                     let duplicated = [decoded.as_slice(), decoded.as_slice()].concat();
                     assert_eq!(outgoing.retransmit_nacks(&duplicated).unwrap(), 1);

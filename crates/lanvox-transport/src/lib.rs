@@ -8,8 +8,10 @@ pub use quic::{
     MediaConnectionToken, MediaSendObservation, QuicMediaEndpoint, QuicPeerSession, TransportError,
 };
 pub use recovery::{
-    CachedMediaPacket, MediaRecoveryChannel, NackTracker, PacketHistory, PacketRetransmitCache,
-    RecoveryTelemetry, RETRANSMIT_HISTORY, VOICE_STREAM_ID,
+    decode_nack_feedback, encode_nack_feedback, CachedMediaPacket, MediaRecoveryChannel,
+    NackFeedbackError, NackTracker, PacketHistory, PacketRetransmitCache, RecoveryTelemetry,
+    MAX_NACK_FEEDBACK_ENTRIES, MAX_NACK_FEEDBACK_PAYLOAD, RETRANSMIT_HISTORY, VIDEO_STREAM_ID,
+    VOICE_STREAM_ID,
 };
 pub use send_fence::{MediaSendAuthority, MediaSendFence};
 pub use tls::{CertificateFingerprint, QuicIdentity};

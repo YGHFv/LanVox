@@ -3,10 +3,13 @@
 //! retransmissions must go through the same QoS scheduler as original packets.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Cursor;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use lanvox_proto::{MediaPacketHeader, MediaPacketType};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::{MediaSendFence, TransportConfig};
 
@@ -15,10 +18,108 @@ pub const RETRANSMIT_HISTORY: Duration = Duration::from_millis(150);
 /// older clients can use a different stream ID for voice. This crate cannot
 /// depend on lanvox-core (which itself depends on the transport).
 pub const VOICE_STREAM_ID: u8 = 1;
+/// The only stream allowed in an on-wire NACK batch. Feedback for another
+/// media stream is ignored rather than allowing a peer to steer recovery into
+/// a control or audio stream.
+pub const VIDEO_STREAM_ID: u8 = 2;
+/// Keep feedback small enough to remain a single media datagram and to bound
+/// decoder work even when a peer reports a large gap.
+pub const MAX_NACK_FEEDBACK_ENTRIES: usize = 64;
+pub const MAX_NACK_FEEDBACK_PAYLOAD: usize = 1024;
 const MAX_HISTORY_PACKETS: usize = 4096;
 const MAX_GAP: u16 = 512;
 const REORDER_GRACE: Duration = Duration::from_millis(5);
 const RETRY_INTERVAL: Duration = Duration::from_millis(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NackFeedbackError {
+    Empty,
+    TooManyEntries,
+    InvalidStream,
+    Encode,
+    InvalidPayload,
+    TrailingBytes,
+}
+
+struct BoundedNacks(Vec<(u8, u16)>);
+
+impl<'de> Deserialize<'de> for BoundedNacks {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct NackVisitor;
+        impl<'de> Visitor<'de> for NackVisitor {
+            type Value = BoundedNacks;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded array of video stream NACK pairs")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut nacks = Vec::with_capacity(MAX_NACK_FEEDBACK_ENTRIES);
+                while let Some((stream_id, packet_seq)) = seq.next_element::<(u8, u16)>()? {
+                    if nacks.len() >= MAX_NACK_FEEDBACK_ENTRIES {
+                        return Err(de::Error::custom("too many NACK entries"));
+                    }
+                    if stream_id != VIDEO_STREAM_ID {
+                        return Err(de::Error::custom(
+                            "NACK entry is not for the video stream",
+                        ));
+                    }
+                    nacks.push((stream_id, packet_seq));
+                }
+                if nacks.is_empty() {
+                    return Err(de::Error::custom("empty NACK batch"));
+                }
+                Ok(BoundedNacks(nacks))
+            }
+        }
+        deserializer.deserialize_seq(NackVisitor)
+    }
+}
+
+/// Encode one bounded, video-only feedback batch for a `MediaPacketType::Feedback`
+/// datagram. The media header carries the stream binding; each tuple repeats it
+/// so malformed or misrouted payloads cannot select another recovery stream.
+pub fn encode_nack_feedback(nacks: &[(u8, u16)]) -> Result<Bytes, NackFeedbackError> {
+    if nacks.is_empty() {
+        return Err(NackFeedbackError::Empty);
+    }
+    if nacks.len() > MAX_NACK_FEEDBACK_ENTRIES {
+        return Err(NackFeedbackError::TooManyEntries);
+    }
+    if nacks
+        .iter()
+        .any(|(stream_id, _)| *stream_id != VIDEO_STREAM_ID)
+    {
+        return Err(NackFeedbackError::InvalidStream);
+    }
+    let mut payload = Vec::new();
+    ciborium::into_writer(nacks, &mut payload).map_err(|_| NackFeedbackError::Encode)?;
+    if payload.len() > MAX_NACK_FEEDBACK_PAYLOAD {
+        return Err(NackFeedbackError::TooManyEntries);
+    }
+    Ok(Bytes::from(payload))
+}
+
+/// Decode one bounded feedback body without preallocating from an attacker
+/// supplied CBOR array length. Trailing bytes and empty batches are rejected.
+pub fn decode_nack_feedback(payload: &[u8]) -> Result<Vec<(u8, u16)>, NackFeedbackError> {
+    if payload.is_empty() || payload.len() > MAX_NACK_FEEDBACK_PAYLOAD {
+        return Err(NackFeedbackError::InvalidPayload);
+    }
+    let mut cursor = Cursor::new(payload);
+    let BoundedNacks(nacks) = ciborium::from_reader(&mut cursor)
+        .map_err(|_| NackFeedbackError::InvalidPayload)?;
+    if cursor.position() != payload.len() as u64 {
+        return Err(NackFeedbackError::TrailingBytes);
+    }
+    Ok(nacks)
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedMediaPacket {
@@ -600,5 +701,52 @@ mod tests {
         assert!(disabled
             .nacks_due(now + REORDER_GRACE, Duration::ZERO)
             .is_empty());
+    }
+
+    #[test]
+    fn nack_feedback_is_bounded_video_only_and_roundtrips() {
+        let nacks = vec![(VIDEO_STREAM_ID, 7), (VIDEO_STREAM_ID, 9)];
+        let encoded = encode_nack_feedback(&nacks).unwrap();
+        assert!(encoded.len() <= MAX_NACK_FEEDBACK_PAYLOAD);
+        assert_eq!(decode_nack_feedback(&encoded).unwrap(), nacks);
+
+        assert_eq!(
+            encode_nack_feedback(&[]),
+            Err(NackFeedbackError::Empty)
+        );
+        assert_eq!(
+            encode_nack_feedback(&[(VOICE_STREAM_ID, 7)]),
+            Err(NackFeedbackError::InvalidStream)
+        );
+        let too_many = vec![(VIDEO_STREAM_ID, 1); MAX_NACK_FEEDBACK_ENTRIES + 1];
+        assert_eq!(
+            encode_nack_feedback(&too_many),
+            Err(NackFeedbackError::TooManyEntries)
+        );
+
+        let mut trailing = encoded.to_vec();
+        trailing.push(0);
+        assert_eq!(
+            decode_nack_feedback(&trailing),
+            Err(NackFeedbackError::TrailingBytes)
+        );
+        let mut foreign = Vec::new();
+        ciborium::into_writer(&vec![(VOICE_STREAM_ID, 7u16)], &mut foreign).unwrap();
+        assert_eq!(
+            decode_nack_feedback(&foreign),
+            Err(NackFeedbackError::InvalidPayload)
+        );
+    }
+
+    #[test]
+    fn nack_feedback_decoder_does_not_trust_declared_array_length() {
+        // A huge CBOR array with no entries must fail without reserving the
+        // attacker-declared count or scanning beyond the bounded datagram.
+        let mut payload = vec![0x9b]; // array(64-bit length)
+        payload.extend_from_slice(&1_000_000_000u64.to_be_bytes());
+        assert_eq!(
+            decode_nack_feedback(&payload),
+            Err(NackFeedbackError::InvalidPayload)
+        );
     }
 }

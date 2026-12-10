@@ -19,7 +19,8 @@ use lanvox_proto::{
     media::MEDIA_PROTO_VERSION, MediaFlags, MediaPacketHeader, MediaPacketType, SignalingMessage,
 };
 use lanvox_transport::{
-    CertificateFingerprint, QuicIdentity, QuicMediaEndpoint, QuicPeerSession, TransportError,
+    decode_nack_feedback, CertificateFingerprint, QuicIdentity, QuicMediaEndpoint,
+    QuicPeerSession, TransportError, VIDEO_STREAM_ID,
 };
 use lanvox_video::{
     CapturedFrame, RemotePeerVideoStats, RemoteVideoRegistry, VideoPacket, VideoReceiveFence,
@@ -611,9 +612,34 @@ impl VoiceSession {
             let connections = connections.clone();
             tokio::spawn(async move {
                 let _lifetime = lifetime;
-                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                // NACKs have a 150 ms sender history; poll well inside that
+                // window so feedback is not discarded as already expired.
+                let mut tick = tokio::time::interval(Duration::from_millis(20));
                 loop {
                     tick.tick().await;
+                    // NACKs are emitted from the same bounded recovery tracker
+                    // that observes media. They use the existing control-feedback
+                    // QoS class and never wait on or evict voice packets.
+                    let peers: Vec<_> = connections
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .map(|peer| (peer.transport.clone(), peer.finished.clone()))
+                        .collect();
+                    for (peer, finished) in peers {
+                        if finished.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let nacks = peer.nacks_due();
+                        if !nacks.is_empty() {
+                            if let Err(error) = peer.enqueue_nack_feedback(&nacks) {
+                                tracing::debug!(
+                                    %error,
+                                    "video NACK feedback dropped at transport boundary"
+                                );
+                            }
+                        }
+                    }
                     // Never acquire connections while holding the registry:
                     // registration/cleanup take connections -> registry.
                     let pending = registry.lock().unwrap().take_keyframe_requests_fenced();
@@ -1139,6 +1165,21 @@ fn register_peer(
                                         peer_id: id.clone(), packet, stream_fence,
                                         finished: finished.clone(),
                                     });
+                                }
+                            } else if header.packet_type == MediaPacketType::Feedback
+                                && header.stream_id == VIDEO_STREAM_ID
+                            {
+                                // Feedback is advisory and connection-scoped. A
+                                // malformed/foreign batch is ignored so an old
+                                // peer or a corrupt datagram cannot steer media
+                                // outside the authenticated video stream.
+                                if let Ok(nacks) = decode_nack_feedback(&payload) {
+                                    if let Err(error) = transport.retransmit_nacks(&nacks) {
+                                        tracing::debug!(
+                                            %error,
+                                            "video NACK repair dropped at transport boundary"
+                                        );
+                                    }
                                 }
                             }
                         }

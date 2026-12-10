@@ -4,6 +4,12 @@
 
 ## 当前交付判断
 
+## 当前状态（2026-12-11）：6630e24 网络反馈最小闭环已实现，四平台与 Debian 审核通过
+
+精确 `6630e24ac0b2c75fb14f1243c113c172e7aeda1b` 的 [CI 48668114118](https://github.com/YGHFv/LanVox/actions/runs/48668114118) 四 job 全部成功。Linux 根测试、严格 lint、legacy、Tauri、十次独立 vault、C2/C3/C4、C5 诊断和 C8d1 生命周期门槛均实际执行通过。该 SHA 的 Debian 包已只读检查：`lan-vox` `0.1.3` `amd64`，x86_64 ELF、desktop、32/128/256 图标和依赖均符合，SHA256 为 **`27fa65e636bc8d544711d839f5930f1847b24791240a507685c8efe0b67bfc5c`**；证据位于 `.packaging/validation/6630e24/` 与 `.packaging/archives/20261211-stage24-linux-6630e24/`，未安装或启动。
+
+本轮后续源码切片在现有认证 QUIC 媒体链路接入了有界视频 NACK：反馈仅允许视频流 `2`，最多 64 项且 payload 不超过 1024 字节；CBOR 解码不信任声明长度，拒绝空批次、错误流、超限和尾随字节。恢复任务每 20ms 轮询，在 150ms retransmit history 到期前发送反馈；接收端只消费合法反馈并通过原有优先级队列选择重传，旧端未知 Feedback 继续安全忽略。该切片不引入 GCC/BWE、动态码率、PLI、PipeWire、Wayland 或设备验收；待本地格式/目标测试与下一精确 SHA 的 Linux 原生门槛独立验证。
+
 ## 当前状态（2026-12-11）：f3736b8 的 C8d1 收据契约已定位，修复待新 SHA 验证
 
 精确 `f3736b8d1c2a7ddf55dc269170c422ff8a95a8f4` 的 [CI 48660174056](https://github.com/YGHFv/LanVox/actions/runs/48660174056) 四 job 已结束：Docker、Android、Windows 成功；Linux 失败于 opt-in C8d1 runner 收据检查。Linux 根/legacy/Tauri、严格 lint、十次 vault、C2/C3/C4、联合 GTK/portal 和 C5 均已成功；C8d1 clippy/build/test-build 成功，实际生命周期矩阵 **1 passed**。parent-death receipt 记录 stage complete、passed、supervisor 与 worker 均已 wait/reap、无清理错误；它缺少上层要求的 `socket_eof` 字段，尽管实际 EOF 检查已成功。Debian 打包 skipped，没有本 SHA 的新包。
@@ -76,7 +82,7 @@ GTK fixture 最小修复已落盘，下一修复精确 SHA 的编译、lint、�
 | 客户端体验 | 配置记忆/导入导出、独立观看/全屏/置顶、窄屏布局、Windows只读HUD、Windows/Android系统凭据库 | 完整设备交互矩阵、Linux/macOS平台能力；HTTP bearer仍由JS内存持有 |
 | 软件AEC | 可选SpeexDSP真实C后端、最终输出参考环、重采样及处理worker；固定fixture已验证 | 默认特性关闭；真实设备为Unaligned并旁路，尚无设备延迟/漂移配对资格 |
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
-| 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
+| 视频质量控制 | 有界视频 NACK 反馈闭环、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | PLI、真正BWE/GCC、统一播放时钟、自适应视频冗余和弱网量化验收未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
 | 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `9f124a7` 四job与精确deb审核通过，C7a/父窗口接口已获Linux证据；C7c已集成待新SHA编译和六条联合原生矩阵；Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
