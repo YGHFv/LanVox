@@ -38,4 +38,4 @@ C7a 新增[保留原 owner 的失败转交与清理回执](LINUX-PORTAL-JOIN.md)
 
 ## 后续边界
 
-[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已将原 GTK 父窗口租约、专用 connection 与 portal/remote 所有权纳入内部 supervisor；`54ca0c5` 的独立 C3/C4 通过，联合矩阵因 GTK Application 重复注册失败。修复后的新精确 SHA 仍待原生执行，不能用单项结果替代。Wayland export 未实现。PipeWire 单线程 owner、target/format 资格、SPA buffer 校验和回调内复制、resize epoch、raw ingress、编码/QUIC 与 UI 发送链路仍需继续实施。D01–D12、真实授权界面和长期性能均没有被本切片替代。
+[C7c 联合会话](LINUX-PORTAL-SESSION.md) 已将原 GTK 父窗口租约、专用 connection 与 portal/remote 所有权纳入内部 supervisor；`54ca0c5` 联合矩阵因 GTK Application 重复注册失败后，`123478e` 已实际通过修复后的六案例联合门槛与自有进程回收，独立 C3/C4 同样通过；根/legacy 另有失败，未生成新包。Wayland export 未实现。PipeWire 单线程 owner、target/format 资格、SPA buffer 校验和回调内复制、resize epoch、raw ingress、编码/QUIC 与 UI 发送链路仍需继续实施。D01–D12、真实授权界面和长期性能均没有被本切片替代。

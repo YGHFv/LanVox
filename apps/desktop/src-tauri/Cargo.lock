@@ -3313,6 +3313,7 @@ dependencies = [
  "lanvox-proto",
  "lanvox-transport",
  "lanvox-video",
+ "rustix 1.1.6",
  "secret-service",
  "serde",
  "serde_json",

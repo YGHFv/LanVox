@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{
-    CaptureCloseReason, CaptureControl, CaptureGate, CapturePoll, CaptureSample, CaptureSize,
-    CaptureStamp, CapturedFrame, FrameCapturer, VideoError,
+    CaptureAuthorityBinding, CaptureCloseReason, CaptureControl, CaptureGate, CapturePoll,
+    CaptureSample, CaptureSize, CaptureStamp, CapturedFrame, FrameCapturer, VideoError,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -133,8 +133,27 @@ impl Drop for LinuxRawBufferTicket {
 pub fn prepare_linux_raw_capture(
     options: LinuxRawCaptureOptions,
 ) -> Result<(LinuxRawFrameCapturer, LinuxRawCaptureIngress, CaptureGate), VideoError> {
+    prepare_linux_raw_capture_inner(options, None)
+}
+
+/// Install the original one-shot operation binding before any format or ticket.
+/// Invalid options consume/drop the binding and therefore revoke that operation.
+pub fn prepare_linux_raw_capture_with_authority(
+    options: LinuxRawCaptureOptions,
+    binding: CaptureAuthorityBinding,
+) -> Result<(LinuxRawFrameCapturer, LinuxRawCaptureIngress, CaptureGate), VideoError> {
+    prepare_linux_raw_capture_inner(options, Some(binding))
+}
+
+fn prepare_linux_raw_capture_inner(
+    options: LinuxRawCaptureOptions,
+    binding: Option<CaptureAuthorityBinding>,
+) -> Result<(LinuxRawFrameCapturer, LinuxRawCaptureIngress, CaptureGate), VideoError> {
     options.validate()?;
-    let (control, gate) = CaptureGate::new();
+    let (control, gate) = match binding {
+        Some(binding) => CaptureGate::new_with_authority(binding)?,
+        None => CaptureGate::new(),
+    };
     let shared = Arc::new(Shared {
         options,
         origin: Instant::now(),

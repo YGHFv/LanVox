@@ -1,6 +1,6 @@
 # Linux 父窗口与 portal 联合会话
 
-Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor 和 owned remote FD 纳入一个内部 `OwnedPortalSession`。精确 `54ca0c5` 已通过 Linux 编译、严格 lint 与普通 Tauri 测试（150 passed / 6 ignored），但独立联合门槛失败，不能记为完成。没有新增产品命令、UI 或 Linux 系统屏幕发送，`RemoteReady` 只表示持有原 portal FD，不表示取得真实帧。
+Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor 和 owned remote FD 纳入一个内部 `OwnedPortalSession`。精确 `123478e` 已通过 Linux 编译、严格 lint、普通 Tauri 测试（150 passed / 6 ignored）和独立联合门槛（1 passed / 0 failed / 0 ignored），六个案例完成标记与自有进程回收均已核验。该轮 Linux 根/legacy 测试另有失败，因此不是全平台通过，也没有新 Debian 包。没有新增产品命令、UI 或 Linux 系统屏幕发送，`RemoteReady` 只表示持有原 portal FD，不表示取得真实帧。
 
 ## 获取、撤销与终态
 
@@ -26,7 +26,7 @@ retained owner 顺序执行：关闭联合授权，释放 owned remote FD 并 aw
 
 精确 `54ca0c5` 的 [CI 48614821613](https://github.com/YGHFv/LanVox/actions/runs/48614821613) 实际执行联合 enclosing test，结果 **0 passed / 1 failed / 0 ignored**：重复注册匿名 GTK Application 时，`org.gtk.Application` 已导出在 `/org/gtk/Application/anonymous`，`TestParentOwner::begin` 因此失败。不能从该失败日志推断六个内部案例各自通过；runner 已确认自有子进程清理，并保留失败 fixture 日志。该轮 `.deb` 构建与上传均 skipped，没有新包可审核。
 
-修复将 Application 的注册生命周期提升到同一 current-thread 测试外层，六个案例顺序共享一次注册；每个案例继续使用独立原窗口、lease、dispatcher 和 registry entry。首次注册与每次窗口创建前均检查私有 fixture 身份，入口和关闭后检查 Application 窗口列表为空，最后才 quit 共享 Application。六个案例各自输出完成标记，仍只计一个 enclosing test。修复未延长超时或跳过矩阵；新精确 SHA 的联合原生执行结果待验。
+修复将 Application 的注册生命周期提升到同一 current-thread 测试外层，六个案例顺序共享一次注册；每个案例继续使用独立原窗口、lease、dispatcher 和 registry entry。首次注册与每次窗口创建前均检查私有 fixture 身份，入口和关闭后检查 Application 窗口列表为空，最后才 quit 共享 Application。六个案例各自输出完成标记，仍只计一个 enclosing test。修复未延长超时或跳过矩阵。精确 `123478e0f6a05c8251065ab206a0db71f274e554` 的 [CI 48618849028](https://github.com/YGHFv/LanVox/actions/runs/48618849028) 已取得真实联合原生成功：`ready_stop`、`abandoned_wait`、`unmap_pending_open`、`remote_closed`、`unpolled_stop_drop`、`owner_replacement` 六个完成标记各一次，enclosing test 为 **1 passed / 0 failed / 0 ignored**，runner 确认 owned processes reaped。完整证据本地保存于 `.packaging/validation/123478e/`。
 
-所有旧 vault/C2/C3/C4/C5 门槛保持独立；联合门槛失败阻止打包。当前格式、脚本参数/语法和 actionlint 通过不等于目标平台编译、Tauri 调度器或真实 portal/pixels 验收。Wayland、原生 PipeWire worker、raw buffer、编码/QUIC、客户端连接、D01–D12 和长期性能目标继续待办。
+所有旧 vault/C2/C3/C4/C5 门槛保持独立且在 `123478e` 通过；该 SHA 因根/legacy 的视频恢复计数等待失败而跳过打包。当前格式、脚本参数/语法和 actionlint 通过不等于目标平台编译、Tauri 调度器或真实 portal/pixels 验收。Wayland、原生 PipeWire worker、raw buffer、编码/QUIC、客户端连接、D01–D12 和长期性能目标继续待办。
 主控实际执行了四种 runner 模式的隔离守卫 self-test，每种拒绝八个无效样本，并拒绝两种新增冲突模式；没有启动总线/Xvfb/Cargo。首次草稿为 CRLF 导致 Bash heredoc 语法失败，规范 LF 后实际检查通过。此失败和修正日志均本地保留。

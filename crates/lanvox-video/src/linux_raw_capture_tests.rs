@@ -713,3 +713,275 @@ fn real_ingress_closed_during_codec_never_commits_packet_or_preview() {
     assert!(pipeline.last_outbound_frame_info().is_none());
     assert_eq!(pipeline.telemetry().packets_sent, 0);
 }
+
+// Authority tests call the same production constructor, reservations, copy path
+// and pipeline used above. No parallel model of the ingress state machine.
+fn authority_fixture() -> (
+    crate::CaptureAuthority,
+    LinuxRawFrameCapturer,
+    LinuxRawCaptureIngress,
+    CaptureGate,
+) {
+    let (authority, binding) = crate::CaptureAuthority::pair();
+    let (capturer, ingress, gate) = prepare_linux_raw_capture_with_authority(
+        LinuxRawCaptureOptions {
+            max_native: size(),
+            max_fps: 30,
+        },
+        binding,
+    )
+    .unwrap();
+    let slot = ingress.slot_handle();
+    gate.install_observer(Arc::new(move |_| slot.clear()))
+        .unwrap();
+    (authority, capturer, ingress, gate)
+}
+
+#[test]
+fn authority_prepare_rejects_revoked_binding_and_invalid_options_fail_closed() {
+    let (authority, binding) = crate::CaptureAuthority::pair();
+    authority.invalidate();
+    assert!(matches!(
+        prepare_linux_raw_capture_with_authority(
+            LinuxRawCaptureOptions {
+                max_native: size(),
+                max_fps: 30
+            },
+            binding,
+        ),
+        Err(VideoError::CaptureTerminated(
+            CaptureCloseReason::OwnerFailed
+        ))
+    ));
+    let (authority, binding) = crate::CaptureAuthority::pair();
+    assert!(prepare_linux_raw_capture_with_authority(
+        LinuxRawCaptureOptions {
+            max_native: size(),
+            max_fps: 0
+        },
+        binding,
+    )
+    .is_err());
+    assert!(!authority.is_current());
+}
+
+#[test]
+fn authority_revocation_prevents_format_reservation_and_resize_recovery() {
+    for before_format in [false, true] {
+        let (authority, mut capturer, ingress, gate) = authority_fixture();
+        if !before_format {
+            ingress
+                .format_ready(1, size(), LinuxRawFormat::Rgba)
+                .unwrap();
+        }
+        authority.invalidate();
+        assert!(ingress
+            .format_ready(1, size(), LinuxRawFormat::Rgba)
+            .is_err());
+        assert!(ingress.reserve_buffer(1).is_none());
+        assert!(ingress.begin_resize(1).is_none());
+        assert!(ingress
+            .format_ready(2, size(), LinuxRawFormat::Rgba)
+            .is_err());
+        assert!(ingress.reserve_buffer(2).is_none());
+        assert_eq!(
+            gate.terminal_reason(),
+            Some(CaptureCloseReason::OwnerFailed)
+        );
+        assert!(matches!(
+            capturer.poll_capture(),
+            Err(VideoError::CaptureTerminated(
+                CaptureCloseReason::OwnerFailed
+            ))
+        ));
+    }
+}
+
+#[test]
+fn authority_revocation_at_actual_pre_and_post_copy_releases_exact_ticket() {
+    for during_copy in [false, true] {
+        let (authority, mut capturer, ingress, gate) = authority_fixture();
+        ingress
+            .format_ready(1, size(), LinuxRawFormat::Rgba)
+            .unwrap();
+        let owned = ticket(&ingress, 1, 1);
+        let stamp = owned.stamp.clone();
+        let serial = owned.serial;
+        assert_eq!(ingress.shared.state.lock().unwrap().inflight, Some(serial));
+        if !during_copy {
+            authority.invalidate();
+        }
+        let copies = std::cell::Cell::new(0);
+        assert!(!ingress
+            .submit_with(owned, layout(LinuxRawFormat::Rgba), &[1; 16], || {
+                copies.set(copies.get() + 1);
+                assert_eq!(ingress.shared.state.lock().unwrap().inflight, Some(serial));
+                authority.invalidate();
+            })
+            .unwrap());
+        assert_eq!(copies.get(), usize::from(during_copy));
+        assert!(!stamp.is_current());
+        assert!(!gate.is_current(&stamp));
+        let state = ingress.shared.state.lock().unwrap();
+        assert!(state.inflight.is_none());
+        assert!(state.accepted.is_none());
+        assert!(state.latest.is_none());
+        drop(state);
+        assert!(ingress.reserve_buffer(1).is_none());
+        assert!(matches!(
+            capturer.poll_capture(),
+            Err(VideoError::CaptureTerminated(_))
+        ));
+    }
+}
+
+#[test]
+fn authority_revokes_held_sample_and_unconsumed_slot_without_async_owner_poll() {
+    for consume_before_revocation in [false, true] {
+        let (authority, mut capturer, ingress, gate) = authority_fixture();
+        ingress
+            .format_ready(1, size(), LinuxRawFormat::Rgba)
+            .unwrap();
+        assert!(ingress
+            .submit_rows(
+                ticket(&ingress, 1, 1),
+                layout(LinuxRawFormat::Rgba),
+                &[7; 16]
+            )
+            .unwrap());
+        let sample = consume_before_revocation.then(|| ready(&mut capturer));
+        authority.invalidate(); // No gate.cancel, close or observer wake as a rescue.
+        if let Some(sample) = sample {
+            assert_eq!(sample.frame.rgba, vec![7; 16]);
+            let stamp = sample.stamp.as_ref().unwrap();
+            assert!(!stamp.is_current());
+            assert!(!gate.is_current(stamp));
+        }
+        assert!(matches!(
+            capturer.poll_capture(),
+            Err(VideoError::CaptureTerminated(
+                CaptureCloseReason::OwnerFailed
+            ))
+        ));
+        assert!(ingress.shared.state.lock().unwrap().latest.is_none());
+    }
+}
+
+struct RevokeAuthorityDuringEncode {
+    codec: LanVoxScreenCodec,
+    authority: crate::CaptureAuthority,
+}
+
+#[test]
+fn authority_revoked_between_resize_and_format_never_installs_useful_epoch() {
+    let (authority, _capturer, ingress, gate) = authority_fixture();
+    ingress
+        .format_ready(1, size(), LinuxRawFormat::Rgba)
+        .unwrap();
+    let previous = ticket(&ingress, 1, 1);
+    let stamp = previous.stamp.clone();
+    drop(previous);
+    assert_eq!(ingress.begin_resize(1), Some(2));
+    authority.invalidate();
+    assert!(ingress
+        .format_ready(2, size(), LinuxRawFormat::Bgra)
+        .is_err());
+    assert!(!stamp.is_current());
+    assert!(ingress.shared.control.sample_stamp().is_none());
+    assert!(ingress.reserve_buffer(2).is_none());
+    assert_eq!(
+        gate.terminal_reason(),
+        Some(CaptureCloseReason::OwnerFailed)
+    );
+}
+impl crate::VideoEncoder for RevokeAuthorityDuringEncode {
+    fn codec(&self) -> crate::VideoCodec {
+        crate::VideoCodec::LanVoxScreen
+    }
+    fn encode(
+        &mut self,
+        frame: &CapturedFrame,
+        force: bool,
+    ) -> Result<crate::EncodedVideoFrame, VideoError> {
+        let result = crate::VideoEncoder::encode(&mut self.codec, frame, force);
+        let encoded = result.as_ref().expect("actual codec must produce a frame");
+        assert_eq!(encoded.codec, crate::VideoCodec::LanVoxScreen);
+        assert!(!encoded.payload.is_empty());
+        self.authority.invalidate();
+        result
+    }
+}
+
+#[test]
+fn authority_during_real_codec_rejects_pipeline_packet_and_preview_commit() {
+    let (authority, capturer, ingress, gate) = authority_fixture();
+    ingress
+        .format_ready(1, size(), LinuxRawFormat::Rgba)
+        .unwrap();
+    assert!(ingress
+        .submit_rows(
+            ticket(&ingress, 1, 1),
+            layout(LinuxRawFormat::Rgba),
+            &[5; 16]
+        )
+        .unwrap());
+    let mut pipeline = ScreenSharePipeline::with_components(
+        Box::new(capturer),
+        Box::new(RevokeAuthorityDuringEncode {
+            codec: LanVoxScreenCodec::new(),
+            authority: authority.clone(),
+        }),
+        Box::new(LanVoxScreenCodec::new()),
+        VideoEncoderConfig {
+            width: 2,
+            height: 2,
+            ..Default::default()
+        },
+        3,
+    )
+    .unwrap();
+    pipeline.set_capture_gate(gate, true);
+    assert!(pipeline.poll_outbound().unwrap().is_none());
+    assert!(!authority.is_current());
+    assert!(pipeline.latest_preview_frame().is_none());
+    assert!(pipeline.last_outbound_frame_info().is_none());
+    assert_eq!(pipeline.telemetry().packets_sent, 0);
+}
+
+#[test]
+fn raw_owner_drop_revokes_original_authority_before_terminal_observer() {
+    let (authority, binding) = crate::CaptureAuthority::pair();
+    let (capturer, ingress, gate) = prepare_linux_raw_capture_with_authority(
+        LinuxRawCaptureOptions {
+            max_native: size(),
+            max_fps: 30,
+        },
+        binding,
+    )
+    .unwrap();
+    let observed = authority.clone();
+    let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = events.clone();
+    gate.install_observer(Arc::new(move |event| {
+        assert!(!observed.is_current());
+        assert!(matches!(
+            event,
+            CaptureEvent::Closed(CaptureCloseReason::Cancelled)
+        ));
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }))
+    .unwrap();
+    ingress
+        .format_ready(1, size(), LinuxRawFormat::Rgba)
+        .unwrap();
+    let owned = ticket(&ingress, 1, 1);
+    let stamp = owned.stamp.clone();
+    drop(capturer);
+    assert!(!authority.is_current());
+    assert!(!stamp.is_current());
+    assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(!ingress
+        .submit_rows(owned, layout(LinuxRawFormat::Rgba), &[1; 16])
+        .unwrap());
+    assert!(ingress.shared.state.lock().unwrap().inflight.is_none());
+}

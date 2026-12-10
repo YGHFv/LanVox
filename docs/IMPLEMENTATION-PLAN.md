@@ -4,7 +4,25 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：54ca0c5 联合门槛失败，无新 Debian 包
+## 当前状态（2026-12-11）：123478e 联合门槛通过，Linux 根与 legacy 失败，无新包
+
+精确 `123478e0f6a05c8251065ab206a0db71f274e554` 的 [CI 48618849028](https://github.com/YGHFv/LanVox/actions/runs/48618849028) 四 job 已全部结束：Windows、Android 签名 APK/AAB、Docker 成功，Linux 失败，**不是全平台通过**。Windows 默认 core **149 passed / 0 failed**、legacy **138 passed / 0 failed**，房间自动连接视频恢复与 PTT 在两模式均明确通过；Tauri **118 passed / 0 failed / 6 ignored**，后续 lint、前端、安装包和上传成功。
+
+Linux 根 core **149 passed / 1 failed**、legacy **138 passed / 1 failed**，两次均在 `room_presence_authenticates_names_and_starts_bidirectional_voice_automatically` 的 `voice_session_tests.rs:1105` 等待恢复后累计解码数达到 2 时超时。实际诊断均为 frame=3、keyframe=true、admitted=3/3、current=true，接收 packets=3、decoded=1、drops=0、keyframe_requested=false，两端 media binds=1。这不证明生产根因；同端点 cross-dial 连接替换可重建 decoder/计数，但本轮日志没有记录该交错。FEC 和 PTT 均明确通过，根严格 lint、可选 echo、Tauri **150 passed / 0 failed / 6 ignored** 和严格 lint 通过。六项联合会话纯测试包含在 150 内。
+
+十次独立 vault 每份两个显式 native 测试通过；C2/C3/C4 各 **1 passed / 0 failed / 0 ignored**，自有进程回收确认。C7c 修复后联合 enclosing test **1 passed / 0 failed / 0 ignored**，并逐条记录六个完成标记：`ready_stop`、`abandoned_wait`、`unmap_pending_open`、`remote_closed`、`unpolled_stop_drop`、`owner_replacement`；runner 明确 `owned processes reaped`。六组不是另计六个 Rust 测试。历史 `54ca0c5` 匿名 GTK application 重复注册失败及其无包结果保留，不由本轮通过改写。
+
+C5 严格 C 编译、四独立案例和自有子进程回收通过，精确源码 hash 与实际加载库前后身份已交叉核对。early `NULL/95`、late `NULL/17` 均有界 `no_eof_in_350ms`，success disconnect 后 EOF，halfclose native error 与显式 disconnect 前 EOF。相关二进制/源包为 `0.3.48-1ubuntu3.2`；apt 本次事务没有安装 PipeWire daemon 包，此结论不扩展为全局进程断言。保持 `production_approved:false`。
+
+Debian 构建/上传 **skipped**，最终 artifact 清单没有本 SHA Linux 包，无新包 hash 或审核结果。最终收据、全部四 job 日志、十份 vault、C2/C3/C4、六标记联合日志与 C5 证据在 `.packaging/validation/123478e/`，详见 `AUDIT.md`。`9f124a7` 的成功包只属于历史 SHA。
+
+后续视频恢复测试已窄改为独立真实 decoder 生成预期，并等待实际 remote preview 精确匹配不同时间戳/像素的恢复 keyframe，保持原 3 秒、PLI、完整 admission 与 stop 断言。该修正经独立只读审查，本机十次独立 exact-preview 测试通过；随后本地全 legacy core **138 passed / 0 failed**、core 严格 clippy、两工作区 fmt、Node 检查与 diff 检查通过。这些本地结果不替代下一精确 SHA 的 Linux CI。旧测试本机十次也通过，未复现 CI 的具体调度。此修改不是已证实生产故障修复。
+
+下一切片 C8a 私有单次 FD import 与 C8b core CaptureAuthority 已审查并集成，尚无包含它们的新精确 SHA CI。C8b 本机实际 video suite **152 passed / 3 ignored** 与两项 doctest 通过属于本地验证；原始 authority、单次 binding、真实 raw/codec admission 不等于已接线 GTK/portal 或传输终点授权。新 SHA 必须独立通过编译、严格 lint、各原生门槛、跨平台 CI 与 Debian 审核。C8c 尚在本地设计实施中，不属于本次交付。
+
+Linux 系统屏幕发送继续禁用；原生 PipeWire owner、真实帧、Wayland、D01–D12 和长期性能仍未完成。以下历史状态仅表示当时，不覆盖顶部当前结果。
+
+## 历史 54ca0c5（2026-12-11）：联合门槛失败，无新 Debian 包
 
 精确 `54ca0c51c07161c84263d6cd9a0a1a929c37c805` 的 [CI 48614821613](https://github.com/YGHFv/LanVox/actions/runs/48614821613) 四 job 已全部结束：Windows、Android 签名 APK/AAB、Docker 成功，Linux 失败，**不是全平台通过**。Windows 默认 core **149 passed / 0 failed**、legacy core **138 passed / 0 failed**，PTT 两模式明确通过，Tauri **118 passed / 0 failed / 6 ignored**；lint、前端、安装包与上传成功。
 

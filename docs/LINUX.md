@@ -1,6 +1,14 @@
 # Linux 桌面构建与原生集成
 
-## 当前状态（2026-12-11）：54ca0c5 联合门槛失败，无新 Debian 包
+## 当前状态（2026-12-11）：123478e 联合门槛通过，Linux 根与 legacy 失败，无新包
+
+精确 `123478e0f6a05c8251065ab206a0db71f274e554` 的 [CI 48618849028](https://github.com/YGHFv/LanVox/actions/runs/48618849028) 四 job 已结束：Windows、Android、Docker 成功；Linux 根与 legacy 均因房间自动连接测试的视频恢复累计计数等待超时失败。Tauri **150 passed / 0 failed / 6 ignored** 与严格 lint、十次 vault、C2/C3/C4 和 C5 诊断通过。
+
+C7c 联合门槛 **1 passed / 0 failed / 0 ignored**，六个实际完成标记齐全且自有进程回收确认；修复取得本 SHA 原生证据。Debian 构建/上传 **skipped**，无该 SHA 新包。完整计数、日志、视频恢复断言修正与 `54ca0c5`/`e87edf0` 失败、`9f124a7` 成功历史见[实施台账](IMPLEMENTATION-PLAN.md)。
+
+C8a 单次 FD import 与 C8b core authority 已审查并集成，包含它们及恢复断言修正的新精确 SHA CI 仍待执行，不能继承本轮门槛。Linux 系统屏幕发送继续禁用；原生 PipeWire、真实帧、Wayland、D01–D12 与长期性能未完成。
+
+## 历史 54ca0c5（2026-12-11）：联合门槛失败，无新 Debian 包
 
 精确 `54ca0c51c07161c84263d6cd9a0a1a929c37c805` 的 [CI 48614821613](https://github.com/YGHFv/LanVox/actions/runs/48614821613) 四 job 已结束：Windows、Android、Docker 成功，Linux 因新增 GTK/portal 联合原生门槛失败。Linux Tauri 普通测试 **150 passed / 0 failed / 6 ignored** 与严格 lint 通过；C2/C3/C4 独立原生门槛、十次 vault 和 C5 诊断均通过，C5 仍为 `production_approved:false`。
 

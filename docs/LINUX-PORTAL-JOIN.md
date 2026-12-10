@@ -36,4 +36,4 @@ ActorCompletion 的唯一 sender 归原 actor 包装 future 持有。正常返�
 
 精确 `9f124a7` 的 [CI 48609287735](https://github.com/YGHFv/LanVox/actions/runs/48609287735) 已通过 Linux 编译、严格 lint 与 Tauri **144 passed / 0 failed / 5 ignored**。其中包含六项 RetainedTask、三项 portal actor 和三项 parent dispatcher 新增纯测试；独立显式 C4 门槛 **1 passed / 0 failed / 0 ignored**，其第六组实际覆盖上述 retained join 矩阵，自有进程全部回收。内部矩阵不额外计入 enclosing test 数。四平台 job 和精确 `.deb` 只读核验均通过，详见[实施台账](IMPLEMENTATION-PLAN.md)。这些证据仍不替代真实 PipeWire 或屏幕采集验收。
 
-后续 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 已使用 retained_stop 保留真实 portal join，并提供独立的联合清理回执。它把 connection close 和 parent release 与 portal 结果分开记录；`54ca0c5` 的普通 Tauri 150 项和独立 C4 门槛通过，但联合测试因 GTK Application 重复注册失败。共享一次注册的 fixture 修复仍待新精确 SHA 原生验证，不能从 C7a 回执 helper 或旧 C4 单项成功推定。
+后续 [C7c 联合会话](LINUX-PORTAL-SESSION.md) 已使用 retained_stop 保留真实 portal join，并提供独立的联合清理回执。它把 connection close 和 parent release 与 portal 结果分开记录；`54ca0c5` 的联合测试因 GTK Application 重复注册失败；共享一次注册的 fixture 修复已在 `123478e` 实际通过联合原生门槛，六个案例完成及自有进程回收均核验。同轮普通 Tauri 150 项与独立 C4 通过，根/legacy 另有视频恢复等待失败，未生成新包。

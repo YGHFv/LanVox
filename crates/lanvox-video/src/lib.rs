@@ -32,8 +32,8 @@ pub use android_capture::{
 };
 pub use capture::{list_capture_sources, CaptureSourceDescriptor, CaptureSourceKind};
 pub use capture_gate::{
-    CaptureCloseReason, CaptureControl, CaptureEvent, CaptureGate, CaptureObserver, CapturePoll,
-    CaptureSample, CaptureSize, CaptureStamp,
+    CaptureAuthority, CaptureAuthorityBinding, CaptureCloseReason, CaptureControl, CaptureEvent,
+    CaptureGate, CaptureObserver, CapturePoll, CaptureSample, CaptureSize, CaptureStamp,
 };
 pub use codec::{LanVoxScreenCodec, VideoDecoder, VideoEncoder, MAX_SCREEN_CODEC_PAYLOAD_BYTES};
 pub use frame_capture::{
@@ -46,9 +46,9 @@ pub use frame_capture_wgc::{
 };
 #[cfg(any(target_os = "linux", test))]
 pub use linux_raw_capture::{
-    prepare_linux_raw_capture, LinuxRawBufferTicket, LinuxRawCaptureIngress,
-    LinuxRawCaptureOptions, LinuxRawCaptureSlot, LinuxRawFormat, LinuxRawFrameCapturer,
-    LinuxRawLayout,
+    prepare_linux_raw_capture, prepare_linux_raw_capture_with_authority, LinuxRawBufferTicket,
+    LinuxRawCaptureIngress, LinuxRawCaptureOptions, LinuxRawCaptureSlot, LinuxRawFormat,
+    LinuxRawFrameCapturer, LinuxRawLayout,
 };
 #[cfg(windows)]
 pub use native_render::NativeRenderSurface;

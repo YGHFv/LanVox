@@ -1022,6 +1022,8 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     let mut packetizer =
         VideoPacketizer::with_max_payload_bytes(VIDEO_MEDIA_STREAM_ID as u8, 1100).unwrap();
     let key = encoder.encode(&frame, true).unwrap();
+    let expected_initial =
+        lanvox_video::VideoDecoder::decode(&mut LanVoxScreenCodec::new(), &key).unwrap();
     let lease = a.begin_local_stream().unwrap();
     let metadata = lanvox_proto::StreamMetadata {
         stream_id: VIDEO_MEDIA_STREAM_ID as u8,
@@ -1053,7 +1055,7 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
             > 0
     );
     tokio::time::timeout(Duration::from_secs(3), async {
-        while b.remote_video_preview("auto-alice").await.is_none() {
+        while b.remote_video_preview("auto-alice").await.as_ref() != Some(&expected_initial) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1075,7 +1077,25 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
     })
     .await
     .expect("receiver requests H.264 recovery over authenticated QUIC");
-    let recovered = encoder.encode(&frame, true).unwrap();
+    // Decoder counters belong to a connection, which automatic cross-dial
+    // convergence may replace. Prove recovery by the actual new picture, not
+    // by assuming that the first decoder's cumulative count survives.
+    let mut recovery_frame = frame.clone();
+    recovery_frame.timestamp_us += 100_000;
+    for pixel in recovery_frame.rgba.chunks_exact_mut(4) {
+        pixel[0] = 255 - pixel[0];
+        pixel[1] = 255 - pixel[1];
+        pixel[2] = 255 - pixel[2];
+    }
+    let recovered = encoder.encode(&recovery_frame, true).unwrap();
+    assert!(recovered.keyframe);
+    let expected_recovery =
+        lanvox_video::VideoDecoder::decode(&mut LanVoxScreenCodec::new(), &recovered).unwrap();
+    assert_ne!(
+        expected_initial.timestamp_us,
+        expected_recovery.timestamp_us
+    );
+    assert_ne!(expected_initial.rgba, expected_recovery.rgba);
     let recovery_packets = packetizer.packetize(&recovered).unwrap();
     let recovery_count = recovery_packets.len();
     let admitted = a
@@ -1092,12 +1112,7 @@ async fn room_presence_authenticates_names_and_starts_bidirectional_voice_automa
         room_voice_fixture_messages(&b)
     );
     let recovery_result = tokio::time::timeout(Duration::from_secs(3), async {
-        while !b
-            .list_remote_video_peers()
-            .await
-            .iter()
-            .any(|peer| peer.peer_id == "auto-alice" && peer.frames_decoded >= 2)
-        {
+        while b.remote_video_preview("auto-alice").await.as_ref() != Some(&expected_recovery) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
