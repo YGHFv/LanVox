@@ -20,6 +20,8 @@ use zbus::{
     Variant,
 };
 
+use super::linux_retained_task::RetainedTask;
+
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
@@ -97,6 +99,7 @@ pub(super) struct OwnedScreenCast {
     shared: Arc<Mutex<Shared>>,
     cancel: watch::Sender<bool>,
     task: Option<JoinHandle<CleanupOutcome>>,
+    completion: ActorCompletion,
 }
 
 impl OwnedScreenCast {
@@ -137,7 +140,7 @@ impl OwnedScreenCast {
         }));
         let (cancel, receiver) = watch::channel(false);
         let state = shared.clone();
-        let task = tokio::spawn(async move {
+        let (task, completion) = spawn_observed_actor(async move {
             let mut owner = Owner::new(connection, receiver, state, id, acquisition);
             let result = owner.run(parent).await;
             if let Err(reason) = result {
@@ -151,7 +154,12 @@ impl OwnedScreenCast {
             shared,
             cancel,
             task: Some(task),
+            completion,
         })
+    }
+
+    pub fn observe_completion(&self) -> ActorCompletion {
+        self.completion.clone()
     }
 
     pub fn observe(&self) -> PortalObservation {
@@ -180,42 +188,111 @@ impl OwnedScreenCast {
     /// Consumes this operation, including on failure/Pending. Poll status first.
     /// Success transfers both the one owned descriptor and its original lease.
     pub fn try_into_remote(self) -> Result<OwnedPortalRemote, PortalError> {
-        let resource = {
-            let mut state = self.shared.lock().unwrap();
-            if let PortalStatus::Ended(reason) = &state.status {
-                return Err(*reason);
-            }
-            if state.revoked || *self.cancel.borrow() {
-                return Err(PortalError::Cancelled);
-            }
-            if self.acquisition != Acquisition::Remote {
-                return Err(PortalError::Protocol);
-            }
-            let PortalStatus::Ready(stream) = &state.status else {
-                return Err(PortalError::Unavailable);
-            };
-            let resource = state.remote.as_ref().ok_or(PortalError::Protocol)?;
-            if resource.operation != self.id || &resource.stream != stream {
-                return Err(PortalError::Protocol);
-            }
-            state.remote.take().ok_or(PortalError::Protocol)?
-        };
-        // The lock is released before moving self (which implements Drop).
-        Ok(OwnedPortalRemote {
-            fd: Some(resource.fd),
-            stream: resource.stream,
-            lease: Some(self),
+        self.try_into_remote_retained().map_err(|(owner, error)| {
+            drop(owner);
+            error
         })
     }
-    pub async fn stop_and_wait(mut self) -> CleanupOutcome {
+
+    /// A supervisor must retain the original join handle even on a racing
+    /// cancellation/Closed failure. No descriptor is exposed on either branch.
+    pub fn try_into_remote_retained(self) -> Result<OwnedPortalRemote, (Self, PortalError)> {
+        match self.take_remote_resource() {
+            Ok(resource) => Ok(OwnedPortalRemote {
+                fd: Some(resource.fd),
+                stream: resource.stream,
+                lease: Some(self),
+            }),
+            Err(error) => Err((self, error)),
+        }
+    }
+
+    fn take_remote_resource(&self) -> Result<RemoteResource, PortalError> {
+        let mut state = self.shared.lock().unwrap();
+        if let PortalStatus::Ended(reason) = &state.status {
+            return Err(*reason);
+        }
+        if state.revoked || *self.cancel.borrow() {
+            return Err(PortalError::Cancelled);
+        }
+        if self.acquisition != Acquisition::Remote {
+            return Err(PortalError::Protocol);
+        }
+        let PortalStatus::Ready(stream) = &state.status else {
+            return Err(PortalError::Unavailable);
+        };
+        let resource = state.remote.as_ref().ok_or(PortalError::Protocol)?;
+        if resource.operation != self.id || &resource.stream != stream {
+            return Err(PortalError::Protocol);
+        }
+        state.remote.take().ok_or(PortalError::Protocol)
+    }
+
+    /// Requires the live Tokio runtime used by this operation. Revokes before
+    /// returning; dropping or cancelling a receipt waiter cannot abort cleanup.
+    pub fn retained_stop(self) -> RetainedTask<PortalJoinOutcome> {
         self.cancel();
-        (self.task.take().expect("owned cleanup task").await).unwrap_or_default()
+        RetainedTask::spawn(self.stop_and_wait_joined())
+    }
+
+    async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
+        self.cancel();
+        match self.task.take().expect("owned cleanup task").await {
+            Ok(outcome) => PortalJoinOutcome::Joined(outcome),
+            Err(_) => PortalJoinOutcome::ActorFailed,
+        }
+    }
+
+    pub async fn stop_and_wait(self) -> CleanupOutcome {
+        match self.stop_and_wait_joined().await {
+            PortalJoinOutcome::Joined(outcome) => outcome,
+            PortalJoinOutcome::ActorFailed => CleanupOutcome::default(),
+        }
     }
 }
 impl Drop for OwnedScreenCast {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+/// Used by the real actor and ordinary lifecycle tests; there is no alternate
+/// test-only completion implementation.
+fn spawn_observed_actor(
+    work: impl Future<Output = CleanupOutcome> + Send + 'static,
+) -> (JoinHandle<CleanupOutcome>, ActorCompletion) {
+    let (sender, changes) = watch::channel(());
+    let task = tokio::spawn(async move {
+        // Captured before polling; abort-before-first-poll also drops sender.
+        let _completion_sender = sender;
+        work.await
+    });
+    (task, ActorCompletion { changes })
+}
+
+/// Closure of this actor-owned sender is a termination observation only.
+/// It may be observed during unwinding/cancellation, before task join. It never
+/// acknowledges cleanup; only stop_and_wait_joined awaits the actual handle.
+#[derive(Clone)]
+pub(super) struct ActorCompletion {
+    changes: watch::Receiver<()>,
+}
+
+impl ActorCompletion {
+    pub fn is_running(&self) -> bool {
+        self.changes.has_changed().is_ok()
+    }
+
+    pub async fn terminated(&mut self) {
+        while self.changes.changed().await.is_ok() {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PortalJoinOutcome {
+    Joined(CleanupOutcome),
+    /// The handle was awaited and returned JoinError; no cleanup is asserted.
+    ActorFailed,
 }
 
 /// State observation without cancellation or descriptor access. Subscribe first,
@@ -260,6 +337,29 @@ pub(super) struct OwnedPortalRemote {
 }
 
 impl OwnedPortalRemote {
+    pub fn observe_completion(&self) -> ActorCompletion {
+        self.lease
+            .as_ref()
+            .expect("owned portal lease")
+            .observe_completion()
+    }
+
+    /// Drops the owned FD and revokes before spawning retained cleanup. Keep a
+    /// receipt clone to retry waiting after cancellation. Requires live Tokio.
+    pub fn retained_stop(mut self) -> RetainedTask<PortalJoinOutcome> {
+        self.cancel();
+        RetainedTask::spawn(self.stop_and_wait_joined())
+    }
+
+    async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
+        self.cancel();
+        self.lease
+            .take()
+            .expect("owned portal lease")
+            .stop_and_wait_joined()
+            .await
+    }
+
     pub fn observe(&self) -> PortalObservation {
         self.lease.as_ref().expect("owned portal lease").observe()
     }

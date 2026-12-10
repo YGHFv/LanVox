@@ -3979,14 +3979,18 @@ async fn native_ptt_startup_and_global_gate_stop_actual_encoder_without_soundcar
     assert_eq!(engine.audio_telemetry().encoded_frames, 0);
     let binding = engine.global_ptt_binding().unwrap();
     let hold = engine.try_begin_global_hold(&binding).unwrap();
+    // Await the sole authorized frame's published completion before closing
+    // the gate. Repeated input here can leave a pre-close encode in flight;
+    // end_global_hold revokes permission but does not join the audio worker.
+    channels.push_capture(tone());
     timeout(Duration::from_millis(80), async {
         while engine.audio_telemetry().encoded_frames == 0 {
-            channels.push_capture(tone());
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("actual runtime encoder advances under native hold");
+    assert_eq!(engine.audio_telemetry().encoded_frames, 1);
     engine.end_global_hold(&hold);
     let encoded = engine.audio_telemetry().encoded_frames;
     for _ in 0..4 {

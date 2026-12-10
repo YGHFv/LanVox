@@ -576,6 +576,8 @@ fn private_x11_parent_lifecycle() {
     drain_gtk_until(|| retired.upgrade().is_none());
     OWNERS.with(|owners| assert!(!owners.borrow().entries.contains_key(&retained_id)));
 
+    dispatched_native_parent_lifecycle(&window);
+
     let id = allocate();
     let control = Control::new().unwrap();
     acquire_native_window(window.clone(), id, control.clone());
@@ -696,4 +698,154 @@ fn parent_observation_wakes_on_real_revocation_and_handles_pre_poll_invalidation
         assert!(!observer.is_current());
         assert!(control.state.lock().unwrap().release.is_none());
     }
+}
+
+// A bounded command mailbox stands in for dispatch scheduling only. Tests below
+// use the real ParentLease state/guard; only the native fixture executes GTK.
+fn queued_parent_dispatcher() -> (ParentDispatcher, std::sync::mpsc::Receiver<ParentCommand>) {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+    let dispatch: ParentDispatcher = Arc::new(move |command| {
+        sender
+            .try_send(command)
+            .map_err(|_| ParentError::DispatchRejected)
+    });
+    (dispatch, receiver)
+}
+
+#[test]
+fn unpolled_parent_wait_revokes_original_dispatched_acquisition() {
+    let (dispatch, receiver) = queued_parent_dispatcher();
+    let lease = ParentLease::begin_dispatched(dispatch).unwrap();
+    let ParentCommand::Acquire { id, control } = receiver.try_recv().unwrap() else {
+        panic!("expected original acquisition");
+    };
+    assert_eq!(id, lease.id);
+    assert!(Arc::ptr_eq(&control, &lease.control));
+    drop(lease.await_parent());
+    assert!(control.revoked());
+    let ParentCommand::Release { id: released } = receiver.try_recv().unwrap() else {
+        panic!("expected exact original release");
+    };
+    assert_eq!(released, id);
+    assert!(control.state.lock().unwrap().release.is_none());
+    // Scheduling is not acknowledgement; a late acquisition cannot install.
+    assert!(!control.install(identifier(id)));
+    control.finish_release(ReleaseOutcome::Released);
+    drop(lease);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn dropped_unpolled_parent_stop_keeps_exact_release_command() {
+    let (dispatch, receiver) = queued_parent_dispatcher();
+    let lease = ParentLease::begin_dispatched(dispatch).unwrap();
+    let ParentCommand::Acquire { id, control } = receiver.try_recv().unwrap() else {
+        panic!("expected acquisition");
+    };
+    assert!(control.install(identifier(id)));
+    drop(lease.stop_and_wait());
+    assert!(control.revoked());
+    assert!(control.state.lock().unwrap().release.is_none());
+    assert!(
+        matches!(receiver.try_recv().unwrap(), ParentCommand::Release { id: released } if released == id)
+    );
+    control.finish_release(ReleaseOutcome::Released);
+}
+
+#[test]
+fn inline_dispatch_can_publish_before_constructor_returns() {
+    let dispatch: ParentDispatcher = Arc::new(|command| {
+        if let ParentCommand::Acquire { id, control } = command {
+            assert!(control.install(identifier(id)));
+        }
+        Ok(())
+    });
+    let lease = ParentLease::begin_dispatched(dispatch).unwrap();
+    let parent = lease.control.parent().unwrap().unwrap();
+    assert!(lease.is_current(&parent));
+    lease.revoke();
+    assert!(!lease.is_current(&parent));
+    // This synthetic dispatcher provides no GTK release acknowledgement.
+    assert!(lease.control.state.lock().unwrap().release.is_none());
+}
+
+fn dispatched_native_parent_lifecycle(window: &gtk::ApplicationWindow) {
+    use std::task::{Context, Poll, Waker};
+    assert!(gtk::is_initialized_main_thread());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let (dispatch, receiver) = queued_parent_dispatcher();
+    let lease = ParentLease::begin_dispatched(dispatch).unwrap();
+    let id = lease.id;
+    let control = lease.control.clone();
+    let mut wait = Box::pin(lease.await_parent());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    let ParentCommand::Acquire {
+        id: acquired,
+        control: owner_control,
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected acquisition");
+    };
+    assert_eq!(acquired, id);
+    acquire_native_window(window.clone(), acquired, owner_control);
+    let Poll::Ready(Ok(parent)) = wait.as_mut().poll(&mut context) else {
+        panic!("native acquisition did not complete");
+    };
+    drop(wait);
+    assert!(lease.is_current(&parent));
+    let observation = lease.authorization(&parent).unwrap();
+    let mut stop = Box::pin(lease.stop_and_wait());
+    assert!(stop.as_mut().poll(&mut context).is_pending());
+    assert!(!observation.is_current());
+    assert!(control.state.lock().unwrap().release.is_none());
+    OWNERS.with(|owners| assert!(owners.borrow().entries.contains_key(&id)));
+    let ParentCommand::Release { id: released } = receiver.try_recv().unwrap() else {
+        panic!("expected original release");
+    };
+    assert_eq!(released, id);
+    release_native(released);
+    assert_eq!(
+        stop.as_mut().poll(&mut context),
+        Poll::Ready(ReleaseOutcome::Released)
+    );
+    drop(stop);
+    OWNERS.with(|owners| assert!(!owners.borrow().entries.contains_key(&id)));
+    assert!(window.is_mapped());
+    drop(observation);
+    assert_eq!(Arc::strong_count(&control), 1);
+
+    // Queued acquisition cancelled before dispatch runs cannot publish a parent.
+    let (dispatch, receiver) = queued_parent_dispatcher();
+    let lease = ParentLease::begin_dispatched(dispatch).unwrap();
+    let id = lease.id;
+    let control = lease.control.clone();
+    drop(lease.await_parent());
+    drop(lease);
+    let ParentCommand::Acquire {
+        id: acquired,
+        control: owner_control,
+    } = receiver.try_recv().unwrap()
+    else {
+        panic!("expected late acquisition");
+    };
+    assert_eq!(acquired, id);
+    acquire_native_window(window.clone(), acquired, owner_control);
+    assert_eq!(control.parent().err(), Some(ParentError::Cancelled));
+    assert_eq!(
+        control.state.lock().unwrap().release,
+        Some(ReleaseOutcome::Released)
+    );
+    let ParentCommand::Release { id: released } = receiver.try_recv().unwrap() else {
+        panic!("expected cancellation release");
+    };
+    assert_eq!(released, id);
+    release_native(released);
+    OWNERS.with(|owners| assert!(!owners.borrow().entries.contains_key(&id)));
+    assert!(window.is_mapped());
+    assert_eq!(Arc::strong_count(&control), 1);
 }

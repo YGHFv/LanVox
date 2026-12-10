@@ -4,6 +4,8 @@ C4 已在精确提交 `c904d87` 的 [CI48600005177](https://github.com/YGHFv/Lan
 
 ## 取得与转交
 
+C7a 新增[保留原 owner 的失败转交与清理回执](LINUX-PORTAL-JOIN.md)。`try_into_remote_retained` 失败返回原 owner，`retained_stop` 同步撤销并保留等待真实 actor join 的任务，允许通过克隆回执重新等待。原接口保持兼容。C7a 新源码及 C4 第六组矩阵仍待新精确 SHA 原生验证；此前 C6 观察通知已经在 `e87edf0` 的 Linux C4 门槛执行，完整结果见[实施台账](IMPLEMENTATION-PLAN.md)。
+
 原 `start` 继续在 Start 成功后发布描述信息。显式 `start_remote` 则保持 Pending，直到普通 Open 方法成功、返回值检查完成且未撤权。Open 不创建 Request，不产生 handle_token，也不等待 Response；Start 的请求路径与响应状态继续保留，清理仍关闭原请求和原会话。
 
 方法回复沿用 sender、serial、destination 与 64 KiB 应用正文检查。成功 FD 回复要求精确 `h` 签名、四字节 body、声明和实际 ancillary FD 各一个，再校验 body 并只解码一次。zbus 的 owned FD 解码会进行可能失败的复制，转为标准库 OwnedFd 只移动；不能称为从 SCM_RIGHTS 到应用零复制。Message/Body 在发布前释放，但外部 observer 或 Message 副本仍可能延长原 ancillary 引用寿命。

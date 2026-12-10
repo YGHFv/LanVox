@@ -2119,14 +2119,15 @@ async fn remote_failure_boundaries(address: &str) {
 #[ignore = "requires scripts/test-linux-portal-request.sh --remote-fd owned private bus"]
 async fn private_bus_owned_remote_fd_lifecycle() {
     let address = private_fixture();
-    for stage in 0..5 {
+    for stage in 0..6 {
         tokio::time::timeout(Duration::from_secs(40), async {
             match stage {
                 0 => remote_success_and_unclaimed(&address).await,
                 1 => remote_cancel_drop_and_transfer(&address).await,
                 2 => remote_foreign_replies(&address).await,
                 3 => remote_closed_before_publication(&address).await,
-                _ => remote_failure_boundaries(&address).await,
+                4 => remote_failure_boundaries(&address).await,
+                _ => remote_retained_join(&address).await,
             }
         })
         .await
@@ -2153,12 +2154,16 @@ fn portal_observer_drop_never_cancels_and_owner_drop_notifies_existing_observers
         remote: None,
     }));
     let (cancel, _receiver) = watch::channel(false);
+    let (_completion_sender, completion_receiver) = watch::channel(());
     let operation = OwnedScreenCast {
         id: 99,
         acquisition: Acquisition::Remote,
         shared: shared.clone(),
         cancel,
         task: None, // No actor is needed to exercise actual synchronous Drop.
+        completion: ActorCompletion {
+            changes: completion_receiver,
+        },
     };
     let mut observer = operation.observe();
     let retained = observer.clone();
@@ -2188,4 +2193,249 @@ fn portal_observer_drop_never_cancels_and_owner_drop_notifies_existing_observers
         change.as_mut().poll(&mut context),
         Poll::Ready(PortalStatus::Ended(PortalError::Cancelled))
     ));
+}
+
+#[tokio::test]
+async fn observed_actor_panic_notifies_even_with_retained_state_sender() {
+    let shared = Arc::new(Mutex::new(Shared {
+        changed: watch::channel(()).0,
+        status: PortalStatus::Pending,
+        revoked: false,
+        remote: None,
+    }));
+    let observer = PortalObservation::new(shared.clone());
+    let actor_state = shared.clone();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (task, mut completion) = spawn_observed_actor(async move {
+        let _actor_state = actor_state;
+        entered_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        panic!("controlled portal actor panic")
+    });
+    let (cancel, _cancel_receiver) = watch::channel(false);
+    let operation = OwnedScreenCast {
+        id: 101,
+        acquisition: Acquisition::Remote,
+        shared,
+        cancel,
+        task: Some(task),
+        completion: completion.clone(),
+    };
+    entered_rx.await.unwrap();
+    let mut terminated = Box::pin(completion.terminated());
+    assert!(terminated
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        .is_pending());
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), terminated)
+        .await
+        .unwrap();
+    assert!(!completion.is_running());
+    assert_eq!(observer.status(), PortalStatus::Pending);
+    assert!(observer.is_current());
+    let mut receipt = operation.retained_stop();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), receipt.wait())
+            .await
+            .unwrap(),
+        Ok(PortalJoinOutcome::ActorFailed),
+    );
+    assert_eq!(
+        observer.status(),
+        PortalStatus::Ended(PortalError::Cancelled)
+    );
+    assert!(!observer.is_current());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn completion_observes_abort_before_actor_first_poll() {
+    let (task, mut completion) =
+        spawn_observed_actor(async { panic!("actor must never be polled") });
+    task.abort();
+    tokio::time::timeout(Duration::from_secs(2), completion.terminated())
+        .await
+        .unwrap();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(!completion.is_running());
+}
+
+#[tokio::test]
+async fn failed_transfer_returns_original_owner_for_explicit_join() {
+    let shared = Arc::new(Mutex::new(Shared {
+        changed: watch::channel(()).0,
+        status: PortalStatus::Pending,
+        revoked: false,
+        remote: None,
+    }));
+    let (cancel, mut cancellation) = watch::channel(false);
+    let (task, completion) = spawn_observed_actor(async move {
+        loop {
+            let value = *cancellation.borrow_and_update();
+            if value || cancellation.changed().await.is_err() {
+                break;
+            }
+        }
+        CleanupOutcome {
+            method_settled: true,
+            ..CleanupOutcome::default()
+        }
+    });
+    let operation = OwnedScreenCast {
+        id: 102,
+        acquisition: Acquisition::Remote,
+        shared,
+        cancel,
+        task: Some(task),
+        completion,
+    };
+    let (operation, error) = match operation.try_into_remote_retained() {
+        Err(failure) => failure,
+        Ok(_) => panic!("Pending must not transfer"),
+    };
+    assert_eq!(error, PortalError::Unavailable);
+    assert!(operation.observe_completion().is_running());
+    let mut receipt = operation.retained_stop();
+    let joined = tokio::time::timeout(Duration::from_secs(2), receipt.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        joined,
+        PortalJoinOutcome::Joined(CleanupOutcome {
+            method_settled: true,
+            ..CleanupOutcome::default()
+        })
+    );
+}
+
+async fn remote_retained_join(address: &str) {
+    use std::task::{Context, Waker};
+
+    // Real Open/FD acquisition followed by failed consuming transfer. Every
+    // branch keeps the original owner rather than extracting task privately.
+    for reason in [
+        PortalError::Cancelled,
+        PortalError::SessionClosed,
+        PortalError::OwnerChanged,
+    ] {
+        // Keep the real Open request for the Session.Closed destination/path.
+        // The retained request carries no returned FD.
+        let fake = FakePortal::start(
+            address,
+            Behavior {
+                hold: Some("OpenPipeWireRemote"),
+                ..Default::default()
+            },
+        )
+        .await;
+        let operation =
+            OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+        fake.observed.entered.notified().await;
+        fake.observed.release.send_replace(true);
+        fake.observed.remote_sent.notified().await;
+        ready(&operation).await;
+        let observation = operation.observe();
+        let mut completion = operation.observe_completion();
+        let replacement = match reason {
+            PortalError::Cancelled => {
+                operation.cancel();
+                None
+            }
+            PortalError::SessionClosed => {
+                remote_closed(&fake, &operation).await;
+                None
+            }
+            PortalError::OwnerChanged => {
+                let replacement = FakePortal::start(address, Behavior::default()).await;
+                assert_eq!(ended(&operation).await, PortalError::OwnerChanged);
+                Some(replacement)
+            }
+            _ => unreachable!(),
+        };
+        let (operation, error) = match operation.try_into_remote_retained() {
+            Err(value) => value,
+            Ok(_) => panic!("terminal portal must reject transfer"),
+        };
+        assert_eq!(error, reason);
+        let mut receipt = operation.retained_stop();
+        let joined = receipt
+            .wait()
+            .await
+            .expect("retained failed-transfer cleanup joined");
+        let PortalJoinOutcome::Joined(outcome) = joined else {
+            panic!("actual actor failed")
+        };
+        remote_cleanup_complete(outcome, &fake);
+        completion.terminated().await;
+        assert!(!completion.is_running());
+        assert_eq!(
+            (observation.status(), observation.is_current()),
+            (PortalStatus::Ended(reason), false)
+        );
+        remote_peers_eof(&fake).await;
+        if let Some(replacement) = replacement {
+            assert_eq!(replacement.observed.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                replacement.observed.request_closes.load(Ordering::Relaxed),
+                0
+            );
+            assert_eq!(
+                replacement.observed.session_closes.load(Ordering::Relaxed),
+                0
+            );
+            replacement.close().await;
+        }
+        fake.close().await;
+    }
+
+    // Successful transfer plus an actual delayed portal Close. Dropping the
+    // public wait cannot bypass the retained worker's real portal JoinHandle.
+    let fake = FakePortal::start(
+        address,
+        Behavior {
+            hold_close: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let operation =
+        OwnedScreenCast::start_remote(connect(address).await, "x11:123".into()).unwrap();
+    ready(&operation).await;
+    let mut completion = operation.observe_completion();
+    let remote = match operation.try_into_remote_retained() {
+        Ok(remote) => remote,
+        Err(_) => panic!("actual remote transfer failed"),
+    };
+    let observation = remote.observe();
+    let mut retained = remote.retained_stop();
+    let mut receipt = retained.clone();
+    fake.observed.entered.notified().await;
+    assert!(completion.is_running());
+    assert!(receipt.snapshot().is_none());
+    let mut wait = Box::pin(retained.wait());
+    assert!(wait
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    drop(wait);
+    drop(retained);
+    remote_peers_eof(&fake).await;
+    assert!(
+        receipt.snapshot().is_none(),
+        "Close remains held, so no join receipt"
+    );
+    fake.observed.release.send_replace(true);
+    let joined = receipt.wait().await.expect("retained cleanup owner joined");
+    let PortalJoinOutcome::Joined(outcome) = joined else {
+        panic!("portal actor failed")
+    };
+    remote_cleanup_complete(outcome, &fake);
+    completion.terminated().await;
+    assert_eq!(
+        (observation.status(), observation.is_current()),
+        (PortalStatus::Ended(PortalError::Cancelled), false)
+    );
+    fake.close().await;
 }

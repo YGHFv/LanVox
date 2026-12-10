@@ -224,10 +224,20 @@ thread_local! {
         RefCell::new(OwnerTable::new());
 }
 
+enum ParentCommand {
+    Acquire { id: u64, control: Arc<Control> },
+    Release { id: u64 },
+}
+
+// The production dispatcher captures the exact original Tauri window. Neither
+// this capability nor commands carry GTK objects across threads. The constructor
+// accepting it remains private, so product callers cannot substitute a window.
+type ParentDispatcher = Arc<dyn Fn(ParentCommand) -> Result<(), ParentError> + Send + Sync>;
+
 /// Retain this lease through the portal session's entire cleanup. A copied
 /// identifier is valid only while `is_current` succeeds for this same lease.
 pub(super) struct ParentLease {
-    original: tauri::WebviewWindow,
+    dispatch: ParentDispatcher,
     id: u64,
     control: Arc<Control>,
 }
@@ -324,20 +334,37 @@ fn await_parent_owned<'a>(
 
 impl ParentLease {
     pub fn begin(original: tauri::WebviewWindow) -> Result<Self, ParentError> {
+        let dispatch: ParentDispatcher = Arc::new(move |command| {
+            let owner_window = original.clone();
+            original
+                .run_on_main_thread(move || match command {
+                    ParentCommand::Acquire { id, control } => {
+                        acquire_native(owner_window, id, control);
+                    }
+                    ParentCommand::Release { id } => release_native(id),
+                })
+                .map_err(|_| ParentError::DispatchRejected)
+        });
+        Self::begin_dispatched(dispatch)
+    }
+}
+
+impl ParentLease {
+    fn begin_dispatched(dispatch: ParentDispatcher) -> Result<Self, ParentError> {
         let id = NEXT_OPERATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| ParentError::Unavailable)?;
         let control = Control::new()?;
-        let owner_control = control.clone();
-        let owner_window = original.clone();
-        // No state lock or TLS borrow across dispatch: Tauri may execute inline.
-        original
-            .run_on_main_thread(move || acquire_native(owner_window, id, owner_control))
-            .map_err(|_| ParentError::DispatchRejected)?;
+        // No state lock or TLS borrow across dispatch: the production window
+        // dispatcher may execute inline. Admission occurs before dispatch.
+        dispatch(ParentCommand::Acquire {
+            id,
+            control: control.clone(),
+        })?;
         Ok(Self {
-            original,
+            dispatch,
             id,
             control,
         })
@@ -374,11 +401,7 @@ impl ParentLease {
             return true;
         }
         let id = self.id;
-        if self
-            .original
-            .run_on_main_thread(move || release_native(id))
-            .is_err()
-        {
+        if (self.dispatch)(ParentCommand::Release { id }).is_err() {
             self.control.rejected_dispatch();
             return false;
         }

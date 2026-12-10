@@ -1,6 +1,6 @@
 # Linux parent / portal 撤销观察接口
 
-Stage24C6 的这一切片只增加原 acquisition 的只读观察能力，为后续 supervisor 提供状态通知。GTK 父窗口、portal FD 和原生 PipeWire worker 尚未合并为产品采集会话；Linux 系统屏幕发送继续禁用。
+Stage24C6 增加原 acquisition 的只读观察能力，为后续 supervisor 提供状态通知。C7a 进一步提供[保留清理任务与真实 join 回执](LINUX-PORTAL-JOIN.md)，父窗口也抽出保留原 Tauri 窗口的私有调度接口。GTK 父窗口、portal FD 和原生 PipeWire worker 尚未合并为产品采集会话；Linux 系统屏幕发送继续禁用。
 
 ## 父窗口授权观察
 
@@ -26,9 +26,13 @@ Stage24C6 的这一切片只增加原 acquisition 的只读观察能力，为后
 
 C4 私有 bus 生命周期用例在 provider 暂停 Open 时先注册 Pending 观察，再放行并消费 Ready 通知；撤销前重新注册 Pending，确保旧 Ready 版本无法掩盖缺失的 Ended 通知。Closed 与 owner 替换必须在显式 cancel/stop 前给出通知；observer 保留到 socketpair EOF 和 actor cleanup 之后，验证正常清理不会被观察者延长。
 
-本机从实际草稿提取 Control、获取等待、父窗口 observer 和实际纯测试，通过 rustc `-D warnings` 与 **15 passed / 0 failed / 0 ignored**。此 probe 没有 GTK，也没有替代完整 Linux 编译、严格 lint、C3/C4 原生测试。首次 probe 提取界限误含 NativeEntry 导致缺少 GTK 编译错误，纠正提取界限后通过；生产接口没有为 probe 增加 stub。当前新增源码仍需包含本切片的精确 SHA CI 验证。
+本机从实际草稿提取 Control、获取等待、父窗口 observer 和实际纯测试，通过 rustc `-D warnings` 与 **15 passed / 0 failed / 0 ignored**。此 probe 没有 GTK，也没有替代完整 Linux 编译、严格 lint、C3/C4 原生测试。首次 probe 提取界限误含 NativeEntry 导致缺少 GTK 编译错误，纠正提取界限后通过；生产接口没有为 probe 增加 stub。后续精确 `e87edf0` 的 Linux CI 已通过 Tauri **132 passed / 5 ignored**、严格 lint，以及分别显式执行的 C3/C4 原生门槛；包含上述 C6 观察断言。同轮 Windows 因独立 PTT 测试失败，完整收据见[实施台账](IMPLEMENTATION-PLAN.md)。新增 C7 清理回执和调度接口仍须新精确 SHA 验证。
 
 ## 后续 supervisor 合同
+
+当前父窗口调度接口只在模块内部接收 Acquire/Release 命令，生产闭包始终捕获原 WebviewWindow，并通过原 run_on_main_thread 调度；Acquire 仍读取原窗口的 gtk_window，Release 使用精确操作 id。没有按标题重新查找窗口，也没有跨线程传递 GTK 对象。现有容量、撤权、取消守卫与隔离规则保持不变。
+
+本机实际 ParentLease/Control/调度/观察源码和纯测试以 rustc `-D warnings` 通过 **18 passed / 0 failed / 0 ignored**。新增 C3 扩展用有界双命令邮箱控制真实 GTK acquire/release，验证派发前 Pending、实际释放前保留 registry，以及取消后迟到 Acquire 无法发布。它尚待本切片精确 SHA 的 Linux 原生执行，且不验证 Tauri 调度器自身。完整 parent/portal supervisor 和组合测试仍在本地草稿阶段。
 
 单个 retained owner 应同时持有原 ParentLease、专用 portal 会话与完整 OwnedPortalRemote，以及未来 native worker；不能仅复制 x11 字符串。取消首先同步关闭 frame admission，再停止并实际 join native worker、清理 portal actor，最后等待 GTK owner-thread release。实际窗口销毁可以独立先释放本机对象，不能误报继续有效的父窗口授权。
 

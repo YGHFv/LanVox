@@ -33,6 +33,8 @@ mod global_ptt;
 mod linux_portal_parent;
 #[cfg(target_os = "linux")]
 mod linux_portal_request;
+#[cfg(target_os = "linux")]
+mod linux_retained_task;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
 mod native_overlay;
