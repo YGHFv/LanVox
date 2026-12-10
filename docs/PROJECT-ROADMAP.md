@@ -4,7 +4,13 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：2022e68 四 job 闭合；Linux strict lint 失败，无新包
+## 当前状态（2026-12-11）：C8d1 子进程 owner 生命周期诊断接入，等待新精确 SHA 验证
+
+已在完整 Stage24C8 通过基线 `03b3d4058bbf0025147bfaf3ca990126785d8075` 上接入受 feature gate 保护的 C8d1 Linux 子进程 owner 生命周期诊断。诊断覆盖实际 child fixture、精确 wait/reap、取消与 deadline、固定 finalizer、异常后的 quarantine、隔离 subreaper 以及 parent-death SIGKILL 收据；它保持 `production_approved:false`，不接入 PipeWire、GTK/portal capture、Wayland 或 Linux 系统屏幕发送。
+
+C8d1 的 detached patch apply/hash 和独立静态语义审查已完成；新精确 SHA 的 Linux Cargo 编译、严格 lint、ignored 生命周期矩阵、parent-death fixture、四平台 CI 与 Debian 包审查仍待执行。Windows 主机没有可用 Cargo/rustc，不能把本地静态检查写成 Linux 通过。旧 SHA 的原生门槛和 `.deb` 不继承到本轮。D01–D12 真机授权、Wayland、PipeWire 真实帧链路和长期性能目标仍未完成。
+
+## 历史 2022e68（2026-12-11）：四 job 闭合；Linux strict lint 失败，无新包
 
 精确 `2022e68c9af9b040c6ac9c3e9d459bdd95cf4714` 的 [CI 48622916122](https://github.com/YGHFv/LanVox/actions/runs/48622916122)：Windows、Android、Docker成功；Linux Tauri strict lint因 `linux_fd_import.rs:2` 与 `lib.rs:32` 重复 Linux `cfg` 失败。Windows core149/legacy138、Tauri118/6ignored；Linux root150、legacy139、Tauri160/6ignored均无测试失败，新增C8a 10项与C8b 10项+2 doctest通过。审计后本地已删除重复内层cfg，下一SHA待验证。
 

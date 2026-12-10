@@ -4,7 +4,13 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：2022e68 四 job 闭合；Linux strict Tauri lint 失败，无新包
+## 当前状态（2026-12-11）：C8d1 子进程 owner 生命周期诊断已接入，等待精确 SHA Linux 门槛
+
+基于已通过完整 Stage24C8 基线 `03b3d4058bbf0025147bfaf3ca990126785d8075`，本轮接入了 opt-in 的 C8d1 子进程 owner 生命周期诊断。该切片包含受 feature gate 保护的 Linux Rust owner/child wait 实验、实际 fixture child、隔离 runner、parent-death 收据和打包前 Linux CI 步骤。它只验证 child spawn、精确 wait/reap、取消/截止时间、固定 finalizer、异常 quarantine 以及父进程死亡信号；不连接 PipeWire、GTK capture、Wayland 或产品屏幕发送，`production_approved` 保持 `false`。
+
+本轮尚未取得新精确 SHA 的 Linux 编译、严格 lint、实际 ignored 生命周期矩阵或 parent-death 执行结果；Windows 主机无可用 Cargo/rustc，不能以本地静态检查替代 Linux 门槛。C8d1 corrected CI patch 的 detached apply/hash 检查已通过，独立语义审查未发现具体 Rust 编译/lint 阻断。提交后必须等待新 CI 四 job 完成，并以实际收据决定是否继续修复；不能继承旧 SHA 的包或原生门槛。Linux 系统屏幕发送、PipeWire/Wayland、D01–D12 真机验收及长期性能仍未完成。
+
+## 历史 2022e68（2026-12-11）：四 job 闭合；Linux strict Tauri lint 失败，无新包
 
 精确 `2022e68c9af9b040c6ac9c3e9d459bdd95cf4714` 的 [CI 48622916122](https://github.com/YGHFv/LanVox/actions/runs/48622916122) 四 job 已全部结束：Windows、Android 签名 APK/AAB、Docker 成功，Linux 失败。Windows core **149 passed / 0 failed**、legacy **138 passed / 0 failed**，PTT 与房间视频恢复均明确通过；Tauri **118 passed / 0 failed / 6 ignored**。Android、Docker 构建成功。
 

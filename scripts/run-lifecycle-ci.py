@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Opt-in Linux CI diagnostic. No native PipeWire calls or product packaging."""
+import argparse
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+TEST = "linux_child_lifetime::tests::actual_child_lifecycle_matrix"
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        return digest.hexdigest()
+
+
+def owned_children():
+    # This isolated single-threaded root launches one process at a time and is
+    # the exclusive subreaper. These are its direct/adopted owned children, not
+    # a process-name scan or a global waitpid(-1).
+    return [int(value) for value in Path(
+        f"/proc/self/task/{os.getpid()}/children"
+    ).read_text(encoding="utf-8").split()]
+
+
+def reap_remaining():
+    receipts = []
+    deadline = time.monotonic() + 12
+    while True:
+        children = owned_children()
+        if not children:
+            return receipts
+        for pid in children:
+            # Exclusive wait ownership retains the PID even after child exit.
+            handle = os.pidfd_open(pid)
+            try:
+                try:
+                    signal.pidfd_send_signal(handle, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                while True:
+                    got, status = os.waitpid(pid, os.WNOHANG)
+                    if got == pid:
+                        receipts.append({"actual_wait": True,
+                                         "status": os.waitstatus_to_exitcode(status)})
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("owned subtree cleanup wait unconfirmed")
+                    time.sleep(0.01)
+            finally:
+                os.close(handle)
+
+
+def run(command, path, seconds, receipts, env):
+    record = {"log": path.name, "command": command, "timeout": False}
+    receipts.append(record)
+    process = None
+    with path.open("xb") as log:
+        try:
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                       stdin=subprocess.DEVNULL, env=env, close_fds=True)
+            try:
+                record["returncode"] = process.wait(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                record["timeout"] = True
+                process.kill()
+                record["returncode"] = process.wait(timeout=5)
+                raise TimeoutError("diagnostic command deadline")
+            if record["returncode"]:
+                raise RuntimeError(f"{path.name} command failed")
+        finally:
+            try:
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    record["returncode"] = process.wait(timeout=5)
+            finally:
+                record["adopted_cleanup"] = reap_remaining()
+    if record["adopted_cleanup"]:
+        raise RuntimeError("command left adopted children; cleanup was required")
+
+
+def main():
+    def interrupt(signum, _frame):
+        raise InterruptedError(f"received signal {signum}")
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGINT, interrupt)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--linux-ci-tools-ready", action="store_true", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    if sys.platform != "linux" or not (root / ".git").exists():
+        raise SystemExit("Linux checkout required")
+    packaging = root / ".packaging"
+    packaging.mkdir(exist_ok=True)
+    packaging_mode = packaging.lstat().st_mode
+    if not stat.S_ISDIR(packaging_mode) or packaging.is_symlink():
+        raise SystemExit("real .packaging directory required")
+    packaging_real = packaging.resolve(strict=True)
+    if packaging_real != packaging:
+        raise SystemExit("resolved .packaging path mismatch")
+    output = args.output
+    if (not output.is_absolute() or ".." in output.parts
+            or output.parent != packaging or output.name in ("", ".", "..")):
+        raise SystemExit("output must be one direct .packaging child; '..' rejected")
+    if output.exists() or output.is_symlink():
+        raise SystemExit("new output directory required; refusing overwrite or symlink")
+    # One fixed checkout lock; no concurrent Cargo/fixtures through this runner.
+    lock_path = packaging / ".owner-lifecycle.lock"
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise SystemExit("Linux O_NOFOLLOW support required")
+    lock_fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        lock_stat = os.fstat(lock_fd)
+        lock_real = Path(f"/proc/self/fd/{lock_fd}").resolve(strict=True)
+        if (not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_nlink != 1
+                or lock_real.parent != packaging_real):
+            raise SystemExit("lock must be a single-link regular file in .packaging")
+        lock_file = os.fdopen(lock_fd, "r+", encoding="utf-8")
+    except BaseException:
+        os.close(lock_fd)
+        raise
+    with lock_file as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # The parent is the already-verified real .packaging directory. mkdir
+        # is the atomic no-overwrite operation; no symlinked intermediate path
+        # or nested parent is accepted.
+        output.mkdir(mode=0o700, parents=False, exist_ok=False)
+        if output.is_symlink() or output.resolve(strict=True) != output:
+            raise SystemExit("created output did not resolve to its requested path")
+        evidence = {"production_approved": False, "passed": False, "commands": []}
+        try:
+            memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text(
+                encoding="utf-8").splitlines())
+            if int(memory["MemAvailable"].split()[0]) < 4194304:
+                raise RuntimeError("RAM below 4 GiB")
+            if shutil.disk_usage(packaging).free < 20 * 1024**3:
+                raise RuntimeError("disk below 20 GiB")
+            if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+                raise RuntimeError("existing pidfd APIs required")
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                                   ctypes.c_ulong, ctypes.c_ulong]
+            libc.prctl.restype = ctypes.c_int
+            if libc.prctl(36, 1, 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), "isolated subreaper registration")
+            if owned_children():
+                raise RuntimeError("isolated root must begin without children")
+            env = dict(os.environ, CARGO_TERM_COLOR="never", CARGO_BUILD_JOBS="2")
+            os.chdir(root)
+            evidence["python"] = sys.version
+            evidence["kernel"] = os.uname().release
+            sources = ["apps/desktop/src-tauri/Cargo.toml", "apps/desktop/src-tauri/Cargo.lock",
+                       "apps/desktop/src-tauri/src/lib.rs",
+                       "apps/desktop/src-tauri/src/linux_child_lifetime.rs",
+                       "apps/desktop/src-tauri/src/linux_child_lifetime_tests.rs",
+                       "apps/desktop/src-tauri/src/bin/lanvox-owner-lifecycle-fixture.rs",
+                       "scripts/run-lifecycle-ci.py", "scripts/run-parent-death.py"]
+            evidence["source_sha256"] = {p: sha(root / p) for p in sources}
+            commands = evidence["commands"]
+            run(["rustc", "--version"], output / "rustc.log", 15, commands, env)
+            run(["cargo", "--version"], output / "cargo.log", 15, commands, env)
+            # Per-run target prevents diagnostic artifacts entering the regular
+            # product target. Cache sharing can be reviewed after first evidence.
+            target = output / "target"
+            common = ["--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked",
+                      "--target-dir", str(target), "--features", "owner-lifecycle-fixture"]
+            run(["cargo", "clippy", *common, "--lib", "--tests", "--bin",
+                 "lanvox-owner-lifecycle-fixture", "--", "-D", "warnings"],
+                output / "clippy.log", 1200, commands, env)
+            run(["cargo", "build", *common, "--bin", "lanvox-owner-lifecycle-fixture"],
+                output / "build.log", 1200, commands, env)
+            run(["cargo", "test", *common, "--lib", "--no-run", "--message-format=json"],
+                output / "test-build.log", 1200, commands, env)
+            artifacts = []
+            for line in (output / "test-build.log").read_text(encoding="utf-8").splitlines():
+                if not line.startswith("{"):
+                    continue
+                item = json.loads(line)
+                if (item.get("reason") == "compiler-artifact" and item.get("executable")
+                        and item.get("profile", {}).get("test")
+                        and item.get("target", {}).get("name") == "lanvox_desktop_lib"):
+                    artifacts.append(Path(item["executable"]))
+            if len(artifacts) != 1:
+                raise RuntimeError("expected exactly one actual library test executable")
+            fixture = target / "debug/lanvox-owner-lifecycle-fixture"
+            test = artifacts[0]
+            for path in (fixture, test):
+                if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(target):
+                    raise RuntimeError("unexpected diagnostic executable")
+            evidence["executables"] = {p.name: sha(p) for p in (fixture, test)}
+            env["LANVOX_LIFECYCLE_FIXTURE_BIN"] = str(fixture)
+            run([str(test), TEST, "--exact", "--ignored", "--test-threads=1"],
+                output / "matrix.log", 60, commands, env)
+            text = (output / "matrix.log").read_text(encoding="utf-8")
+            if (len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", text, re.M)) != 1
+                    or f"test {TEST} ... ok" not in text):
+                raise RuntimeError("exact one passed / zero ignored test evidence missing")
+            run([sys.executable, "-B", str(root / "scripts/run-parent-death.py"), str(fixture)],
+                output / "parent-death.log", 45, commands, env)
+            receipt = json.loads((output / "parent-death.log").read_text(encoding="utf-8"))
+            for key, value in {"passed": True, "stage": "complete", "supervisor_wait": -9,
+                               "worker_wait": -9, "supervisor_reaped": True,
+                               "worker_reaped": True, "socket_eof": True,
+                               "cleanup_errors": [], "production_approved": False}.items():
+                if receipt.get(key) != value:
+                    raise RuntimeError(f"parent-death receipt mismatch: {key}")
+            if receipt.get("executable_sha256") != sha(fixture):
+                raise RuntimeError("parent-death executable identity mismatch")
+            evidence["passed"] = True
+        except BaseException as error:
+            evidence["failure"] = f"{type(error).__name__}: {error}"
+        finally:
+            (output / "results.json").write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"passed": evidence["passed"], "output": str(output)}))
+        return 0 if evidence["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

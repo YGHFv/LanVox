@@ -31,6 +31,9 @@ mod game_publication_tests;
 mod global_ptt;
 #[cfg(target_os = "linux")]
 mod linux_capture_authority;
+#[cfg(all(target_os = "linux", feature = "owner-lifecycle-fixture"))]
+#[path = "linux_child_lifetime.rs"]
+mod linux_child_lifetime;
 #[cfg(target_os = "linux")]
 mod linux_fd_import;
 #[cfg(target_os = "linux")]

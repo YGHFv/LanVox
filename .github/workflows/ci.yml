@@ -203,6 +203,12 @@ jobs:
             --linux-ci-tools-ready \
             --output "$GITHUB_WORKSPACE/.packaging/pipewire-qualification/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             2>&1 | tee .packaging/linux-logs/pipewire-diagnostic.log
+      - name: Run opt-in child owner lifecycle diagnostic
+        id: linux_owner_lifecycle
+        # Three Cargo calls are each capped at 20 minutes; leave cleanup margin.
+        if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
+        timeout-minutes: 75
+        run: bash scripts/test-linux-owner-lifecycle.sh
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.
@@ -224,6 +230,7 @@ jobs:
             .packaging/linux-build/gate-*/*.txt
             .packaging/linux-build/gate-*/*.sha256
             .packaging/linux-build/gate-*/*.desktop
+            .packaging/owner-lifecycle-ci-*/**
           if-no-files-found: warn
           retention-days: 14
       - uses: actions/upload-artifact@v4
