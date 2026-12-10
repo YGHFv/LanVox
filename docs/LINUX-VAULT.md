@@ -4,7 +4,9 @@
 
 历史源码 `0d3b2cc` **Linux 门禁失败**：前序 Linux 编译、严格 Clippy、C1 原始像素及真实 H.264/认证 QUIC 回归通过，Tauri 测试为 **112 passed、3 ignored**；随后 vault 十次独立资格验证在第 1 次失败，正常写入的归属复查遇到四字段而预期三字段。C2 私有 bus 测试与 `.deb` 构建未运行。更早 `3a069c9` 的一次隔离测试通过不能证明这个间歇问题已修复。
 
-固定 schema 修复 `2c8453d` 及跨 mtime 回归已随 `82bb1a1` 送达 main；[CI 48501052643](https://github.com/YGHFv/LanVox/actions/runs/48501052643) 最终 Windows、Android、Docker 成功，Linux 在更早的 core 视频恢复等待失败，尚未进入 Tauri/keyring/portal/打包，因此固定 schema 仍未取得原生结果。GNOME keyring **40.0-3ubuntu3** 源码显示：缺省 schema 保存为兼容类型 0，文件重载后还原为 `org.freedesktop.Secret.Generic`，读取 Attributes 时再补入 `xdg:schema`；秒级文件 mtime 检测可影响何时观察到变化。这与失败数量吻合，但日志仅记录数量，不能单凭它确认新增键值。固定 schema 和跨 mtime 重载测试仍待真实 Linux 门禁，不能列作已通过。
+固定 schema 修复 `2c8453d` 及跨 mtime 回归已随 `82bb1a1` 送达 main；[CI 48501052643](https://github.com/YGHFv/LanVox/actions/runs/48501052643) 最终 Windows、Android、Docker 成功，Linux 在更早的 core 视频恢复等待失败，尚未进入 Tauri/keyring/portal/打包，因此该轮固定 schema 尚未取得原生结果。GNOME keyring **40.0-3ubuntu3** 源码显示：缺省 schema 保存为兼容类型 0，文件重载后还原为 `org.freedesktop.Secret.Generic`，读取 Attributes 时再补入 `xdg:schema`；秒级文件 mtime 检测可影响何时观察到变化。这与失败数量吻合，但日志仅记录数量，不能单凭它确认新增键值。在该轮结束时，固定 schema 和跨 mtime 重载测试仍待真实 Linux 门禁，不能把后续成功回填该 SHA。
+
+最新 `167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 再次完成十次独立脚本资格验证，每次新 fixture 的 `native_missing_service_is_unavailable` 与 `native_private_keyring_roundtrip_and_boundaries` 均显式通过，十份日志保存于 `.packaging/validation/167f13d/`。同轮 Tauri **127 passed / 4 ignored**、严格 lint、C2/C3 显式原生门槛通过；Windows、Android、Docker 成功。Linux 仍因根 core FEC 用例失败（**149 passed / 1 failed**）而失败并跳过 `.deb`，该测试同步修正已过本机门槛，新 SHA Linux 仍待验证。凭据资格成功不等于整轮 Linux 或 GNOME/KDE 真实桌面验收成功。
 
 ## 用户行为
 

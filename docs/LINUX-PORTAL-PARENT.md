@@ -2,6 +2,8 @@
 
 `linux_portal_parent` 为后续 portal 会话提供原始窗口的父窗口标识与释放确认。当前仅实现 GTK3 X11，Wayland 返回 `UnsupportedBackend`；尚未连接 portal、PipeWire、ScreenShareManager 或产品发送入口。Linux 屏幕发送继续禁用。
 
+最新 `167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 已结束：Tauri **127 passed / 4 ignored** 与严格 lint 通过，C3 `private_x11_parent_lifecycle` 再次显式 **1 passed / 0 ignored**，自有进程回收确认；十次 vault 和修复后的 C2 也通过。Windows、Android、Docker 成功，Linux 因根 core FEC 用例的 no-FEC peer PLC 断言失败（**149 passed / 1 failed**）而失败，`.deb` 跳过。FEC 测试同步修正已通过本机定向十次、核心库全量和严格 lint，新 SHA Linux 结果仍待执行。C4 仍为 ignored、未编译且未集成草稿；上述结果不代表父窗口已连接 portal/PipeWire，完整系统发送仍未实现。
+
 ## 所有权与撤销
 
 Send 句柄保留原 Tauri `WebviewWindow` dispatcher 和操作 ID；GTK/GDK 对象、观察器和 idle source 仅存在于 GTK 主线程的 registry。获取窗口沿原 runtime window ID 路由，不按窗口标签寻找后继窗口。实际 GDK 对象必须可下转为 `gdkx11::X11Window`，XID 必须非零，输出为 `x11:<小写十六进制>`。

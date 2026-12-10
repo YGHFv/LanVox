@@ -1,10 +1,12 @@
 # 项目现状、后续功能与优化计划
 
-更新日期：2026-12-10。Windows/Android 已交付基线为 [`a4e6541`](https://github.com/YGHFv/LanVox/commit/a4e6541d3f022dcb6dd14eed012140835b78da09)，后续 Linux 切片按下文和台账的精确 SHA 单独判定。本文件替代旧文档中尚未执行的排期顺序；历史命令、失败、验收边界继续保存在 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)，架构目标保存在 [ARCHITECTURE.md](ARCHITECTURE.md)。
+更新日期：2026-12-11。Windows/Android 已交付基线为 [`a4e6541`](https://github.com/YGHFv/LanVox/commit/a4e6541d3f022dcb6dd14eed012140835b78da09)，后续 Linux 切片按下文和台账的精确 SHA 单独判定。本文件替代旧文档中尚未执行的排期顺序；历史命令、失败、验收边界继续保存在 [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)，架构目标保存在 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ## 当前交付判断
 
-2026-12-11 接续核验：`8138928` 的 CI48507818182 四 job 已结束，Windows/Android/Docker 成功；Linux Tauri 普通测试与 strict lint、固定 schema 十次独立凭据验证、C3 自有 Xvfb 生命周期成功。C2 foreign reply 用例因私有 bus 拒收 unsolicited reply 失败，`.deb` 跳过；当前先修 fixture 策略并重新收集原生门槛，再进入 C4 owned OpenPipeWireRemote。C4 仍只有设计，PipeWire、Wayland、D01–D12 与长期性能目标均未完成。下文历史待验证状态以该精确 SHA 更新为准。
+2026-12-11 最新核验：`167f13d` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 四 job 均结束，Windows/Android/Docker 成功，Linux 失败。根 core **149 passed / 1 failed**，失败为 FEC 用例的 no-FEC peer PLC 断言；审查发现它只等待另一 peer 的恢复事件，存在同步缺口；测试同步修正已通过本机定向十次、核心库全量 149 项及严格 Clippy/fmt，新 SHA Linux 仍待验证，不认定生产 FEC 有缺陷。根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 及严格 lint、十次独立 vault、C2 私有 bus 和 C3 自有 Xvfb 均通过；后两项各 **1 passed / 0 ignored** 且进程回收确认。根失败仍阻止 `.deb`，没有该 SHA 新包。C4 owned OpenPipeWireRemote 现为 ignored、未编译且未集成的草稿，先收口 Linux 根测试和新包再集成；Linux 系统发送继续禁用，PipeWire、Wayland、D01–D12 与长期性能目标均未完成。
+
+此前 `8138928` / CI48507818182 的 Windows/Android/Docker、Linux Tauri/strict lint、十次凭据资格与 C3 成功；C2 因私有 bus 拒收 unsolicited reply 失败并阻止打包。该历史失败保留，fixture 策略修复的原生成功仅归于上述 `167f13d`，不回填旧 SHA。下文历史待验证状态以最新精确 SHA 记录为准。
 
 项目已具备 Windows/Android 主路径的源码闭环和自动构建基础，距离全部客户端及性能目标完成仍有明显缺口。优先把现有两端做成可重复验收的产品，再补齐 Linux/macOS，随后扩展硬件媒体和多人拓扑。不用测试数量估算产品完成百分比。
 
@@ -22,7 +24,7 @@
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | NACK/PLI、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | 接收端反馈闭环、真正BWE/GCC、统一播放时钟、自适应视频冗余未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | 固定schema十次资格与GTK X11私有生命周期门槛在`8138928`通过；portal私有bus仍需修复fixture后验证，Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
+| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `167f13d`的十次vault、C2/C3原生门槛通过，Linux根FEC测试失败使新包跳过；C4未编译草稿，Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 
@@ -48,7 +50,7 @@ P0表示当前交付必须先收口；P1表示下一批产品功能；P2表示�
 | 11 | P2 账户与运维 | 原生HTTP凭据所有权、备份恢复/状态升级、管理可观测性、独立设备身份与应用层媒体E2EE分别设计 | JS不再持有bearer的真实调用链；取消/退出/重定向/错误体有界；恢复演练、协议兼容和密钥轮换证明 |
 | 12 | P2 iOS及可选TUN/WFP | iOS依赖macOS/Xcode与平台授权；TUN/WFP依赖明确的游戏端口与撤销规则，保持默认用户态路径 | 真机及对应OS API证据；TUN安装/系统网络修改须独立授权，退出完整撤销；不能通过枚举占位声称支持 |
 
-设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过。24B在`3a069c9`通过一次私有keyring门槛后，`0d3b2cc`的CI48386649896在十次独立资格验证的首次失败；已据匹配GNOME源码实现固定schema修复，等待新SHA原生结果。[portal请求协议层](LINUX-PORTAL-REQUEST.md)已通过Linux编译、普通测试和严格lint，私有bus门槛尚未执行，PipeWire系统发送仍未接入，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
+设备验收从顺序0开始贯穿所有后续阶段，不等到新功能全部写完才进行。设备不可用时保留明确待验收状态，继续不依赖设备的源码切片。Linux24A真实CI与`.deb`门槛已在`234453f`的CI48332953794通过。24B在`3a069c9`通过一次私有keyring门槛后，`0d3b2cc`的CI48386649896在十次独立资格验证的首次失败；已据匹配GNOME源码实现固定schema修复，后在`8138928`及`167f13d`各取得十次独立原生资格证据。[portal请求协议层](LINUX-PORTAL-REQUEST.md)已通过Linux编译、普通测试和严格lint，私有bus门槛已在`167f13d`显式通过，PipeWire系统发送仍未接入，见 [LINUX.md](LINUX.md) 和 [LINUX-VAULT.md](LINUX-VAULT.md)。
 
 Stage24C1 [有界原始像素入口](LINUX-RAW-CAPTURE.md) 已落地，14项布局/票据/代际/管线回归已在Linux执行通过。新增raw→OpenH264→认证QUIC→远端实际像素及resize/撤权回归也在上述`0d3b2cc`默认和legacy core门槛通过。该入口尚未接入GTK、portal、PipeWire或Tauri发送路径，不代表阶段24C完成。
 
@@ -106,4 +108,4 @@ Linux 可选 CPU / RSS 前置工具见 [LINUX-PERFORMANCE.md](LINUX-PERFORMANCE.
 
 提交前明确列举文件、审查暂存内容、核对依赖/锁文件与许可证；源码/完整补丁/校验清单/必要日志只在本地归档，二进制、截图、配置和密钥不进Git。普通push后核对远端SHA及对应CI；未通过只记录失败和修复，不借用旧SHA成功。已完成阶段不因下轮源码变化自动继承全部验收。
 
-Stage24C3 的 [GTK3 X11父窗口租约](LINUX-PORTAL-PARENT.md) 已加入源码与自有Xvfb门槛，待新SHA编译和原生结果；Wayland仍不支持。固定schema的`82bb1a1`已送达main，但CI48501052643在更早core视频恢复等待失败，三项其他job成功，keyring和portal未运行。后续独立Linux门槛继续收集结果，任一失败均阻止打包；不以新源码取代待验收证据。
+Stage24C3 的 [GTK3 X11父窗口租约](LINUX-PORTAL-PARENT.md) 已在`8138928`及`167f13d`通过编译、严格lint与自有Xvfb显式门槛；Wayland仍不支持。固定schema的`82bb1a1`已送达main，但CI48501052643在更早core视频恢复等待失败，三项其他job成功，keyring和portal未运行。后续独立Linux门槛继续收集结果，任一失败均阻止打包；不以新源码取代待验收证据。

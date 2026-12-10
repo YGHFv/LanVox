@@ -2,11 +2,15 @@
 
 Stage24A 的真实 Ubuntu 22.04 x64 门槛已通过：源码 `234453f841685b2cd74921e2e9bfddda82425c28` 的 [CI 48332953794](https://github.com/YGHFv/LanVox/actions/runs/48332953794) 四个 job 全部成功。Linux 两 Rust 工作区测试、strict Clippy、legacy、可选 AEC、前端及 `.deb` 校验成功；不包含应用启动或桌面设备验收。
 
-Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](https://github.com/YGHFv/LanVox/actions/runs/48376594953) 四个 job 全部成功，包含私有 bus 无服务测试、独立 GNOME keyring 读写边界测试及新 `.deb`。后续 `0d3b2cc` 的 [CI 48386649896](https://github.com/YGHFv/LanVox/actions/runs/48386649896) 在十次独立凭据资格验证的首次队列写入校验失败，未打包。匹配 provider 源码发现缺失 schema 在文件重载后补为 Generic 的机制；固定 schema 修复仍待新 SHA 原生验证，见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C1 [原始像素入口](LINUX-RAW-CAPTURE.md) 已通过该轮真实 OpenH264/QUIC/远端像素门槛；[portal 请求协议层](LINUX-PORTAL-REQUEST.md) 已通过 Linux 编译、普通测试和严格 lint，私有总线生命周期门槛未运行。PipeWire 系统发送仍待实现，各精确 SHA 结果见实施台账。
+Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](https://github.com/YGHFv/LanVox/actions/runs/48376594953) 四个 job 全部成功，包含私有 bus 无服务测试、独立 GNOME keyring 读写边界测试及新 `.deb`。后续 `0d3b2cc` 的 [CI 48386649896](https://github.com/YGHFv/LanVox/actions/runs/48386649896) 在十次独立凭据资格验证的首次队列写入校验失败，未打包。匹配 provider 源码发现缺失 schema 在文件重载后补为 Generic 的机制；该轮固定 schema 修复仍待新 SHA 原生验证，后续资格结果见 [LINUX-VAULT.md](LINUX-VAULT.md)。Stage24C1 [原始像素入口](LINUX-RAW-CAPTURE.md) 已通过该轮真实 OpenH264/QUIC/远端像素门槛；[portal 请求协议层](LINUX-PORTAL-REQUEST.md) 已通过 Linux 编译、普通测试和严格 lint，私有总线生命周期门槛未运行。PipeWire 系统发送仍待实现，各精确 SHA 结果见实施台账。
 
 ## 源码能力与设备边界
 
-最新已核对的 `8138928` / [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182)：Windows、Android、Docker 成功；Linux 编译、普通测试、严格 lint、固定 schema 十次独立 keyring 验证及 C3 私有 Xvfb 门槛成功。C2 外来回复测试被私有 bus 的 requested-reply 默认策略阻断，Linux job 失败，未生成新 `.deb`。C2 fixture 策略正在修复，完整 portal 生命周期仍待后继门槛；Linux 系统屏幕发送继续禁用。
+此前已核对的 `8138928` / [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182)：Windows、Android、Docker 成功；Linux 编译、普通测试、严格 lint、固定 schema 十次独立 keyring 验证及 C3 私有 Xvfb 门槛成功。C2 外来回复测试被私有 bus 的 requested-reply 默认策略阻断，Linux job 失败，未生成新 `.deb`。当时 C2 fixture 策略正在修复，原生生命周期待后继门槛，保留该轮失败记录。
+
+最新精确 `167f13d56d4680c99a16514554c6270f1a41d223` / [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 四 job 均已结束：Windows、Android、Docker 成功，Linux 失败。根 core **149 passed / 1 failed**，FEC 用例的 no-FEC peer PLC 断言失败；根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 及严格 lint、十次新 fixture 的 vault 验证均通过。C2 私有 bus 与 C3 私有 Xvfb 各 **1 passed / 0 ignored**，自有进程回收确认。根失败使 `.deb` skipped，无该 SHA 新包可核验；后续独立门槛成功不能反推根测试成功。
+
+FEC 测试改为分别保留两个 peer 的首次事件快照，本机十次独立定向、核心库全量 149 项及严格 Clippy/fmt 通过；新 SHA Linux CI 仍待执行，不宣称已复现或修复生产问题。C4 FD 所有权实现仍是 ignored、未编译且未集成的草稿，待 Linux 根测试和新包收口再集成。Linux 系统屏幕发送继续禁用。
 
 共享 Rust、Tauri/React 与软件编解码代码可以用于 Linux 构建，但当前平台能力仍有明确缺口：
 
@@ -15,7 +19,7 @@ Stage24B 的 `3a069c9515a0f779751ce80ad578d13ca940f107` 在 [CI 48376594953](htt
 | 观看 | 共用软件 H.264 接收与 JPEG IPC/Canvas 存在；Linux GTK/WebKit 启动和实际观看尚无本阶段运行证据，不是 GPU 零拷贝或硬解 |
 | 语音 | CPAL 0.15.3 的 Linux 路径依赖 ALSA；原生录音、播放、路由、权限和设备生命周期仍需真实桌面验收，不是已实现的 PipeWire 原生后端 |
 | 屏幕发送 | Linux 原生 source 枚举与捕获尚未接入；不显示伪造 LIVE、不使用 Android JNI 或 Windows HWND 代替 portal |
-| 账户记忆 | Secret Service 固定槽、串行写删；固定 schema 修复已在 `8138928` 通过十次独立资格验证；桌面提示与重启恢复待验收，缺失或锁定时保留内存会话 |
+| 账户记忆 | Secret Service 固定槽、串行写删；固定 schema 修复在 `8138928`、`167f13d` 各通过十次独立资格验证；桌面提示与重启恢复待验收，缺失或锁定时保留内存会话 |
 | 平台操作 | Windows 全局 PTT、只读 HUD、GDI 子窗口、进程 loopback 不能作为 Linux 实现；macOS/iOS 工具链与客户端独立推进 |
 | AEC | Stage22B 可选软件 AEC 已接线；真实设备仍 Unaligned／保真旁路，不从 Linux 构建成功推定声学配对 |
 

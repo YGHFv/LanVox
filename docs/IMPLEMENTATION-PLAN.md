@@ -1,10 +1,18 @@
 # 客户端与 IPv6 组网实施台账
 
-更新日期：2026-12-09。此台账用于分段实施和恢复，不把设计目标、编译通过或单机测试写成双真机验收完成。
+更新日期：2026-12-11。此台账用于分段实施和恢复，不把设计目标、编译通过或单机测试写成双真机验收完成。
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 2026-12-11 阶段24接续：原生门槛核对与 C2 fixture 修复
+## 2026-12-11 精确167f13d：C2/C3与凭据门槛通过，Linux根测试仍失败
+
+精确 `167f13d56d4680c99a16514554c6270f1a41d223` 的 [CI 48589781785](https://github.com/YGHFv/LanVox/actions/runs/48589781785) 四个 job 均已结束：Windows、Android、Docker 成功，Linux 失败。Linux 唯一失败步骤是根工作区测试：core **149 passed / 1 failed**，`codec_quic_fec_recovers_only_for_authenticated_fec_eligible_packets` 在 `voice_session_tests.rs:2827` 的 `no-FEC packets use ordinary PLC` 断言失败。根严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 和 Tauri 严格 lint 均通过。流程会在前序失败后继续收集独立门槛，不能从后续步骤运行反推根测试成功；本记录纠正此前监控中的该项误判。
+
+十次独立 vault 脚本各自建立新 fixture，每次无服务与私有 keyring 两项 native 测试均实际通过。C2 `private_bus_owned_request_lifecycle` 和 C3 `private_x11_parent_lifecycle` 各 **1 passed / 0 ignored**，自有进程回收确认；C2 fixture 的 unsolicited reply 策略修复已通过真实原生矩阵。收据、完整 Linux 日志与各门槛日志留在 `.packaging/validation/167f13d/`。根测试失败仍阻止打包，`.deb` 步骤 skipped，无该 SHA 新包可下载核验。
+
+FEC 用例原先只等待 FEC peer 恢复，就检查另一个独立 peer 的 PLC；跨连接接收与每 peer jitter 调度不同，属于有源码依据的同步缺口，尚未独立复现该次运行顺序，也不能认定生产 FEC 故障。测试现分别保留两个 peer 各自首次事件快照，保持原 4 秒等待、10ms 轮询、外层 15 秒期限和四项断言；本机旧测试单次通过未复现该调度，修正后十次独立 Cargo 定向运行通过，核心库全量 **149 passed**、all-targets 严格 Clippy 和 fmt 通过。日志位于 `.packaging/validation/stage24-fec-peer-wait/`，不替代新 SHA Linux CI。C4 OpenPipeWireRemote 已有 ignored 生产/测试/runner 草稿及静态审查，**未编译、未集成**；先收口 Linux 根测试与新 `.deb`，再推进 C4。Linux 系统发送继续禁用，Wayland、PipeWire、D01–D12 和长期性能目标仍未完成。
+
+## 2026-12-11 阶段24接续：原生门槛核对与 C2 fixture 修复（此前快照）
 
 精确 `8138928e3279e6dcff9dea6060509546259c3ad3` 的 [CI 48507818182](https://github.com/YGHFv/LanVox/actions/runs/48507818182) 已四 job 全结束：Windows、Android、Docker success，Linux failure。Linux 根测试/严格 lint、legacy、可选 echo、Tauri **127 passed / 4 ignored** 和严格 lint 通过；十次独立 vault qualification 每次两个显式 native 测试均通过，首次完成固定 schema 与跨 mtime 回归资格；C3 自有 Xvfb **1 passed / 0 ignored**，进程回收确认。完整日志、十份 vault 日志和 run receipt 保存于本地 `.packaging/validation/8138928/`。
 

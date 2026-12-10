@@ -2803,26 +2803,38 @@ async fn codec_quic_fec_recovers_only_for_authenticated_fec_eligible_packets() {
             fec_peer.enqueue_media(header, payload.clone()).unwrap();
             plain_peer.enqueue_media(header, payload).unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(4), async {
+        // Connections reach playout independently. Keep each event's first
+        // snapshot: waiting for the other peer must not turn a successful FEC
+        // observation into the finite fixture's later, ordinary tail PLC.
+        let (recovered, plain) = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut recovered = None;
+            let mut plain = None;
             loop {
-                if voice
-                    .telemetry()
-                    .peers
-                    .get("fec")
-                    .is_some_and(|peer| peer.fec_recovered == 1)
-                {
-                    break;
+                let telemetry = voice.telemetry();
+                if recovered.is_none() {
+                    recovered = telemetry
+                        .peers
+                        .get("fec")
+                        .filter(|peer| peer.fec_recovered >= 1)
+                        .cloned();
+                }
+                if plain.is_none() {
+                    plain = telemetry
+                        .peers
+                        .get("no-fec")
+                        .filter(|peer| peer.jitter.concealed >= 1)
+                        .cloned();
+                }
+                if let (Some(recovered), Some(plain)) = (&recovered, &plain) {
+                    break (recovered.clone(), plain.clone());
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("actual authenticated Opus N+1 payload recovers one missing frame");
-        let telemetry = voice.telemetry();
-        let recovered = &telemetry.peers["fec"];
+        .expect("both authenticated peers reach their independent FEC and PLC outcomes");
         assert_eq!(recovered.fec_recovered, 1);
         assert_eq!(recovered.jitter.concealed, 0);
-        let plain = &telemetry.peers["no-fec"];
         assert_eq!(plain.fec_recovered, 0);
         assert!(
             plain.jitter.concealed >= 1,
