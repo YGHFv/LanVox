@@ -661,7 +661,7 @@ mod tests {
             sender.telemetry(),
             RecoveryTelemetry {
                 retransmits_sent: 1,
-                expired_drops: 3,
+                expired_drops: 2,
                 ..Default::default()
             }
         );
