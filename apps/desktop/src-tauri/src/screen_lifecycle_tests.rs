@@ -271,7 +271,11 @@ async fn saturated_forward_queue_skips_before_capture_and_resumes_with_a_keyfram
         publication: None,
         worker: tokio::spawn(std::future::pending()),
     };
-    let (mut session, _) = ScreenShareSession::start(pipeline, Some(forwarder)).unwrap();
+    let packetizer = ScreenShareManager::default()
+        .forwarding_packetizer()
+        .unwrap();
+    let (mut session, _) =
+        ScreenShareSession::start(pipeline, Some(forwarder), packetizer).unwrap();
     observe(|| session.telemetry().dropped_frames >= 2).await;
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     receiver.recv().await.unwrap();
@@ -284,6 +288,64 @@ async fn saturated_forward_queue_skips_before_capture_and_resumes_with_a_keyfram
     assert!(resumed.keyframe);
     assert!(!resumed.packets.is_empty());
     session.stop();
+}
+
+#[tokio::test]
+async fn screen_share_restart_keeps_the_forwarding_packet_sequence() {
+    let mut manager = ScreenShareManager::default();
+    let mut next_sequence = 0_u16;
+    let mut recovery = lanvox_transport::MediaRecoveryChannel::default();
+    let sent_at = Instant::now();
+    for generation in 0..2 {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(VIDEO_FORWARD_QUEUE_CAPACITY);
+        let forwarder = VideoPacketForwarder {
+            sender,
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            publication: None,
+            worker: tokio::spawn(std::future::pending()),
+        };
+        manager
+            .start_with_capturer(
+                &descriptor(),
+                Box::new(SyntheticCapturer::new(161, 91).unwrap()),
+                VideoEncoderConfig {
+                    width: 161,
+                    height: 91,
+                    target_fps: 30,
+                    ..Default::default()
+                },
+                Some(forwarder),
+            )
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.keyframe);
+        manager.stop();
+        // Join first, then drain every frame allocated by this worker, including
+        // one that could have been queued while the test was being scheduled.
+        let mut frames = vec![first];
+        while let Ok(frame) = receiver.try_recv() {
+            frames.push(frame);
+        }
+        for frame in frames {
+            for packet in frame.packets {
+                assert_eq!(packet.header.packet_seq, next_sequence);
+                next_sequence = next_sequence.wrapping_add(1);
+                let now = sent_at + Duration::from_millis(generation * 10);
+                recovery.record_sent(packet.header, packet.payload.clone().into(), now);
+                let repair = recovery.select_retransmissions(
+                    &[(packet.header.stream_id, packet.header.packet_seq)],
+                    now,
+                );
+                assert_eq!(repair.len(), 1);
+                assert_eq!(repair[0].header.frame_id, packet.header.frame_id);
+                assert_eq!(repair[0].payload.as_ref(), packet.payload.as_slice());
+            }
+        }
+    }
+    assert!(next_sequence >= 2);
 }
 
 fn descriptor() -> CaptureSourceDescriptor {

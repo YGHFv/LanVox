@@ -1127,6 +1127,7 @@ impl ScreenShareSession {
     fn start(
         pipeline: ScreenSharePipeline,
         forwarder: Option<VideoPacketForwarder>,
+        packetizer: Arc<Mutex<VideoPacketizer>>,
     ) -> Result<(Self, VideoTelemetry), String> {
         let initial_telemetry = pipeline.telemetry();
         let publication = forwarder
@@ -1138,11 +1139,6 @@ impl ScreenShareSession {
                 Arc::clone(&forwarder.keyframe_requested),
             )
         });
-        let mut packetizer = VideoPacketizer::with_max_payload_bytes(
-            lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
-            QUIC_VIDEO_MAX_PAYLOAD_BYTES,
-        )
-        .map_err(|e| e.to_string())?;
         let mut session = Self {
             shared: Arc::new(Mutex::new(ScreenShareWorkerState {
                 pipeline,
@@ -1216,6 +1212,9 @@ impl ScreenShareSession {
                                             });
                                         if let Some((sender, _)) = &outbound {
                                             // No runtime calls or transport waits on this OS thread.
+                                            let mut packetizer = packetizer
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
                                             queue_video_frame(
                                                 &mut shared.pipeline,
                                                 packets,
@@ -1324,6 +1323,9 @@ struct ScreenShareManager {
     descriptor_source: Option<CaptureSourceDescriptor>,
     descriptor_process: Option<lanvox_audio::LoopbackSelection>,
     session: Option<ScreenShareSession>,
+    // QUIC recovery history is peer-scoped and outlives a capture session.
+    // Keep the corresponding outbound sequence space across share restarts.
+    forwarding_packetizer: Option<Arc<Mutex<VideoPacketizer>>>,
     frame_timeline: FrameTimeline,
     owner: Option<lanvox_video::WgcCaptureOwner>,
     android_operation: Option<String>,
@@ -1333,6 +1335,21 @@ struct ScreenShareManager {
 }
 
 impl ScreenShareManager {
+    fn forwarding_packetizer(&mut self) -> Result<Arc<Mutex<VideoPacketizer>>, String> {
+        if let Some(packetizer) = &self.forwarding_packetizer {
+            return Ok(Arc::clone(packetizer));
+        }
+        let packetizer = Arc::new(Mutex::new(
+            VideoPacketizer::with_max_payload_bytes(
+                lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+                QUIC_VIDEO_MAX_PAYLOAD_BYTES,
+            )
+            .map_err(|e| e.to_string())?,
+        ));
+        self.forwarding_packetizer = Some(Arc::clone(&packetizer));
+        Ok(packetizer)
+    }
+
     /// Shared production/test injection point; always joins the previous worker.
     fn start_with_capturer(
         &mut self,
@@ -1414,8 +1431,9 @@ impl ScreenShareManager {
         if let Some(gate) = &self.gate {
             pipeline.set_capture_gate(gate.clone(), true);
         }
+        let packetizer = self.forwarding_packetizer()?;
         pipeline.start();
-        let (session, telemetry) = ScreenShareSession::start(pipeline, forwarder)?;
+        let (session, telemetry) = ScreenShareSession::start(pipeline, forwarder, packetizer)?;
         self.session = Some(session);
         self.descriptor_source = Some(descriptor.clone());
         Ok(telemetry)

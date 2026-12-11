@@ -4,11 +4,11 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：6630e24 基线审核通过；有界视频 NACK 候选待验证
+## 当前状态（2026-12-11）：0cb1724 NACK CI/包审计通过；重启序号连续修复待验证
 
-精确 `6630e24ac0b2c75fb14f1243c113c172e7aeda1b` 的 [CI 48668114118](https://github.com/YGHFv/LanVox/actions/runs/48668114118) 四 job 全部成功。Linux 根测试、严格 lint、legacy、Tauri、十次独立 vault、C2/C3/C4、C5 诊断和 C8d1 生命周期门槛均实际执行通过。该 SHA 的 Debian 包已只读检查：`lan-vox` `0.1.3` `amd64`，x86_64 ELF、desktop、32/128/256 图标和依赖均符合，SHA256 为 **`27fa65e636bc8d544711d839f5930f1847b24791240a507685c8efe0b67bfc5c`**；证据位于 `.packaging/validation/6630e24/` 与 `.packaging/archives/20261211-stage24-linux-6630e24/`，未安装或启动。
+精确 `0cb172445850098ab0efebea85b5ec29cbfcfce4` 的 [CI 48689404195](https://github.com/YGHFv/LanVox/actions/runs/48689404195) 四 job 全部成功。Linux 根测试/严格 lint、Tauri、十次独立 vault、C2/C3/C4、联合 GTK/portal 六条用例、C5 和 C8d1 诊断均执行通过。该 SHA 的 Debian 包只读审计通过，SHA256 为 `a6ebe2c306ac6e06d59d323e8df170a637f7bc21609deb96cdfce5b75585872b`；完整收据、四 job 日志、包清单和检查输出保存在 `.packaging/validation/0cb1724/`，未安装或启动。
 
-本轮后续源码切片候选在现有认证 QUIC 媒体链路接入了有界视频 NACK：反馈仅允许视频流 `2`，最多 64 项且 payload 不超过 1024 字节；CBOR 解码不信任声明长度，拒绝空批次、错误流、超限和尾随字节。恢复任务每 20ms 预览待发送请求，仅在反馈成功入队后提交 retry 状态；接收端只消费合法、完整单分片反馈并通过原有优先级队列选择重传，旧端未知 Feedback 继续安全忽略。该候选不引入 GCC/BWE、动态码率、PLI、PipeWire、Wayland 或设备验收；`4648d66` 的 Linux/Windows 格式门槛失败，后续 Linux 原生门槛与 Debian 包均未执行，须由下一精确 SHA 独立验证，不继承 `6630e24` 的 CI 或包结果。
+有界视频 NACK 反馈闭环已获此 SHA 的 CI 证据：视频流 `2`、最多 64 项/1024 字节、完整单分片反馈、有界解码和入队成功后才提交 retry。后续审查确认同一 QUIC 连接上快速重启共享会重置 packet sequence，影响旧恢复缓存及接收跟踪；当前修复让持久 `ScreenShareManager` 保留转发 packetizer，并以两次 synthetic worker 启停检查连续序号及恢复 payload。修复已通过本机定向测试、Tauri 全量 119 passed/6 ignored、严格 all-target Clippy、两工作区格式、diff 检查和独立复审；新 SHA CI 尚待完成；范围仅为同一 manager 的重启连续性，不提供跨 manager、u16 环绕或线协议流代绑定保证。Linux 系统发送、PipeWire/Wayland、D01–D12 真机验收及长期性能目标仍未完成。
 
 ## 当前状态（2026-12-11）：f3736b8 的 C8d1 收据契约已定位，修复待新 SHA 验证
 
@@ -84,7 +84,7 @@ GTK fixture 最小修复已落盘，下一修复精确 SHA 的编译、lint、�
 | DeepFilterNet3 | 现有历史枚举对应轻量扩展器；上游源码/模型/许可已有本地审计 | 没有真实模型推理，不得用枚举名称或模型文件代替功能 |
 | 视频质量控制 | 有界视频 NACK 反馈闭环、发送队列/QUIC压力接入编码目标、保守恢复；本机采集/音频时钟观测 | PLI、真正BWE/GCC、统一播放时钟、自适应视频冗余和弱网量化验收未完成 |
 | 多人拓扑 | 实际发送策略为Mesh；规划器可给SuperNode/SFU建议 | SuperNode媒体转发、codec SFU、simulcast、自动切流未接通；packet relay不等于SFU |
-| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `9f124a7` 四job与精确deb审核通过，C7a/父窗口接口已获Linux证据；C7c已集成待新SHA编译和六条联合原生矩阵；Wayland导出和PipeWire采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
+| 其他平台 | Linux桌面CI/`.deb`基线、Secret Service后端、raw像素入口和portal请求协议层已实现 | `0cb1724` 四 job 与精确 deb 审核通过，C7a/C7c 联合原生矩阵及 C8 描述符/权限/生命周期前置门槛通过；Wayland 导出和 PipeWire 采集/发送待完成；macOS无完整CI/ScreenCaptureKit/Keychain，iOS尚无完整客户端 |
 
 阶段23本机门槛：根workspace **602通过/6忽略**，Tauri **118通过/6忽略**，前端生产构建与Playwright **170通过**，Kotlin投影policy **15通过**，native包验证 **15类通过**，SDK36 Kotlin和最终ARM64实际链接通过。legacy、voice-only、game-only及全特性音频门槛独立通过；计数不重复累加。精确SHA的CI结果单独记录，不用历史SHA结果补齐新提交。
 

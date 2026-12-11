@@ -4,11 +4,11 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：6630e24 基线审核通过；有界视频 NACK 候选待验证
+## 当前状态（2026-12-11）：0cb1724 NACK CI/包审计通过；重启序号连续修复待验证
 
-精确 `6630e24ac0b2c75fb14f1243c113c172e7aeda1b` 的 [CI 48668114118](https://github.com/YGHFv/LanVox/actions/runs/48668114118) 四 job 全部成功。Linux vault10、C2/C3/C4、C5、C8d1 和 Debian 打包均实际执行通过；`lan-vox` `0.1.3` amd64 包只读审计通过，x86_64 ELF、desktop/icon、依赖和 `SHA256SUMS` 均匹配，包 SHA256 为 `27fa65e636bc8d544711d839f5930f1847b24791240a507685c8efe0b67bfc5c`。证据保存在 `.packaging/validation/6630e24/` 与 `.packaging/archives/20261211-stage24-linux-6630e24/`，没有安装或启动包。
+精确 `0cb172445850098ab0efebea85b5ec29cbfcfce4` 的 [CI 48689404195](https://github.com/YGHFv/LanVox/actions/runs/48689404195) 四 job 全部成功。Linux 根测试/严格 lint、Tauri、vault 十次独立资格、C2/C3/C4、联合 GTK/portal、C5 与 C8d1 诊断均实际执行通过；精确 `LanVox_0.1.3_amd64.deb` 只读审计通过，SHA256 为 `a6ebe2c306ac6e06d59d323e8df170a637f7bc21609deb96cdfce5b75585872b`。包未安装或启动，完整证据位于 `.packaging/validation/0cb1724/`。
 
-后续网络反馈最小切片候选在 `lanvox-transport` 增加视频流 `2` 专用、最多 64 项/1024 字节的 NACK CBOR 编解码，使用有界 visitor 拒绝空批次、错误流、超限、尾随字节和攻击者声明长度；`QuicPeerSession` 通过现有 ControlFeedback 优先级队列发送反馈和选择重传。`VoiceSession` 接收循环仅消费合法 Feedback，恢复 worker 每 20ms 预览待发送 NACK，并仅在反馈成功入队后提交 retry 状态，确保在 150ms 历史期限内发送。该候选尚未取得下一精确 SHA 的完整 CI/Linux 原生门槛结果；不继承 `6630e24` 的 CI 或 Debian 包结果，也不将此切片写成 GCC/BWE、动态码率、PipeWire/Wayland 或设备验收完成。
+有界 NACK 切片已在此精确 SHA 通过四平台 CI 与 Linux 原生门槛：只允许视频流 `2`，最多 64 项/1024 字节；有界 CBOR visitor 拒绝空批次、错误流、超限、尾随字节和攻击者声明长度；`QuicPeerSession` 经现有反馈优先级队列接收反馈、选择重传，发送端仅在反馈成功入队后提交 retry 状态。后续生命周期复核发现快速停止/重启会在同一 QUIC peer history 中复用 packet sequence；当前工作树将转发 packetizer 移至持久 `ScreenShareManager` 并新增重启序号回归，本机定向测试、Tauri 全量 119 passed/6 ignored、严格 all-target Clippy、两工作区格式与 diff 检查通过，独立复审通过；新 SHA CI 尚待取得。不得把 `0cb1724` 的证据继承给这项重启修复，也不将 NACK 写成 GCC/BWE、动态码率、PipeWire/Wayland 或设备验收完成。
 
 ## 当前状态（2026-12-11）：f3736b8 C8d1 收据校验失败，已定位最小修复
 
