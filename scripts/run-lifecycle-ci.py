@@ -16,6 +16,10 @@ import sys
 import time
 
 TEST = "linux_child_lifetime::tests::actual_child_lifecycle_matrix"
+ESCROW_TEST = "linux_child_escrow::tests::actual_child_escrow_matrix"
+ESCROW_CASES = ("admission-return", "exit", "spawn-failure", "concurrent-take",
+                "unpolled-stop", "runtime-unpolled", "runtime-pending", "owner-panic",
+                "observer-lost-before", "observer-lost-after", "ambiguous-wait", "global-capacity")
 IMPORT_TEST = "linux_child_import::tests::actual_child_import_matrix"
 IMPORT_CASES = ("exchange", "reject", "hold-unread", "hold-received")
 
@@ -174,6 +178,8 @@ def main():
                        "apps/desktop/src-tauri/src/lib.rs",
                        "apps/desktop/src-tauri/src/linux_child_lifetime.rs",
                        "apps/desktop/src-tauri/src/linux_child_lifetime_tests.rs",
+                       "apps/desktop/src-tauri/src/linux_child_escrow.rs",
+                       "apps/desktop/src-tauri/src/linux_child_escrow_tests.rs",
                        "apps/desktop/src-tauri/src/bin/lanvox-owner-lifecycle-fixture.rs",
                        "scripts/run-lifecycle-ci.py", "scripts/run-parent-death.py"]
             if args.fd_import:
@@ -241,6 +247,18 @@ def main():
             if receipt.get("executable_sha256") != sha(fixture):
                 raise RuntimeError("parent-death executable identity mismatch")
             evidence["owner_lifecycle_passed"] = True
+            # A fresh test process isolates the real global custody permits and
+            # deliberately quarantined resources from the other matrices.
+            run([str(test), ESCROW_TEST, "--exact", "--ignored", "--test-threads=1", "--nocapture"],
+                output / "escrow-matrix.log", 90, commands, env)
+            text = (output / "escrow-matrix.log").read_text(encoding="utf-8")
+            if len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", text, re.M)) != 1:
+                raise RuntimeError("exact escrow matrix evidence missing")
+            cases = re.findall(r"^escrow-case-complete:([a-z-]+)$", text, re.M)
+            if tuple(cases) != ESCROW_CASES:
+                raise RuntimeError("ordered escrow case evidence missing")
+            evidence["escrow_cases"] = list(cases)
+            evidence["escrow_matrix_passed"] = True
             if args.fd_import:
                 env["LANVOX_FD_IMPORT_FIXTURE_BIN"] = str(import_fixture)
                 run([str(test), IMPORT_TEST, "--exact", "--ignored", "--test-threads=1", "--nocapture"],

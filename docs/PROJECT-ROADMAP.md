@@ -4,7 +4,15 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：152900b 重启序号修复验证通过；C8d2a 待新 SHA 资格
+## 当前状态（2026-12-11）：deab787 FD 导入资格通过；C8d2b 待新 SHA 验证
+
+精确 `deab78773e057b8e2da9cdb5789582505b9a33c6` 的 [CI 48705814520](https://github.com/YGHFv/LanVox/actions/runs/48705814520) 四 job 全部成功。Linux Tauri 174 passed / 6 ignored，vault 十次、C2/C3/C4、联合六案例和 C5 均通过。C8d2a 实际四案例有序标记、两组 parent-death 的真实 wait/reap/EOF、runner 和可执行文件身份均独立复核，13 个源码哈希与精确 Git blob 匹配。Debian 只读检查通过，SHA256 `0f85279bf10e1f625d857b80daca0d834b444246f3f0dc7178f4388ef58550fb`；未安装或启动。证据本地保存在 `.packaging/validation/deab787/`。
+
+当前新增 [C8d2b 有界资源托管](LINUX-CHILD-ESCROW.md)，仅在诊断特性下复用实际子进程 Owner。固定内部回调允许一次性交接，真实全局 32 槽限制跨资源类型保留；实际等待失证报告 Unconfirmed。12 案例矩阵包含并发交接、未 poll 取消、真实 runtime 销毁及容量耗尽，Linux 编译和执行待新提交 CI。交接不证明异步清理完成，没有 portal/native 产品接入。
+
+Linux 系统屏幕发送继续禁用。下一步仍须实际 portal 资源转移和 retained async cleanup，再完成 native 初始化、SPA raw buffer、有界帧 IPC、manager/UI；Wayland、D01–D12 与长期性能目标未完成。
+
+## 历史状态（2026-12-11）：152900b 重启序号修复验证通过；C8d2a 待新 SHA 资格
 
 精确 `152900b2197c95f39483138cbd37c608f240723d` 的 [CI 48697354656](https://github.com/YGHFv/LanVox/actions/runs/48697354656) 四 job 全部成功。Linux Tauri 为 174 passed / 6 ignored；vault 十次独立验证、C2/C3/C4、联合 GTK/portal 六用例与自有进程回收、C5 四诊断案例、C8d1 均实际通过。精确 Debian 包只读审计通过，SHA256 `e0b5414d5fa7dc903350d9d1dca39f23aac260d1087183583c60e81c32e64176`，未安装或启动。完整证据位于 `.packaging/validation/152900b/`；932 MB gate artifact 仅记录清单，C8d1 结论来自实际步骤和 stdout，未独立复核其中隐藏 JSON。
 

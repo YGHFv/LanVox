@@ -1,6 +1,6 @@
 # Linux fresh-exec 单 FD 资格（C8d2a）
 
-本切片是 native-free、显式 opt-in 诊断，当前已集成但尚待新精确 SHA 的 Linux 编译与运行。默认产品构建不包含诊断程序；Linux 系统屏幕发送继续禁用，production_approved 保持 false。当前已闭合基线与历史记录见 [路线图](PROJECT-ROADMAP.md)。
+本切片是 native-free、显式 opt-in 诊断。精确 deab787 的 CI 48705814520 已通过 Linux 编译、严格 lint、四案例矩阵和两组 parent-death 收据核验，四平台 job 与 Debian 只读审计全部完成。默认产品构建不包含诊断程序；Linux 系统屏幕发送继续禁用，production_approved 保持 false。当前已闭合基线与历史记录见 [路线图](PROJECT-ROADMAP.md)，后续托管原语见 [C8d2b](LINUX-CHILD-ESCROW.md)。
 
 `fd-import-fixture` 特性包含 `owner-lifecycle-fixture`，显式注册 `lanvox-fd-import-fixture`。它复用实际 C8a parser 和 C8d1 creator-thread/wait owner，不复制解析器或生命周期状态机，不增加依赖。工厂接收端消费为 Stdio，fresh executable 唯一接管 fd0；检查 connected AF_UNIX/SEQPACKET、非阻塞和 PASSCRED 关闭后恢复 CLOEXEC。形状检查不构成 launcher 授权，只适用于受信私有 launcher；PID、operation 和 epoch 仅用于关联。
 
