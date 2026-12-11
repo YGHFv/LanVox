@@ -12,7 +12,7 @@
 
 Windows 安装包、Android 签名 APK/AAB 与 Docker 镜像发布流程见：[docs/RELEASING.md](docs/RELEASING.md)。Android 包名为 `com.ygvlive.lanvox`。
 
-Linux Ubuntu 22.04 x64 的独立构建与 `.deb` 检查流程见：[docs/LINUX.md](docs/LINUX.md)。`3a069c9` 已通过一次真实 runner 和打包门槛；后续十次独立 Secret Service 资格验证在首次写入校验失败，固定 schema 修复待新 SHA 原生验证。[portal 请求协议层](docs/LINUX-PORTAL-REQUEST.md) 已通过 Linux 编译、普通测试及严格 lint，私有总线生命周期门槛仍待执行；PipeWire 采集与系统屏幕发送尚未接入。
+Linux Ubuntu 22.04 x64 的构建、原生资格及 `.deb` 检查见 [docs/LINUX.md](docs/LINUX.md)。历史 `bda7838` 已完成四平台、十次独立 Secret Service、私有总线/GTK/Session/source 控制门槛和精确包审计；后续 `88fbf89` 的 Windows、Android、Docker 成功，Linux raw-stream 资格失败，没有该 SHA 新包。首次 source buffer 的本地 `MemPtr` 类型被过窄白名单拒绝，源码修正待后继精确 CI。Linux 系统屏幕发送继续禁用；PipeWire 帧与原 Ingress 集成、Wayland 和真实设备验收尚未完成。
 
 当前实现与验证边界见：[docs/IMPLEMENTATION-PLAN.md](docs/IMPLEMENTATION-PLAN.md)。目前可用主路径是 EasyTier 用户态组网与双向 QUIC 媒体。阶段 16 已接通 Windows 严格窗口 WGC → CPU 读回 → RGBA → OpenH264 软件编码；窗口不可用或关闭时停止，不回退桌面裁剪。显示器保留 DXGI/GDI，独立观看窗口使用 GDI CPU 显示，其他观看界面使用 JPEG IPC/Canvas。阶段 16 源码、自动门槛、归档推送及对应 CI 已完成，真实 WGC 窗口和设备矩阵仍待验收，详见 [docs/WINDOW-CAPTURE.md](docs/WINDOW-CAPTURE.md)。阶段 23 已实现 Android MediaProjection → ImageReader RGBA → JNI → 同一软件 H.264/QUIC 路径及手机共享界面，当前集中门槛与归档由实施台账记录，系统授权及真机双端仍待验收，详见 [docs/ANDROID-PROJECTION.md](docs/ANDROID-PROJECTION.md)。这些 CPU 路径均不是硬件媒体或零拷贝。
 

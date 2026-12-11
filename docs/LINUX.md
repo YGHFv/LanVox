@@ -1,5 +1,15 @@
 # Linux 桌面构建与原生集成
 
+## 最新验证（2026-12-11）：88fbf89 三平台成功；raw 本地 buffer 类型修正待新 CI
+
+精确 `88fbf89f6d480353b768d45b0a6c6ffaafe8882f` 的 [CI 48769150684](https://github.com/YGHFv/LanVox/actions/runs/48769150684) 已全部结束：Windows、Android、Docker 成功，Linux 在 opt-in 生命周期诊断的 raw-stream 场景失败。Windows 工作区和 legacy 实际通过；此前单个 QUIC 测试等待实际整帧准入的窄修正已取得本轮回归结果。Linux raw 之前的全部旧门槛、vault 十次、source 八项、LVSC/LVSB及43份精确源码身份均独立核验通过。Debian 构建与上传跳过，没有该 SHA 新包。
+
+首次 source buffer 的实际诊断为：format=1、error/stopping/teardown=0，单 plane、data/chunk 均存在，type=1、flags=3、maxsize=3072、filled=0。固定 PipeWire 0.3.48 上游头文件定义 type1 为 `SPA_DATA_MemPtr`；其本地映射路径允许这种指针表示。现有 source 只接受 `MemFd`，该字段触发拒绝。新源码仅把这个白名单改为 `MemFd` 或 `MemPtr`，仍要求已提供的非空 plane、可写及已知 flags、原尺寸上限，并保留格式、计数、唯一 queue epilogue、首次诊断与所有权/期限。input 的损坏 chunk、stride0/size0 拒绝检查不变。没有把跨进程日志先后当作已证明的因果顺序。
+
+该修正尚待后继精确 SHA 的 Linux C 编译和真实 raw 场景验证。旧 source 错误退出74不是正常 wait0；本轮没有两个完整图案、两个正常进程 wait、held Close 或完整原 Session 清理的通过证据。没有本地 Linux 编译或运行结果，不能从静态修正推断下一轮已通过。此前 `3a2389a` 的 Linux raw 与 Windows legacy 失败作为历史保留，不回填成功。
+
+C8g 的原 ticket/credit/frame IPC、原 capturer 完整 RGBA测试和独立 runner 已组成 ignored 的19文件源码候选，48项身份路径完整，完成静态审查、补丁应用和纯 validator 检查；尚未注册到受跟踪源码、Linux 编译或实际执行，不属于本提交交付功能。Linux 系统屏幕发送继续禁用。raw 正常与负向矩阵、原 Ingress 资格、manager/UI、Wayland、D01–D12设备、长期性能及其他客户端路线图仍未完成。下文历次“当前”段均保留为历史证据。
+
 ## 当前进展（2026-12-11）：bda7838 四平台/source 八项/精确包闭合；C8f2 待新 SHA
 
 精确 `bda783841311c7ffc5241560da3633e7cd8469e4` 的 [CI 48748483781](https://github.com/YGHFv/LanVox/actions/runs/48748483781) 四 job 全部成功，无失败或跳过步骤。全部旧门槛、vault 十次、pure control1、native-init 两场景及35项源码哈希均独立核验；source 八项实际有序场景取得精确收据、wait0/74、EOF、运行目录清理和稳定库身份。source stop计数全0，只资格启动/控制，不是帧交付。

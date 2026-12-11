@@ -408,7 +408,10 @@ static void source_process(void *data)
         valid = false;
     else
         d = &buffer->datas[0];
-    if (valid && (!d->data || !d->chunk || d->type != SPA_DATA_MemFd ||
+    /* The local buffer may expose mapped shared memory as MemPtr. Both
+     * representations still require the original writable bounded plane. */
+    if (valid && (!d->data || !d->chunk ||
+                  (d->type != SPA_DATA_MemFd && d->type != SPA_DATA_MemPtr) ||
                   !(d->flags & SPA_DATA_FLAG_WRITABLE) ||
                   (d->flags & ~(SPA_DATA_FLAG_READABLE | SPA_DATA_FLAG_WRITABLE)) ||
                   d->maxsize < FRAME_BYTES || d->maxsize > FRAME_BYTES * 4u ||
