@@ -876,7 +876,7 @@ impl Owner {
             Ok(started) => started,
             Err(bundle) => {
                 let reason = self.shared.end(EndReason::SupervisorFailed);
-                let cleanup = bundle.cleanup(reason).await;
+                let cleanup = (*bundle).cleanup(reason).await;
                 return ChildCleanup {
                     startup: Startup::AdmissionFailed,
                     child: None,

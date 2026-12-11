@@ -16,8 +16,7 @@ mod production_driver;
 #[cfg(all(test, feature = "fd-import-fixture"))]
 pub(crate) use production_driver::{
     prepare_window as prepare_production_window, CloseOriginal, DriverAccess, FormatSnapshot,
-    Negotiated, ParentError, PreparationError, PreparedProduction, ProductionFrameBinding,
-    ProductionLaunch, ProductionOperation, Reservation,
+    Negotiated, ParentError, ProductionFrameBinding, ProductionLaunch, Reservation,
 };
 
 #[cfg(all(test, feature = "fd-import-fixture"))]

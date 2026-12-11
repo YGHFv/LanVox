@@ -23,14 +23,18 @@ impl PortalLiveInstall {
         mut value: PortalChildBundle,
         authority: CaptureAuthority,
         access: &DriverAccess,
-    ) -> Result<(Self, PortalLiveObservation), StartFailure<PortalChildBundle>> {
+    ) -> Result<(Self, PortalLiveObservation), StartFailure<Box<PortalChildBundle>>> {
         if !authority.is_current() || value.production_binding_for_driver(access).is_err() {
             authority.invalidate();
-            return Err(StartFailure { value });
+            return Err(StartFailure {
+                value: Box::new(value),
+            });
         }
         let Some(permit) = Permit::acquire() else {
             authority.invalidate();
-            return Err(StartFailure { value });
+            return Err(StartFailure {
+                value: Box::new(value),
+            });
         };
         let slot = Arc::new(Slot {
             authority,

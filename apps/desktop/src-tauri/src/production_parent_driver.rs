@@ -5,9 +5,7 @@ mod production_transport;
 #[cfg(test)]
 #[path = "production_qualification_probe.rs"]
 pub(crate) mod qualification;
-pub(crate) use operation::{
-    prepare_window, PreparationError, PreparedProduction, ProductionLaunch, ProductionOperation,
-};
+pub(crate) use operation::{prepare_window, ProductionLaunch};
 // Owner-private trusted control parser, registered only in the qualification path.
 #[path = "production_parent_binding.rs"]
 mod binding;
@@ -82,14 +80,16 @@ impl ProductionDriver {
         access: DriverAccess,
         identity: Identity,
         source_node: u32,
-    ) -> Result<(Self, CleanupObserver<PortalChildBundle>), PortalChildBundle> {
+    ) -> Result<(Self, CleanupObserver<PortalChildBundle>), Box<PortalChildBundle>> {
         let (install, shell) = PortalLiveInstall::prepare(bundle, authority.clone(), &access)
             .map_err(|failure| failure.value)?;
         let finalize: FixedPortalFinalizer = PortalLiveInstall::finish;
         let (actual_owner, publisher) =
             match Owner::start_live(command, authority, install, finalize) {
                 Ok(started) => started,
-                Err(failure) => return Err(PortalLiveInstall::recover_failed_install(failure)),
+                Err(failure) => {
+                    return Err(Box::new(PortalLiveInstall::recover_failed_install(failure)))
+                }
             };
         let custody = shell.attach(actual_owner.observe());
         let now = Instant::now();

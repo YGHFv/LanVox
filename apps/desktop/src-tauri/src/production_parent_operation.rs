@@ -188,23 +188,23 @@ impl ProductionLaunch {
             super::ProductionDriver,
             crate::linux_child_escrow::CleanupObserver<child::PortalChildBundle>,
         ),
-        child::PortalChildBundle,
+        Box<child::PortalChildBundle>,
     > {
         let source = match bundle.production_source_node() {
             Ok(source) => source,
-            Err(_) => return Err(bundle),
+            Err(_) => return Err(Box::new(bundle)),
         };
         let authority = bundle.production_original_authority();
         let (command, binding, access, identity) = match self.into_original(source, receiver) {
             Ok(parts) => parts,
             Err(_) => {
                 authority.invalidate();
-                return Err(bundle);
+                return Err(Box::new(bundle));
             }
         };
         if bundle.install_production_binding(binding, &access).is_err() {
             authority.invalidate();
-            return Err(bundle);
+            return Err(Box::new(bundle));
         }
         super::ProductionDriver::start_actual(command, bundle, authority, access, identity, source)
     }
