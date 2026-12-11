@@ -163,6 +163,26 @@ pub(crate) async fn receive(channel: &OwnedFd, deadline: Instant) -> io::Result<
     }
 }
 
+/// Terminal factory half-close only after native owners and original cleanup.
+/// Any extra record is failure; EOF is an additional transport assertion and
+/// never substitutes for either actual process wait or the Session receipt.
+pub(crate) async fn terminal_eof(channel: &OwnedFd) -> io::Result<()> {
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        if Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match try_receive::<64>(channel) {
+            Ok(None) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Ok(Some(_)) => return Err(invalid()),
+            Err(e) => return Err(e),
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,25 +297,5 @@ mod tests {
             try_receive::<64>(&receiver).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
-    }
-}
-
-/// Terminal factory half-close only after native owners and original cleanup.
-/// Any extra record is failure; EOF is an additional transport assertion and
-/// never substitutes for either actual process wait or the Session receipt.
-pub(crate) async fn terminal_eof(channel: &OwnedFd) -> io::Result<()> {
-    let end = Instant::now() + Duration::from_secs(2);
-    loop {
-        if Instant::now() >= end {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        match try_receive::<64>(channel) {
-            Ok(None) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Ok(Some(_)) => return Err(invalid()),
-            Err(e) => return Err(e),
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
