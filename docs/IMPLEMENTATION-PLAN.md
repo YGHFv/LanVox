@@ -4,11 +4,11 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：6630e24 CI 与精确 Debian 审核通过，接入有界视频 NACK
+## 当前状态（2026-12-11）：6630e24 基线审核通过；有界视频 NACK 候选待验证
 
 精确 `6630e24ac0b2c75fb14f1243c113c172e7aeda1b` 的 [CI 48668114118](https://github.com/YGHFv/LanVox/actions/runs/48668114118) 四 job 全部成功。Linux vault10、C2/C3/C4、C5、C8d1 和 Debian 打包均实际执行通过；`lan-vox` `0.1.3` amd64 包只读审计通过，x86_64 ELF、desktop/icon、依赖和 `SHA256SUMS` 均匹配，包 SHA256 为 `27fa65e636bc8d544711d839f5930f1847b24791240a507685c8efe0b67bfc5c`。证据保存在 `.packaging/validation/6630e24/` 与 `.packaging/archives/20261211-stage24-linux-6630e24/`，没有安装或启动包。
 
-后续网络反馈最小切片在 `lanvox-transport` 增加视频流 `2` 专用、最多 64 项/1024 字节的 NACK CBOR 编解码，使用有界 visitor 拒绝空批次、错误流、超限、尾随字节和攻击者声明长度；`QuicPeerSession` 通过现有 ControlFeedback 优先级队列发送反馈和选择重传。`VoiceSession` 接收循环仅消费合法 Feedback，恢复 worker 每 20ms 轮询 `nacks_due()`，确保在 150ms 历史期限内发送。旧端未知 Feedback 继续忽略，语音优先级和连接生命周期保持原边界。当前改动尚未取得下一精确 SHA 的 Linux CI 结果；不将此切片写成 GCC/BWE、动态码率、PipeWire/Wayland 或设备验收完成。
+后续网络反馈最小切片候选在 `lanvox-transport` 增加视频流 `2` 专用、最多 64 项/1024 字节的 NACK CBOR 编解码，使用有界 visitor 拒绝空批次、错误流、超限、尾随字节和攻击者声明长度；`QuicPeerSession` 通过现有 ControlFeedback 优先级队列发送反馈和选择重传。`VoiceSession` 接收循环仅消费合法 Feedback，恢复 worker 每 20ms 预览待发送 NACK，并仅在反馈成功入队后提交 retry 状态，确保在 150ms 历史期限内发送。该候选尚未取得下一精确 SHA 的完整 CI/Linux 原生门槛结果；不继承 `6630e24` 的 CI 或 Debian 包结果，也不将此切片写成 GCC/BWE、动态码率、PipeWire/Wayland 或设备验收完成。
 
 ## 当前状态（2026-12-11）：f3736b8 C8d1 收据校验失败，已定位最小修复
 

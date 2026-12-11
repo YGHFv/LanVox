@@ -4,11 +4,11 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：6630e24 网络反馈最小闭环已实现，四平台与 Debian 审核通过
+## 当前状态（2026-12-11）：6630e24 基线审核通过；有界视频 NACK 候选待验证
 
 精确 `6630e24ac0b2c75fb14f1243c113c172e7aeda1b` 的 [CI 48668114118](https://github.com/YGHFv/LanVox/actions/runs/48668114118) 四 job 全部成功。Linux 根测试、严格 lint、legacy、Tauri、十次独立 vault、C2/C3/C4、C5 诊断和 C8d1 生命周期门槛均实际执行通过。该 SHA 的 Debian 包已只读检查：`lan-vox` `0.1.3` `amd64`，x86_64 ELF、desktop、32/128/256 图标和依赖均符合，SHA256 为 **`27fa65e636bc8d544711d839f5930f1847b24791240a507685c8efe0b67bfc5c`**；证据位于 `.packaging/validation/6630e24/` 与 `.packaging/archives/20261211-stage24-linux-6630e24/`，未安装或启动。
 
-本轮后续源码切片在现有认证 QUIC 媒体链路接入了有界视频 NACK：反馈仅允许视频流 `2`，最多 64 项且 payload 不超过 1024 字节；CBOR 解码不信任声明长度，拒绝空批次、错误流、超限和尾随字节。恢复任务每 20ms 轮询，在 150ms retransmit history 到期前发送反馈；接收端只消费合法反馈并通过原有优先级队列选择重传，旧端未知 Feedback 继续安全忽略。该切片不引入 GCC/BWE、动态码率、PLI、PipeWire、Wayland 或设备验收；待本地格式/目标测试与下一精确 SHA 的 Linux 原生门槛独立验证。
+本轮后续源码切片候选在现有认证 QUIC 媒体链路接入了有界视频 NACK：反馈仅允许视频流 `2`，最多 64 项且 payload 不超过 1024 字节；CBOR 解码不信任声明长度，拒绝空批次、错误流、超限和尾随字节。恢复任务每 20ms 预览待发送请求，仅在反馈成功入队后提交 retry 状态；接收端只消费合法、完整单分片反馈并通过原有优先级队列选择重传，旧端未知 Feedback 继续安全忽略。该候选不引入 GCC/BWE、动态码率、PLI、PipeWire、Wayland 或设备验收；`4648d66` 的 Linux/Windows 格式门槛失败，后续 Linux 原生门槛与 Debian 包均未执行，须由下一精确 SHA 独立验证，不继承 `6630e24` 的 CI 或包结果。
 
 ## 当前状态（2026-12-11）：f3736b8 的 C8d1 收据契约已定位，修复待新 SHA 验证
 

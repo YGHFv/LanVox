@@ -17,9 +17,8 @@ use crate::socket::{DatagramIo, UDP_MTU};
 use crate::tls::{self, CertificateFingerprint, QuicIdentity};
 use crate::{
     decode_nack_feedback, encode_nack_feedback, MediaRecoveryChannel, MediaSendFence,
-    PrioritySendQueue,
-    QueuedMediaPacket, RecoveryTelemetry, VIDEO_STREAM_ID, MAX_NACK_FEEDBACK_PAYLOAD,
-    RETRANSMIT_HISTORY,
+    PrioritySendQueue, QueuedMediaPacket, RecoveryTelemetry, MAX_NACK_FEEDBACK_PAYLOAD,
+    RETRANSMIT_HISTORY, VIDEO_STREAM_ID,
 };
 
 const CONTROL_LIMIT: usize = 64 * 1024;
@@ -804,6 +803,20 @@ impl QuicPeerSession {
             .nacks_due(Instant::now(), self.connection.rtt())
     }
 
+    pub fn nacks_due_preview(&self) -> Vec<(u8, u16)> {
+        self.recovery
+            .lock()
+            .unwrap()
+            .nacks_due_preview(Instant::now(), self.connection.rtt())
+    }
+
+    pub fn commit_nacks(&self, nacks: &[(u8, u16)]) -> usize {
+        self.recovery
+            .lock()
+            .unwrap()
+            .commit_nacks(nacks, Instant::now())
+    }
+
     pub fn recovery_telemetry(&self) -> RecoveryTelemetry {
         self.recovery.lock().unwrap().telemetry()
     }
@@ -812,10 +825,9 @@ impl QuicPeerSession {
     /// priority class. The batch is deliberately a media datagram so it shares
     /// the same authenticated QUIC session and cannot block the voice stream.
     pub fn enqueue_nack_feedback(&self, nacks: &[(u8, u16)]) -> Result<(), TransportError> {
-        let payload = encode_nack_feedback(nacks)
-            .map_err(|error| {
-                TransportError::Protocol(format!("invalid NACK feedback: {error:?}"))
-            })?;
+        let payload = encode_nack_feedback(nacks).map_err(|error| {
+            TransportError::Protocol(format!("invalid NACK feedback: {error:?}"))
+        })?;
         let payload_len = u16::try_from(payload.len()).map_err(|_| {
             TransportError::Protocol("NACK feedback exceeds media payload length".into())
         })?;
@@ -905,12 +917,16 @@ fn validate_media(header: &MediaPacketHeader, payload: &[u8]) -> Result<(), Tran
             "invalid media version, payload length or fragment index".into(),
         ));
     }
-    if header.packet_type == MediaPacketType::Feedback
-        && (header.stream_id != VIDEO_STREAM_ID || payload.len() > MAX_NACK_FEEDBACK_PAYLOAD)
-    {
-        return Err(TransportError::Protocol(
-            "invalid video feedback stream or payload size".into(),
-        ));
+    if header.packet_type == MediaPacketType::Feedback {
+        if header.stream_id != VIDEO_STREAM_ID
+            || header.frag_index != 0
+            || header.frag_count != 1
+            || payload.len() > MAX_NACK_FEEDBACK_PAYLOAD
+        {
+            return Err(TransportError::Protocol(
+                "invalid video feedback stream, fragment or payload size".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1127,6 +1143,21 @@ mod tests {
             frag_count: 1,
             payload_len: 4,
         }
+    }
+
+    #[test]
+    fn feedback_requires_one_complete_unfragmented_datagram() {
+        let payload = b"nack";
+        let mut fragmented = header(MediaPacketType::Feedback, 1);
+        fragmented.frag_count = 2;
+        assert!(validate_media(&fragmented, payload).is_err());
+
+        let mut nonzero_index = header(MediaPacketType::Feedback, 1);
+        nonzero_index.frag_index = 1;
+        assert!(validate_media(&nonzero_index, payload).is_err());
+
+        let complete = header(MediaPacketType::Feedback, 1);
+        assert!(validate_media(&complete, payload).is_ok());
     }
 
     fn queued(kind: MediaPacketType, seq: u16, now: Instant) -> QueuedMediaPacket {

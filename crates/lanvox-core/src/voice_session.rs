@@ -19,8 +19,8 @@ use lanvox_proto::{
     media::MEDIA_PROTO_VERSION, MediaFlags, MediaPacketHeader, MediaPacketType, SignalingMessage,
 };
 use lanvox_transport::{
-    decode_nack_feedback, CertificateFingerprint, QuicIdentity, QuicMediaEndpoint,
-    QuicPeerSession, TransportError, VIDEO_STREAM_ID,
+    decode_nack_feedback, CertificateFingerprint, QuicIdentity, QuicMediaEndpoint, QuicPeerSession,
+    TransportError, VIDEO_STREAM_ID,
 };
 use lanvox_video::{
     CapturedFrame, RemotePeerVideoStats, RemoteVideoRegistry, VideoPacket, VideoReceiveFence,
@@ -630,13 +630,18 @@ impl VoiceSession {
                         if finished.load(Ordering::Acquire) {
                             continue;
                         }
-                        let nacks = peer.nacks_due();
+                        let nacks = peer.nacks_due_preview();
                         if !nacks.is_empty() {
-                            if let Err(error) = peer.enqueue_nack_feedback(&nacks) {
-                                tracing::debug!(
-                                    %error,
-                                    "video NACK feedback dropped at transport boundary"
-                                );
+                            match peer.enqueue_nack_feedback(&nacks) {
+                                Ok(()) => {
+                                    peer.commit_nacks(&nacks);
+                                }
+                                Err(error) => {
+                                    tracing::debug!(
+                                        %error,
+                                        "video NACK feedback dropped at transport boundary"
+                                    );
+                                }
                             }
                         }
                     }

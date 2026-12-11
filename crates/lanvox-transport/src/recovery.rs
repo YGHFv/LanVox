@@ -66,9 +66,7 @@ impl<'de> Deserialize<'de> for BoundedNacks {
                         return Err(de::Error::custom("too many NACK entries"));
                     }
                     if stream_id != VIDEO_STREAM_ID {
-                        return Err(de::Error::custom(
-                            "NACK entry is not for the video stream",
-                        ));
+                        return Err(de::Error::custom("NACK entry is not for the video stream"));
                     }
                     nacks.push((stream_id, packet_seq));
                 }
@@ -113,8 +111,8 @@ pub fn decode_nack_feedback(payload: &[u8]) -> Result<Vec<(u8, u16)>, NackFeedba
         return Err(NackFeedbackError::InvalidPayload);
     }
     let mut cursor = Cursor::new(payload);
-    let BoundedNacks(nacks) = ciborium::from_reader(&mut cursor)
-        .map_err(|_| NackFeedbackError::InvalidPayload)?;
+    let BoundedNacks(nacks) =
+        ciborium::from_reader(&mut cursor).map_err(|_| NackFeedbackError::InvalidPayload)?;
     if cursor.position() != payload.len() as u64 {
         return Err(NackFeedbackError::TrailingBytes);
     }
@@ -300,6 +298,13 @@ impl NackTracker {
     /// within the receiver's remaining recovery window.
     pub fn nacks_due(&mut self, now: Instant, rtt: Duration) -> Vec<(u8, u16)> {
         self.expire(now);
+        let due = self.nacks_due_preview(now, rtt);
+        self.commit_nacks(&due, now);
+        due
+    }
+
+    fn nacks_due_preview(&mut self, now: Instant, rtt: Duration) -> Vec<(u8, u16)> {
+        self.expire(now);
         let mut due = Vec::new();
         if rtt > Duration::from_millis(u64::from(self.max_rtt_ms)) {
             return due;
@@ -316,12 +321,34 @@ impl NackTracker {
                 {
                     continue;
                 }
-                missing.retries += 1;
-                missing.last_nack = Some(now);
                 due.push((id, seq));
             }
         }
         due
+    }
+
+    fn commit_nacks(&mut self, nacks: &[(u8, u16)], now: Instant) -> usize {
+        self.expire(now);
+        let mut committed = 0;
+        for &(stream_id, packet_seq) in nacks {
+            let Some(stream) = self.streams.get_mut(&stream_id) else {
+                continue;
+            };
+            let Some(missing) = stream.missing.get_mut(&packet_seq) else {
+                continue;
+            };
+            if missing.retries >= self.max_retries
+                || missing
+                    .last_nack
+                    .is_some_and(|last| now.saturating_duration_since(last) < RETRY_INTERVAL)
+            {
+                continue;
+            }
+            missing.retries += 1;
+            missing.last_nack = Some(now);
+            committed += 1;
+        }
+        committed
     }
 }
 
@@ -363,7 +390,7 @@ impl MediaRecoveryChannel {
     }
 
     fn is_video(header: &MediaPacketHeader) -> bool {
-        header.packet_type == MediaPacketType::Video && header.stream_id != VOICE_STREAM_ID
+        header.packet_type == MediaPacketType::Video && header.stream_id == VIDEO_STREAM_ID
     }
 
     /// Call only after the original packet is transmitted. Repeated sends of the
@@ -407,6 +434,19 @@ impl MediaRecoveryChannel {
         due
     }
 
+    /// Preview due requests without consuming retry budget. The caller must
+    /// invoke `commit_nacks` only after the feedback is admitted to transport.
+    pub fn nacks_due_preview(&mut self, now: Instant, rtt: Duration) -> Vec<(u8, u16)> {
+        self.nacks.nacks_due_preview(now, rtt)
+    }
+
+    /// Commit requests after successful feedback queue admission.
+    pub fn commit_nacks(&mut self, nacks: &[(u8, u16)], now: Instant) -> usize {
+        let committed = self.nacks.commit_nacks(nacks, now);
+        self.telemetry.nacks_sent += committed as u64;
+        committed
+    }
+
     /// Selectively retrieve unique video requests; unknown/expired entries are
     /// ignored safely. Selection doesn't count as sending or refresh history.
     pub fn select_retransmissions(
@@ -417,7 +457,7 @@ impl MediaRecoveryChannel {
         let mut seen = BTreeSet::new();
         let mut packets = Vec::new();
         for &(stream, seq) in nacks {
-            if stream == VOICE_STREAM_ID || !seen.insert((stream, seq)) {
+            if stream != VIDEO_STREAM_ID || !seen.insert((stream, seq)) {
                 continue;
             }
             if let Some(packet) = self.history.get(stream, seq, now) {
@@ -636,6 +676,23 @@ mod tests {
     }
 
     #[test]
+    fn preview_does_not_consume_retry_until_commit() {
+        let now = Instant::now();
+        let mut channel = MediaRecoveryChannel::default();
+        channel.observe(&video(VIDEO_STREAM_ID, 0), now);
+        channel.observe(&video(VIDEO_STREAM_ID, 2), now);
+        let due_at = now + REORDER_GRACE;
+        let due = channel.nacks_due_preview(due_at, Duration::ZERO);
+        assert_eq!(due, vec![(VIDEO_STREAM_ID, 1)]);
+        assert_eq!(channel.nacks_due_preview(due_at, Duration::ZERO), due);
+        assert_eq!(channel.commit_nacks(&due, due_at), 1);
+        assert!(channel
+            .nacks_due_preview(due_at + RETRY_INTERVAL / 2, Duration::ZERO)
+            .is_empty());
+        assert_eq!(channel.telemetry().nacks_sent, 1);
+    }
+
+    #[test]
     fn voice_reserved_stream_and_non_video_never_generate_nacks_or_retransmissions() {
         let now = Instant::now();
         let mut channel = MediaRecoveryChannel::default();
@@ -710,10 +767,7 @@ mod tests {
         assert!(encoded.len() <= MAX_NACK_FEEDBACK_PAYLOAD);
         assert_eq!(decode_nack_feedback(&encoded).unwrap(), nacks);
 
-        assert_eq!(
-            encode_nack_feedback(&[]),
-            Err(NackFeedbackError::Empty)
-        );
+        assert_eq!(encode_nack_feedback(&[]), Err(NackFeedbackError::Empty));
         assert_eq!(
             encode_nack_feedback(&[(VOICE_STREAM_ID, 7)]),
             Err(NackFeedbackError::InvalidStream)
