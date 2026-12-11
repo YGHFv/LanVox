@@ -75,11 +75,17 @@ struct lanvox_fixture_server {
     struct registry_object objects[MAX_OBJECTS];
 };
 
-static void fail(struct lanvox_fixture_server *s, int error)
+static void fail_at(struct lanvox_fixture_server *s, int error, unsigned line)
 {
-    if (!s->error && !s->teardown)
+    if (!s->error && !s->teardown) {
+        int saved_errno = errno;
         s->error = error > 0 ? error : EIO;
+        /* Fixed local diagnostics only, never provider text or pixel bytes. */
+        (void)fprintf(stderr, "lanvox-source-error line=%u errno=%d\n", line, s->error);
+        errno = saved_errno;
+    }
 }
+#define fail(server, error) fail_at((server), (error), (unsigned)__LINE__)
 static bool equal(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
 static const char *property(struct registry_object *o, const char *key)
 {

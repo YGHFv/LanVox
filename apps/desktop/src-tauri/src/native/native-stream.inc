@@ -8,11 +8,16 @@
 #define C8F_STRIDE (C8F_WIDTH * 4u)
 #define C8F_BYTES (C8F_STRIDE * C8F_HEIGHT)
 
-static void stream_fail(struct lanvox_native_init *o, int error)
+static void stream_fail_at(struct lanvox_native_init *o, int error, unsigned line)
 {
-    if (!o->stream_error)
+    if (!o->stream_error) {
+        int saved_errno = errno;
         o->stream_error = error > 0 ? error : EIO;
+        (void)fprintf(stderr, "lanvox-input-error line=%u errno=%d\n", line, o->stream_error);
+        errno = saved_errno;
+    }
 }
+#define stream_fail(owner, error) stream_fail_at((owner), (error), (unsigned)__LINE__)
 
 struct lanvox_native_init *lanvox_native_init_create_stream(const char *marker,
                                                            uint64_t operation)

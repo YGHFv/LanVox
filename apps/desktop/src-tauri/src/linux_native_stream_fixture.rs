@@ -6,7 +6,7 @@ use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::net::SocketType;
 use sha2::{Digest, Sha256};
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
@@ -233,9 +233,12 @@ pub(crate) fn execute(
     // fallible operation in between. NULL terminates inside the fresh process.
     unsafe { lanvox_native_init_connect(pointer, raw, 0) };
 
+    let mut phase = "stream-start";
+    let mut pattern_attempt = 0u8;
     let result = (|| -> io::Result<Summary> {
         // SAFETY: successfully connected same-thread owner, exactly one start.
         checked(unsafe { lanvox_native_stream_start(pointer, source_node) })?;
+        phase = "input-node";
         let mut pixels = [0; BYTES];
         let mut prefetched = None;
         let start_deadline = stage_deadline(deadline)?;
@@ -256,10 +259,13 @@ pub(crate) fn execute(
             }
             std::thread::sleep(Duration::from_millis(1));
         };
+        phase = "input-started";
         control::send(&channel, operation, epoch, Record::InputStarted(node))?;
         let mut prior = 0;
         let mut prior_copied = 0;
         for _ in 0..2 {
+            pattern_attempt += 1;
+            phase = "take-command";
             wait_command(
                 &channel,
                 operation,
@@ -268,6 +274,7 @@ pub(crate) fn execute(
                 Some(pointer),
                 deadline,
             )?;
+            phase = "pattern-copy";
             let frame_deadline = stage_deadline(deadline)?;
             let stats = loop {
                 if Instant::now() >= frame_deadline {
@@ -284,6 +291,7 @@ pub(crate) fn execute(
                 }
                 std::thread::sleep(Duration::from_millis(1));
             };
+            phase = "pattern-counters";
             if stats.node_id != node
                 || stats.format_ok != 1
                 || stats.queue_errors != 0
@@ -292,9 +300,11 @@ pub(crate) fn execute(
             {
                 return Err(invalid());
             }
+            phase = "pattern-bytes";
             let (ordinal, digest) = pattern(&pixels, prior)?;
             prior = ordinal;
             prior_copied = stats.copied;
+            phase = "pattern-report";
             control::send(
                 &channel,
                 operation,
@@ -306,6 +316,7 @@ pub(crate) fn execute(
                 },
             )?;
         }
+        phase = "quiesce-command";
         wait_command(
             &channel,
             operation,
@@ -314,12 +325,15 @@ pub(crate) fn execute(
             Some(pointer),
             deadline,
         )?;
+        phase = "quiesce-native";
         let mut stats = Stats::default();
         // SAFETY: healthy original-thread stream; no further native dispatch.
         checked(unsafe { lanvox_native_stream_quiesce(pointer, &mut stats) })?;
         let quiesced = summary(stats)?;
+        phase = "quiesce-report";
         control::send(&channel, operation, epoch, Record::Quiesced(quiesced))?;
         // Crucial: None means PRIVATE CONTROL ONLY, even after server exit.
+        phase = "final-stop-command";
         wait_command(
             &channel,
             operation,
@@ -328,6 +342,7 @@ pub(crate) fn execute(
             None,
             deadline,
         )?;
+        phase = "stop-native";
         // SAFETY: once after quiesce, same thread, no intervening dispatch.
         checked(unsafe { lanvox_native_stream_stop(pointer, &mut stats) })?;
         let finished = summary(stats)?;
@@ -340,7 +355,14 @@ pub(crate) fn execute(
     })();
     let finished = match result {
         Ok(finished) => finished,
-        Err(_) => {
+        Err(error) => {
+            // Fixed enum/scalars only; retain the same fatal native error path.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "lanvox-stream-error phase={phase} pattern={pattern_attempt} kind={:?} errno={}",
+                error.kind(),
+                error.raw_os_error().unwrap_or(0)
+            );
             // SAFETY: fresh diagnostic helper only. Never guess raw ownership
             // or run generic RAII recovery after irreversible native transfer.
             unsafe { libc::_exit(90) }
