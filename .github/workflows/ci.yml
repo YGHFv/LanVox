@@ -285,6 +285,7 @@ jobs:
         timeout-minutes: 8
         run: |
           set -euo pipefail
+          python3 -B scripts/pipewire-qualification/test-library-identity.py
           python3 -B - <<'PY'
           import hashlib, json, os, pathlib, runpy
           root = pathlib.Path.cwd().resolve(strict=True)

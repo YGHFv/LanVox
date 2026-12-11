@@ -38,7 +38,27 @@ def checked(arguments, **kwargs):
                           text=True, encoding="utf-8", **kwargs).stdout.strip()
 
 
+class _NativeMappingsChanged(RuntimeError):
+    pass
+
+
 def library_identity(pid, deadline):
+    """Require a fully revalidated stable snapshot within the original deadline."""
+    for attempt in range(3):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("library identity deadline exceeded")
+        try:
+            values = _library_identity_snapshot(pid, deadline)
+        except _NativeMappingsChanged:
+            if attempt == 2:
+                raise
+        else:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("library identity deadline exceeded")
+            return values
+
+
+def _library_identity_snapshot(pid, deadline):
     """Local manifest includes real paths, but normal event logs never print them."""
     records = {}
     maps_before = Path(f"/proc/{pid}/maps").read_text(encoding="utf-8")
@@ -89,7 +109,7 @@ def library_identity(pid, deadline):
     relevant = lambda text: sorted(line for line in text.splitlines()
                                    if "libpipewire" in line or "libspa-" in line)
     if relevant(maps_before) != relevant(maps_after):
-        raise RuntimeError("loaded native mappings changed during identity snapshot")
+        raise _NativeMappingsChanged("loaded native mappings changed during identity snapshot")
     for needed in ("libpipewire-0.3.so", "libpipewire-module-protocol-native.so", "libspa-support.so"):
         if not any(needed in Path(x["path"]).name for x in values):
             raise RuntimeError("required loaded native library absent")
