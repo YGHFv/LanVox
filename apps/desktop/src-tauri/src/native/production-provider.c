@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include "production-node-identity.h"
 
 #define WIDTH 256u
 #define HEIGHT 128u
@@ -91,25 +92,9 @@ static void fail_at(struct lanvox_production_provider *s, int error, unsigned li
     }
 }
 #define fail(server, error) fail_at((server), (error), (unsigned)__LINE__)
-static bool equal(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
 static const char *property(struct registry_object *o, const char *key)
 {
     return o->properties ? pw_properties_get(o->properties, key) : NULL;
-}
-static bool parse_u32(const char *text, uint32_t *value)
-{
-    uint64_t result = 0;
-    if (!text || !*text)
-        return false;
-    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
-        if (*p < '0' || *p > '9')
-            return false;
-        result = result * 10u + (*p - '0');
-        if (result > UINT32_MAX)
-            return false;
-    }
-    *value = (uint32_t)result;
-    return true;
 }
 static bool matches_number(struct registry_object *o, const char *key, uint32_t expected)
 {
@@ -591,11 +576,23 @@ static void resolve_input(struct lanvox_production_provider *s)
         (void)snprintf(operation, sizeof(operation), "%llu", (unsigned long long)s->capture_operation);
         (void)snprintf(epoch, sizeof(epoch), "%llu", (unsigned long long)s->capture_epoch);
         (void)snprintf(target, sizeof(target), "%u", s->source_node);
-        if (!equal(property(o, PW_KEY_NODE_NAME), "lanvox-capture") ||
-            !equal(property(o, "lanvox.capture.operation"), operation) ||
-            !equal(property(o, "lanvox.capture.epoch"), epoch) ||
-            !equal(property(o, PW_KEY_NODE_TARGET), target) ||
-            !matches_number(o, PW_KEY_APP_PROCESS_ID, s->helper_pid) || node != PW_ID_ANY) {
+        const struct lanvox_node_identity_input input = {
+            property(o, PW_KEY_NODE_NAME), property(o, "lanvox.capture.operation"),
+            property(o, "lanvox.capture.epoch"), property(o, PW_KEY_NODE_TARGET),
+            property(o, PW_KEY_APP_PROCESS_ID)
+        };
+        const struct lanvox_node_identity_expected expected = {
+            operation, epoch, target, s->helper_pid
+        };
+        const struct lanvox_node_identity_result identity =
+            lanvox_node_identity_check(input, expected, node != PW_ID_ANY);
+        if (identity.mismatch_mask != 0u) {
+            int saved_errno = errno;
+            if (!s->error && !s->teardown)
+                (void)fprintf(stderr, "lanvox-source-input-identity mismatch_mask=%u missing_mask=%u invalid_pid=%u\n",
+                    (unsigned)identity.mismatch_mask, (unsigned)identity.missing_mask,
+                    identity.invalid_pid ? 1u : 0u);
+            errno = saved_errno;
             fail(s, EPROTO); return;
         }
         node = o->id;

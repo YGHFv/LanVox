@@ -21,6 +21,7 @@ fn main() {
     }
     #[cfg(feature = "native-source-fixture")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rerun-if-changed=src/native/production-node-identity.h");
         compile_fixture(
             "lanvox_production_provider",
             "lanvox-production-source-qualification",

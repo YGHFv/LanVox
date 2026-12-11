@@ -700,7 +700,7 @@ async fn pump(
 // Producer ticks, QUIC delivery and the two OS audio workers have independent
 // clocks. Observe three consecutive actual PCM blocks within the acoustic
 // tolerance, plus new packet progress, instead of a fixed batch's possibly
-// concealed tail after a scheduler delay. Both fixtures below use peer "alice".
+// concealed tail after a scheduler delay. Callers receive from peer "alice".
 async fn pump_until_rms(
     source: &AudioChannels,
     sink: &AudioChannels,
@@ -1333,7 +1333,17 @@ async fn stop_releases_real_quic_sockets_while_both_dial_connectors_remain_alive
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         alice_connector.connect_peer("bob", bob_addr).await.unwrap();
         wait_connected(&alice, &bob).await;
-        assert!(last_mean(&pump(&alice.channels(), &bob.channels(), 18, 0.2).await) > 0.1);
+        // Establish actual PCM and fresh packet progress before exercising stop.
+        // The encoder, QUIC and playout workers run on independent clocks.
+        let levels = pump_until_rms(
+            &alice.channels(),
+            &bob.channels(),
+            || bob.telemetry(),
+            0.2,
+            0.035,
+        )
+        .await;
+        assert!(last_mean(&levels) > 0.1);
         tokio::join!(alice.stop(), bob.stop());
         // Both retained connectors still own Arc<QuicMediaEndpoint>. Actual
         // backend release must therefore be independent of endpoint final Drop.
