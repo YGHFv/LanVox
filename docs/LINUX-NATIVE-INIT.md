@@ -1,6 +1,6 @@
 # Linux portal 子进程原生初始化资格
 
-本阶段把实际 Session 的 portal remote 经既有 C8a FD 导入器交给独立诊断 helper，再调用公开 PipeWire C API。源码已集成；新精确 SHA 的 Linux 编译、严格 lint、链接检查、协议矩阵和两项原生案例仍待 CI，不能继承 C8d2d 或 C5 的结果。Linux 系统屏幕发送继续禁用。
+本阶段把实际 Session 的 portal remote 经既有 C8a FD 导入器交给独立诊断 helper，再调用公开 PipeWire C API。精确 `263761cb4eba0acf5c24dca8136b82a3a148c79e` 的 [CI 48740834102](https://github.com/YGHFv/LanVox/actions/runs/48740834102) 已完成四平台全部成功，Linux C编译、严格lint、helper/test/默认GUI直接链接隔离、pure control1/0/0与两个有序native案例（enclosing1/0/0，1.90s）、实际回收及三份稳定库快照均独立核验。30份source哈希精确对应提交；完整记录在 `.packaging/validation/263761c/AUDIT.md`。这仍只资格初始化/对象disconnect，不证明真实server协商、stream或像素。后继 [C8f1 source启动](LINUX-NATIVE-SOURCE.md) 使用独立特性/可执行文件，新资格待新SHA。Linux 系统屏幕发送继续禁用。
 
 `native-init-fixture` 显式依赖既有 `fd-import-fixture`。C shim 只编入 Linux 下的 opt-in `lanvox-fd-import-fixture`；构建脚本关闭 cc/pkg-config 的自动链接元数据，使用该 binary 专属链接参数。library test 仅注册纯协议模块，不注册 FFI wrapper。CI 必须实际检查 helper 的 `libpipewire-0.3.so.0` 动态依赖，以及 feature library test 没有 PipeWire 动态依赖。普通产品构建没有启用该特性，不安装诊断 helper。
 

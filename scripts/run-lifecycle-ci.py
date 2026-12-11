@@ -151,11 +151,14 @@ def main():
     parser.add_argument("--fd-import", action="store_true")
     parser.add_argument("--portal-child", action="store_true")
     parser.add_argument("--native-init", action="store_true")
+    parser.add_argument("--native-source", action="store_true")
     args = parser.parse_args()
     if args.portal_child and not args.fd_import:
         parser.error("--portal-child requires --fd-import")
     if args.native_init and not args.portal_child:
         parser.error("--native-init requires --portal-child and --fd-import")
+    if args.native_source and not args.native_init:
+        parser.error("--native-source requires --native-init")
     root = Path(__file__).resolve().parents[1]
     if sys.platform != "linux" or not (root / ".git").exists():
         raise SystemExit("Linux checkout required")
@@ -262,6 +265,14 @@ def main():
                     "scripts/pipewire-qualification/snapshot-native.py",
                     "scripts/pipewire-qualification/client-diagnostic.conf",
                 ])
+            if args.native_source:
+                sources.extend([
+                    "apps/desktop/src-tauri/src/native/fixture-server.c",
+                    "apps/desktop/src-tauri/src/native/fixture-server.h",
+                    "apps/desktop/src-tauri/src/bin/lanvox-native-source-fixture.rs",
+                    "scripts/pipewire-qualification/source-bootstrap.conf",
+                    "scripts/pipewire-qualification/run-source-bootstrap.py",
+                ])
             evidence["source_sha256"] = {p: sha(root / p) for p in sources}
             commands = evidence["commands"]
             run(["rustc", "--version"], output / "rustc.log", 15, commands, env)
@@ -271,11 +282,14 @@ def main():
             target = output / "target"
             common = ["--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked",
                       "--target-dir", str(target), "--features",
+                      "native-source-fixture" if args.native_source else
                       "native-init-fixture" if args.native_init else
                       "fd-import-fixture" if args.fd_import else "owner-lifecycle-fixture"]
             bins = ["--bin", "lanvox-owner-lifecycle-fixture"]
             if args.fd_import:
                 bins += ["--bin", "lanvox-fd-import-fixture"]
+            if args.native_source:
+                bins += ["--bin", "lanvox-native-source-fixture"]
             run(["cargo", "clippy", *common, "--lib", "--tests", *bins, "--", "-D", "warnings"],
                 output / "clippy.log", 1200, commands, env)
             run(["cargo", "build", *common, *bins],
@@ -297,6 +311,9 @@ def main():
             test = artifacts[0]
             import_fixture = target / "debug/lanvox-fd-import-fixture"
             executables = [fixture, test] + ([import_fixture] if args.fd_import else [])
+            source_fixture = target / "debug/lanvox-native-source-fixture"
+            if args.native_source:
+                executables.append(source_fixture)
             for path in executables:
                 if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(target):
                     raise RuntimeError("unexpected diagnostic executable")
@@ -457,6 +474,52 @@ def main():
                             raise RuntimeError("native diagnostic stderr exceeds fixed bound")
                     evidence["native_init"] = native_expected
                     evidence["native_init_matrix_passed"] = True
+            if args.native_source:
+                source_snapshots = target / "source-bootstrap"
+                source_snapshots.mkdir(mode=0o700, parents=False, exist_ok=False)
+                evidence["source_bootstrap_snapshot"] = source_snapshot = {}
+                frozen_source = executable_snapshot(
+                    source_fixture, source_snapshots / source_fixture.name,
+                    evidence["executables"][source_fixture.name], source_snapshot)
+                run(["readelf", "-d", str(frozen_source)],
+                    output / "native-source-dynamic.log", 15, commands, env)
+                if "Shared library: [libpipewire-0.3.so.0]" not in (
+                        output / "native-source-dynamic.log").read_text(encoding="utf-8"):
+                    raise RuntimeError("native source executable needs explicit native link")
+                source_output = output / "source-bootstrap-evidence"
+                run([sys.executable, "-B", str(root / "scripts/pipewire-qualification/run-source-bootstrap.py"),
+                     "--linux-ci-tools-ready", "--executable", str(frozen_source),
+                     "--sha256", source_snapshot["sha256"], "--output", str(source_output)],
+                    output / "source-bootstrap-matrix.log", 100, commands, env)
+                text = (output / "source-bootstrap-matrix.log").read_text(encoding="utf-8")
+                cases = ["stop", "wrong-header", "wrong-epoch", "reserved", "short",
+                         "unknown-kind", "rights", "eof"]
+                if re.findall(r"^source-bootstrap-case-complete:([^\r\n]*)$", text, re.M) != cases:
+                    raise RuntimeError("actual ordered source bootstrap cases missing")
+                expected_source = {
+                    "passed": True, "production_approved": False, "cases": cases,
+                    "executable_sha256": source_snapshot["sha256"],
+                    "config_sha256": sha(root / "scripts/pipewire-qualification/source-bootstrap.conf"),
+                    "identity_source_sha256": sha(root / "scripts/pipewire-qualification/run-diagnostic.py"),
+                    "actual_waits": len(cases), "pixel_delivery_qualified": False,
+                }
+                rows = re.findall(r"^source-bootstrap-runner-receipt:([^\r\n]*)$", text, re.M)
+                if len(rows) != 1 or json.loads(rows[0]) != expected_source:
+                    raise RuntimeError("exact source bootstrap receipt mismatch")
+                for case in cases:
+                    report = json.loads((source_output / case / "receipt.json").read_text(encoding="utf-8"))
+                    if (report.get("passed") is not True or report.get("actual_wait") is not True
+                            or report.get("runtime_removed_after_wait") is not True
+                            or report.get("cleanup_required") is not False
+                            or report.get("control_eof") is not True
+                            or report.get("capability_eof") is not True
+                            or report.get("process_identity_stable") is not True
+                            or report.get("exit_code") != (0 if case == "stop" else 74)
+                            or report.get("executable_sha256") != source_snapshot["sha256"]
+                            or not report.get("libraries")):
+                        raise RuntimeError("actual source bootstrap case evidence incomplete")
+                evidence["source_bootstrap"] = expected_source
+                evidence["source_bootstrap_matrix_passed"] = True
             evidence["passed"] = True
         except BaseException as error:
             evidence["failure"] = f"{type(error).__name__}: {error}"

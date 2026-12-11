@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 owner-lifecycle-fixture = []
 fd-import-fixture = ["owner-lifecycle-fixture"]
 native-init-fixture = ["fd-import-fixture", "dep:cc", "dep:pkg-config"]
+native-source-fixture = ["native-init-fixture"]
 
 [lib]
 name = "lanvox_desktop_lib"
@@ -81,6 +82,13 @@ bench = false
 name = "lanvox-fd-import-fixture"
 path = "src/bin/lanvox-fd-import-fixture.rs"
 required-features = ["fd-import-fixture"]
+test = false
+bench = false
+
+[[bin]]
+name = "lanvox-native-source-fixture"
+path = "src/bin/lanvox-native-source-fixture.rs"
+required-features = ["native-source-fixture"]
 test = false
 bench = false
 
