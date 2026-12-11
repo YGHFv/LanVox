@@ -7,4 +7,4 @@ OUT=${LANVOX_OWNER_LIFECYCLE_OUT:-"$ROOT/.packaging/owner-lifecycle-ci-${GITHUB_
 # runner. This shell entrypoint deliberately has no parallel validation logic.
 exec python3 -B scripts/run-lifecycle-ci.py \
   --linux-ci-tools-ready \
-  --output "$OUT"
+  --output "$OUT" "$@"

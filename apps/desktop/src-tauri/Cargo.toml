@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 owner-lifecycle-fixture = []
+fd-import-fixture = ["owner-lifecycle-fixture"]
 
 [lib]
 name = "lanvox_desktop_lib"
@@ -70,6 +71,13 @@ jni = "=0.21.1"
 name = "lanvox-owner-lifecycle-fixture"
 path = "src/bin/lanvox-owner-lifecycle-fixture.rs"
 required-features = ["owner-lifecycle-fixture"]
+test = false
+bench = false
+
+[[bin]]
+name = "lanvox-fd-import-fixture"
+path = "src/bin/lanvox-fd-import-fixture.rs"
+required-features = ["fd-import-fixture"]
 test = false
 bench = false
 

@@ -1,4 +1,4 @@
-//! Private Linux-only single-use socketpair import; no inherited-fd entrypoint.
+//! Private Linux-only single-use socketpair import; opt-in trusted fixture handoff.
 // This private pre-integration slice has no product caller yet.
 #![allow(dead_code)]
 use std::io::{IoSlice, IoSliceMut};
@@ -188,3 +188,8 @@ impl ImportReceiver {
 #[cfg(test)]
 #[path = "linux_fd_import_tests.rs"]
 mod tests;
+
+// Only the opt-in qualification executable may bridge a fresh exec boundary.
+#[cfg(feature = "fd-import-fixture")]
+#[path = "linux_fd_import_fixture.rs"]
+mod fixture;

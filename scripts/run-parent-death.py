@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Isolated root fixture only; exact owned subtree, no daemon or native API."""
 import argparse
+import array
 import ctypes
 import hashlib
 import json
@@ -27,6 +28,7 @@ def wait_exact(pid, timeout):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("fixture", type=Path)
+    parser.add_argument("--fd-import", action="store_true")
     args = parser.parse_args()
     executable = args.fixture
     if sys.platform != "linux" or not executable.is_absolute() or executable.is_symlink() or not executable.is_file():
@@ -49,7 +51,13 @@ def main():
     # This short-lived root alone adopts its known descendants.
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), "subreaper registration failed")
-    parent, endpoint = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    parent, endpoint = socket.socketpair(
+        socket.AF_UNIX, socket.SOCK_SEQPACKET if args.fd_import else socket.SOCK_STREAM)
+    if args.fd_import:
+        parent.setblocking(False)
+        endpoint.setblocking(False)
+    capability = None
+    resource = None
     supervisor = None
     worker = None
     worker_pidfd = None
@@ -66,7 +74,8 @@ def main():
     }
     try:
         supervisor = subprocess.Popen(
-            [str(executable), "supervise", str(os.getpid())],
+            [str(executable), "supervise", str(os.getpid())]
+            + (["1", "1"] if args.fd_import else []),
             stdin=endpoint, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env={}, close_fds=True,
         )
@@ -81,14 +90,50 @@ def main():
             raise ValueError("invalid owned worker identity")
         worker_pidfd = os.pidfd_open(worker)
         parent.settimeout(3)
-        marker = b""
-        while len(marker) != 5:
-            part = parent.recv(5 - len(marker))
-            if not part:
-                raise RuntimeError("EOF before actual child protection registration")
-            marker += part
-        if marker != b"ARMED":
-            raise ValueError("invalid child protection marker")
+        if args.fd_import:
+            marker, ancillary, flags, _ = parent.recvmsg(8, socket.CMSG_SPACE(8 * array.array("i").itemsize))
+            # Any delivered rights must be closed before rejecting this control
+            # message. The private fixture is the only possible writer.
+            for level, kind, data in ancillary:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    rights = array.array("i")
+                    rights.frombytes(data[:len(data) - len(data) % rights.itemsize])
+                    for descriptor in rights:
+                        os.close(descriptor)
+            if marker != b"LVREADY1" or ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                raise ValueError("invalid FD import protection marker")
+        else:
+            marker = b""
+            while len(marker) != 5:
+                part = parent.recv(5 - len(marker))
+                if not part:
+                    raise RuntimeError("EOF before actual child protection registration")
+                marker += part
+            if marker != b"ARMED":
+                raise ValueError("invalid child protection marker")
+        if args.fd_import:
+            capability, resource = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            # Same C8a fixed record, one right, one send. No retry on error or
+            # uncertain delivery. No native service or user resource is passed.
+            record = b"LVFD" + (1).to_bytes(2, "big") * 2
+            record += (1).to_bytes(8, "big") * 2 + bytes(8)
+            rights = array.array("i", [resource.fileno()])
+            sent = parent.sendmsg([record], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)],
+                                  socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+            if sent != len(record):
+                raise RuntimeError("incomplete single FD record")
+            resource.close()
+            resource = None
+            capability.settimeout(3)
+            token = b""
+            while len(token) < 3:
+                chunk = capability.recv(3 - len(token))
+                if not chunk:
+                    raise RuntimeError("EOF before received capability marker")
+                token += chunk
+            if token != b"CAP":
+                raise ValueError("invalid capability marker")
+            evidence["capability_received"] = True
         if supervisor.poll() is not None:
             raise RuntimeError("supervisor exited before death injection")
         evidence["stage"] = "registered-parent-death"
@@ -107,12 +152,17 @@ def main():
         if evidence["worker_wait"] != -signal.SIGKILL:
             raise AssertionError("worker did not terminate by parent-death SIGKILL")
         if parent.recv(1) != b"":
-            raise AssertionError("resource socket did not reach EOF")
-        # Record EOF only after the actual bounded recv observed it.  The
-        # lifecycle runner treats this receipt as a required cleanup fact;
+            raise AssertionError("control socket did not reach EOF")
+        # Record control EOF only after the actual bounded recv observed it.
+        # The lifecycle runner treats this receipt as a required cleanup fact;
         # failures above must leave the field absent rather than pre-claiming
         # successful resource release.
         evidence["socket_eof"] = True
+        evidence["control_socket_eof"] = True
+        if args.fd_import:
+            if capability.recv(1) != b"":
+                raise AssertionError("capability socket did not reach EOF")
+            evidence["capability_eof"] = True
         evidence["stage"] = "complete"
         evidence["passed"] = True
     except BaseException as error:
@@ -145,6 +195,10 @@ def main():
         finally:
             endpoint.close()
             parent.close()
+            if resource is not None:
+                resource.close()
+            if capability is not None:
+                capability.close()
             if worker_pidfd is not None:
                 os.close(worker_pidfd)
             if supervisor is not None and supervisor.stdout is not None:

@@ -1,0 +1,157 @@
+//! Opt-in native-free fresh-exec import qualification. Never a product helper.
+#[cfg(target_os = "linux")]
+#[path = "../linux_child_lifetime.rs"]
+mod linux_child_lifetime;
+#[cfg(target_os = "linux")]
+#[path = "../linux_fd_import.rs"]
+mod linux_fd_import;
+
+#[cfg(target_os = "linux")]
+fn execute() -> std::io::Result<u8> {
+    use linux_fd_import::{ImportIdentity, ImportReceiver};
+    use std::io::{Read, Write};
+    use std::num::NonZeroU64;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let arguments: Vec<_> = std::env::args().take(6).collect();
+    if arguments.len() != 5 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let parent: libc::pid_t = arguments[2]
+        .parse()
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let operation: NonZeroU64 = arguments[3]
+        .parse()
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let epoch: NonZeroU64 = arguments[4]
+        .parse()
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    if parent <= 1 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: scalar prctl in a fresh executable. Owner keeps the actual creator
+    // thread alive through wait; getppid by itself does not close that race.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0
+        || unsafe { libc::getppid() } != parent
+    {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    // SAFETY: reset/unblock the fixture's independent alarm before any wait.
+    unsafe {
+        let mut set = std::mem::zeroed::<libc::sigset_t>();
+        if libc::sigemptyset(&mut set) != 0
+            || libc::sigaddset(&mut set, libc::SIGALRM) != 0
+            || libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(8);
+    }
+    // SAFETY: explicit fixture launch transfers fd0 exclusively. No stdin() or
+    // dup exists in this executable. Wrong descriptor shape fails after owning it.
+    let channel = unsafe { OwnedFd::from_raw_fd(0) };
+    if arguments[1] == "supervise" {
+        use linux_child_lifetime::{Owner, Plan};
+        use std::process::{Command, Stdio};
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "hold-received".to_owned(),
+                std::process::id().to_string(),
+                operation.to_string(),
+                epoch.to_string(),
+            ])
+            .env_clear()
+            .stdin(Stdio::from(channel))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (announce, receive) = std::sync::mpsc::sync_channel(1);
+        let (authority, _binding) = lanvox_video::CaptureAuthority::pair();
+        let owner = Owner::start(
+            Plan {
+                command,
+                deadline: Duration::from_secs(7),
+                announce_fixture_child: Some(announce),
+                #[cfg(test)]
+                fault: linux_child_lifetime::TestFault::None,
+            },
+            authority,
+            (),
+            |(), receipt| if receipt.reaped() { Ok(()) } else { Err(()) },
+        )
+        .map_err(|_| std::io::ErrorKind::Other)?;
+        let child = receive
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| std::io::ErrorKind::TimedOut)?;
+        // Private root fixture pipe only; PID is correlation, not authority.
+        writeln!(std::io::stdout(), "{child}")?;
+        std::io::stdout().flush()?;
+        std::thread::sleep(Duration::from_secs(7));
+        drop(owner);
+        return Ok(0);
+    }
+    if !matches!(
+        arguments[1].as_str(),
+        "exchange" | "reject" | "hold-received" | "hold-unread"
+    ) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let receiver = ImportReceiver::fixture_from_stdin(channel)?;
+    receiver.fixture_announce_armed()?;
+    if arguments[1] == "hold-unread" {
+        // A deterministic no-recv phase: only owner cancellation/alarm ends it.
+        std::thread::sleep(Duration::from_secs(7));
+        drop(receiver);
+        return Ok(0);
+    }
+    let expected = if arguments[1] == "reject" {
+        ImportIdentity::new(
+            NonZeroU64::new(
+                operation
+                    .get()
+                    .checked_add(1)
+                    .ok_or(std::io::ErrorKind::InvalidInput)?,
+            )
+            .ok_or(std::io::ErrorKind::InvalidInput)?,
+            epoch,
+        )
+    } else {
+        ImportIdentity::new(operation, epoch)
+    };
+    receiver.fixture_wait_readable()?;
+    let imported = match receiver.receive(expected) {
+        Err(linux_fd_import::ImportError::InvalidRecord) if arguments[1] == "reject" => {
+            // Distinct exit code proves the expected real parser rejection.
+            return Ok(74);
+        }
+        Ok(imported) if arguments[1] != "reject" => imported,
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    let (_, resource) = imported.into_parts();
+    let mut capability = UnixStream::from(resource);
+    capability.set_read_timeout(Some(Duration::from_secs(2)))?;
+    capability.set_write_timeout(Some(Duration::from_secs(2)))?;
+    capability.write_all(b"CAP")?;
+    if arguments[1] == "hold-received" {
+        std::thread::sleep(Duration::from_secs(7));
+    } else {
+        let mut token = [0; 3];
+        capability.read_exact(&mut token)?;
+        if &token != b"ACK" {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    drop(capability);
+    Ok(0)
+}
+
+fn main() {
+    #[cfg(target_os = "linux")]
+    let status = i32::from(execute().unwrap_or(73));
+    #[cfg(not(target_os = "linux"))]
+    let status = 73;
+    std::process::exit(status);
+}

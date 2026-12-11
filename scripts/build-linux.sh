@@ -155,6 +155,11 @@ printf 'Package: %s\nVersion: %s\nArchitecture: %s\nDepends: %s\nApp-ID: com.ygv
 payload="$scratch/payload"
 mkdir -- "$payload"
 dpkg-deb --extract "$deb" "$payload"
+# Opt-in lifecycle/FD diagnostics must never enter the ordinary product package.
+for fixture in lanvox-owner-lifecycle-fixture lanvox-fd-import-fixture; do
+  [[ ! -e "$payload/usr/bin/$fixture" && ! -L "$payload/usr/bin/$fixture" ]] ||
+    die "Diagnostic fixture unexpectedly packaged: $fixture"
+done
 binary="$payload/usr/bin/lanvox-desktop"
 [[ -f "$binary" && ! -L "$binary" && -x "$binary" ]] || die 'Expected packaged usr/bin/lanvox-desktop executable.'
 readelf --file-header "$binary" > "$scratch/elf-header.txt"

@@ -4,13 +4,21 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：0cb1724 NACK CI/包审计通过；重启序号连续修复待验证
+## 当前状态（2026-12-11）：152900b 重启序号修复验证通过；C8d2a 待新 SHA 资格
+
+精确 `152900b2197c95f39483138cbd37c608f240723d` 的 [CI 48697354656](https://github.com/YGHFv/LanVox/actions/runs/48697354656) 四 job 全部成功。Linux Tauri 为 174 passed / 6 ignored；vault 十次独立验证、C2/C3/C4、联合 GTK/portal 六用例与自有进程回收、C5 四诊断案例、C8d1 均实际通过。精确 Debian 包只读审计通过，SHA256 `e0b5414d5fa7dc903350d9d1dca39f23aac260d1087183583c60e81c32e64176`，未安装或启动。完整证据位于 `.packaging/validation/152900b/`；932 MB gate artifact 仅记录清单，C8d1 结论来自实际步骤和 stdout，未独立复核其中隐藏 JSON。
+
+同一 ScreenShareManager 的共享重启现在保持转发 packetizer 序号连续，避免快速重启复用仍在恢复缓存中的序号；此范围不涵盖跨 manager 或 u16 环绕。当前新增 [C8d2a fresh-exec FD 资格](LINUX-CHILD-IMPORT.md) 复用 C8a 单次 FD parser 与 C8d1 creator/wait owner，提供四案例和收到能力后的 parent-death 门槛；代码与 runner 已集成，但 Linux 编译、真实执行及新 SHA CI/包证据尚待取得，不能继承 152900b 的结果。C5/C8d 均未获生产批准。
+
+后续依次完成 portal retained async cleanup、native 初始化、SPA raw buffer adapter、有界帧 IPC、manager/UI，再单独执行 X11/Wayland 与真机验收。Linux 系统屏幕发送继续禁用，PipeWire 生产采集、Wayland、D01–D12 和长期性能目标仍未完成。
+
+## 历史状态（2026-12-11）：0cb1724 NACK CI/包审计通过；重启序号连续修复待验证
 
 精确 `0cb172445850098ab0efebea85b5ec29cbfcfce4` 的 [CI 48689404195](https://github.com/YGHFv/LanVox/actions/runs/48689404195) 四 job 全部成功。Linux 根测试/严格 lint、Tauri、vault 十次独立资格、C2/C3/C4、联合 GTK/portal、C5 与 C8d1 诊断均实际执行通过；精确 `LanVox_0.1.3_amd64.deb` 只读审计通过，SHA256 为 `a6ebe2c306ac6e06d59d323e8df170a637f7bc21609deb96cdfce5b75585872b`。包未安装或启动，完整证据位于 `.packaging/validation/0cb1724/`。
 
 有界 NACK 切片已在此精确 SHA 通过四平台 CI 与 Linux 原生门槛：只允许视频流 `2`，最多 64 项/1024 字节；有界 CBOR visitor 拒绝空批次、错误流、超限、尾随字节和攻击者声明长度；`QuicPeerSession` 经现有反馈优先级队列接收反馈、选择重传，发送端仅在反馈成功入队后提交 retry 状态。后续生命周期复核发现快速停止/重启会在同一 QUIC peer history 中复用 packet sequence；当前工作树将转发 packetizer 移至持久 `ScreenShareManager` 并新增重启序号回归，本机定向测试、Tauri 全量 119 passed/6 ignored、严格 all-target Clippy、两工作区格式与 diff 检查通过，独立复审通过；新 SHA CI 尚待取得。不得把 `0cb1724` 的证据继承给这项重启修复，也不将 NACK 写成 GCC/BWE、动态码率、PipeWire/Wayland 或设备验收完成。
 
-## 当前状态（2026-12-11）：f3736b8 C8d1 收据校验失败，已定位最小修复
+## 历史状态（2026-12-11）：f3736b8 C8d1 收据校验失败，已定位最小修复
 
 基于已通过完整 Stage24C8 基线 `03b3d4058bbf0025147bfaf3ca990126785d8075` 接入的 opt-in C8d1 子进程 owner 生命周期诊断，已在精确 `f3736b8d1c2a7ddf55dc269170c422ff8a95a8f4` 的 [CI 48660174056](https://github.com/YGHFv/LanVox/actions/runs/48660174056) 执行。Docker、Android、Windows 三个 job 成功；Linux 根测试、严格 lint、legacy、可选软件 echo、Tauri 测试/严格 lint、十次独立 vault、C2/C3/C4、联合 GTK/portal 和 C5 步骤均成功。C8d1 的 clippy、build、test-build 通过，实际生命周期矩阵 **1 passed**。parent-death 收据记录两个进程均以 `-SIGKILL` 实际回收、`stage=complete`、`passed=true`、无 cleanup errors；唯一失败是它未序列化已实际观察的 `socket_eof` 字段，上层 runner 因收据不匹配失败。Debian 构建和上传因此 skipped，本 SHA 没有新 `.deb` 可检查。
 

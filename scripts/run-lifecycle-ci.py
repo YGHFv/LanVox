@@ -16,6 +16,8 @@ import sys
 import time
 
 TEST = "linux_child_lifetime::tests::actual_child_lifecycle_matrix"
+IMPORT_TEST = "linux_child_import::tests::actual_child_import_matrix"
+IMPORT_CASES = ("exchange", "reject", "hold-unread", "hold-received")
 
 
 def sha(path):
@@ -100,6 +102,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--linux-ci-tools-ready", action="store_true", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fd-import", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     if sys.platform != "linux" or not (root / ".git").exists():
@@ -173,6 +176,14 @@ def main():
                        "apps/desktop/src-tauri/src/linux_child_lifetime_tests.rs",
                        "apps/desktop/src-tauri/src/bin/lanvox-owner-lifecycle-fixture.rs",
                        "scripts/run-lifecycle-ci.py", "scripts/run-parent-death.py"]
+            if args.fd_import:
+                sources.extend([
+                    "apps/desktop/src-tauri/src/linux_fd_import.rs",
+                    "apps/desktop/src-tauri/src/linux_fd_import_fixture.rs",
+                    "apps/desktop/src-tauri/src/linux_child_import.rs",
+                    "apps/desktop/src-tauri/src/linux_child_import_tests.rs",
+                    "apps/desktop/src-tauri/src/bin/lanvox-fd-import-fixture.rs",
+                ])
             evidence["source_sha256"] = {p: sha(root / p) for p in sources}
             commands = evidence["commands"]
             run(["rustc", "--version"], output / "rustc.log", 15, commands, env)
@@ -181,11 +192,14 @@ def main():
             # product target. Cache sharing can be reviewed after first evidence.
             target = output / "target"
             common = ["--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked",
-                      "--target-dir", str(target), "--features", "owner-lifecycle-fixture"]
-            run(["cargo", "clippy", *common, "--lib", "--tests", "--bin",
-                 "lanvox-owner-lifecycle-fixture", "--", "-D", "warnings"],
+                      "--target-dir", str(target), "--features",
+                      "fd-import-fixture" if args.fd_import else "owner-lifecycle-fixture"]
+            bins = ["--bin", "lanvox-owner-lifecycle-fixture"]
+            if args.fd_import:
+                bins += ["--bin", "lanvox-fd-import-fixture"]
+            run(["cargo", "clippy", *common, "--lib", "--tests", *bins, "--", "-D", "warnings"],
                 output / "clippy.log", 1200, commands, env)
-            run(["cargo", "build", *common, "--bin", "lanvox-owner-lifecycle-fixture"],
+            run(["cargo", "build", *common, *bins],
                 output / "build.log", 1200, commands, env)
             run(["cargo", "test", *common, "--lib", "--no-run", "--message-format=json"],
                 output / "test-build.log", 1200, commands, env)
@@ -202,10 +216,12 @@ def main():
                 raise RuntimeError("expected exactly one actual library test executable")
             fixture = target / "debug/lanvox-owner-lifecycle-fixture"
             test = artifacts[0]
-            for path in (fixture, test):
+            import_fixture = target / "debug/lanvox-fd-import-fixture"
+            executables = [fixture, test] + ([import_fixture] if args.fd_import else [])
+            for path in executables:
                 if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(target):
                     raise RuntimeError("unexpected diagnostic executable")
-            evidence["executables"] = {p.name: sha(p) for p in (fixture, test)}
+            evidence["executables"] = {p.name: sha(p) for p in executables}
             env["LANVOX_LIFECYCLE_FIXTURE_BIN"] = str(fixture)
             run([str(test), TEST, "--exact", "--ignored", "--test-threads=1"],
                 output / "matrix.log", 60, commands, env)
@@ -224,6 +240,35 @@ def main():
                     raise RuntimeError(f"parent-death receipt mismatch: {key}")
             if receipt.get("executable_sha256") != sha(fixture):
                 raise RuntimeError("parent-death executable identity mismatch")
+            evidence["owner_lifecycle_passed"] = True
+            if args.fd_import:
+                env["LANVOX_FD_IMPORT_FIXTURE_BIN"] = str(import_fixture)
+                run([str(test), IMPORT_TEST, "--exact", "--ignored", "--test-threads=1", "--nocapture"],
+                    output / "fd-import-matrix.log", 90, commands, env)
+                text = (output / "fd-import-matrix.log").read_text(encoding="utf-8")
+                if len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", text, re.M)) != 1:
+                    raise RuntimeError("exact import matrix evidence missing")
+                cases = re.findall(r"^fd-import-case-complete:(exchange|reject|hold-unread|hold-received)$",
+                                   text, re.M)
+                if tuple(cases) != IMPORT_CASES:
+                    raise RuntimeError("ordered four-case import evidence missing")
+                evidence["fd_import_cases"] = list(cases)
+                evidence["fd_import_matrix_passed"] = True
+                run([sys.executable, "-B", str(root / "scripts/run-parent-death.py"),
+                     str(import_fixture), "--fd-import"],
+                    output / "fd-import-parent-death.log", 45, commands, env)
+                receipt = json.loads((output / "fd-import-parent-death.log").read_text(encoding="utf-8"))
+                for key, value in {"passed": True, "stage": "complete", "supervisor_wait": -9,
+                                   "worker_wait": -9, "supervisor_reaped": True,
+                                   "worker_reaped": True, "socket_eof": True,
+                                   "control_socket_eof": True,
+                                   "capability_received": True, "capability_eof": True,
+                                   "cleanup_errors": [], "production_approved": False}.items():
+                    if receipt.get(key) != value:
+                        raise RuntimeError(f"import parent-death receipt mismatch: {key}")
+                if receipt.get("executable_sha256") != sha(import_fixture):
+                    raise RuntimeError("import parent-death executable identity mismatch")
+                evidence["fd_import_parent_death_passed"] = True
             evidence["passed"] = True
         except BaseException as error:
             evidence["failure"] = f"{type(error).__name__}: {error}"

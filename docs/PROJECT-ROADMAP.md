@@ -4,13 +4,21 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：0cb1724 NACK CI/包审计通过；重启序号连续修复待验证
+## 当前状态（2026-12-11）：152900b 重启序号修复验证通过；C8d2a 待新 SHA 资格
+
+精确 `152900b2197c95f39483138cbd37c608f240723d` 的 [CI 48697354656](https://github.com/YGHFv/LanVox/actions/runs/48697354656) 四 job 全部成功。Linux Tauri 为 174 passed / 6 ignored；vault 十次独立验证、C2/C3/C4、联合 GTK/portal 六用例与自有进程回收、C5 四诊断案例、C8d1 均实际通过。精确 Debian 包只读审计通过，SHA256 `e0b5414d5fa7dc903350d9d1dca39f23aac260d1087183583c60e81c32e64176`，未安装或启动。完整证据位于 `.packaging/validation/152900b/`；932 MB gate artifact 仅记录清单，C8d1 结论来自实际步骤和 stdout，未独立复核其中隐藏 JSON。
+
+同一 ScreenShareManager 的共享重启现在保持转发 packetizer 序号连续，避免快速重启复用仍在恢复缓存中的序号；此范围不涵盖跨 manager 或 u16 环绕。当前新增 [C8d2a fresh-exec FD 资格](LINUX-CHILD-IMPORT.md) 复用 C8a 单次 FD parser 与 C8d1 creator/wait owner，提供四案例和收到能力后的 parent-death 门槛；代码与 runner 已集成，但 Linux 编译、真实执行及新 SHA CI/包证据尚待取得，不能继承 152900b 的结果。C5/C8d 均未获生产批准。
+
+后续依次完成 portal retained async cleanup、native 初始化、SPA raw buffer adapter、有界帧 IPC、manager/UI，再单独执行 X11/Wayland 与真机验收。Linux 系统屏幕发送继续禁用，PipeWire 生产采集、Wayland、D01–D12 和长期性能目标仍未完成。
+
+## 历史状态（2026-12-11）：0cb1724 NACK CI/包审计通过；重启序号连续修复待验证
 
 精确 `0cb172445850098ab0efebea85b5ec29cbfcfce4` 的 [CI 48689404195](https://github.com/YGHFv/LanVox/actions/runs/48689404195) 四 job 全部成功。Linux 根测试/严格 lint、Tauri、十次独立 vault、C2/C3/C4、联合 GTK/portal 六条用例、C5 和 C8d1 诊断均执行通过。该 SHA 的 Debian 包只读审计通过，SHA256 为 `a6ebe2c306ac6e06d59d323e8df170a637f7bc21609deb96cdfce5b75585872b`；完整收据、四 job 日志、包清单和检查输出保存在 `.packaging/validation/0cb1724/`，未安装或启动。
 
 有界视频 NACK 反馈闭环已获此 SHA 的 CI 证据：视频流 `2`、最多 64 项/1024 字节、完整单分片反馈、有界解码和入队成功后才提交 retry。后续审查确认同一 QUIC 连接上快速重启共享会重置 packet sequence，影响旧恢复缓存及接收跟踪；当前修复让持久 `ScreenShareManager` 保留转发 packetizer，并以两次 synthetic worker 启停检查连续序号及恢复 payload。修复已通过本机定向测试、Tauri 全量 119 passed/6 ignored、严格 all-target Clippy、两工作区格式、diff 检查和独立复审；新 SHA CI 尚待完成；范围仅为同一 manager 的重启连续性，不提供跨 manager、u16 环绕或线协议流代绑定保证。Linux 系统发送、PipeWire/Wayland、D01–D12 真机验收及长期性能目标仍未完成。
 
-## 当前状态（2026-12-11）：f3736b8 的 C8d1 收据契约已定位，修复待新 SHA 验证
+## 历史状态（2026-12-11）：f3736b8 的 C8d1 收据契约已定位，修复待新 SHA 验证
 
 精确 `f3736b8d1c2a7ddf55dc269170c422ff8a95a8f4` 的 [CI 48660174056](https://github.com/YGHFv/LanVox/actions/runs/48660174056) 四 job 已结束：Docker、Android、Windows 成功；Linux 失败于 opt-in C8d1 runner 收据检查。Linux 根/legacy/Tauri、严格 lint、十次 vault、C2/C3/C4、联合 GTK/portal 和 C5 均已成功；C8d1 clippy/build/test-build 成功，实际生命周期矩阵 **1 passed**。parent-death receipt 记录 stage complete、passed、supervisor 与 worker 均已 wait/reap、无清理错误；它缺少上层要求的 `socket_eof` 字段，尽管实际 EOF 检查已成功。Debian 打包 skipped，没有本 SHA 的新包。
 
