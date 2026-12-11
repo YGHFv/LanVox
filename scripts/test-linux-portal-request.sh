@@ -24,17 +24,20 @@ from xml.sax.saxutils import escape
 options = sys.argv[2:]
 parent_x11 = "--parent-x11" in options
 parent_portal = "--parent-portal" in options
-with_x11 = parent_x11 or parent_portal
+session_custody = "--session-custody" in options
+with_x11 = parent_x11 or parent_portal or session_custody
 remote_fd = "--remote-fd" in options
 if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"],
                    ["--remote-fd"], ["--remote-fd", "--self-test"],
-                   ["--parent-portal"], ["--parent-portal", "--self-test"]):
-    raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal] [--self-test]")
+                   ["--parent-portal"], ["--parent-portal", "--self-test"],
+                   ["--session-custody"], ["--session-custody", "--self-test"]):
+    raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal | --session-custody] [--self-test]")
 kind = "parent" if with_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
 # Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
-TEST = ("linux_portal_request::tests::private_x11_parent_portal_session_lifecycle" if parent_portal else
+TEST = ("linux_portal_request::tests::private_x11_parent_portal_session_runtime_custody" if session_custody else
+        "linux_portal_request::tests::private_x11_parent_portal_session_lifecycle" if parent_portal else
         "linux_portal_parent::tests::private_x11_parent_lifecycle" if parent_x11 else
         "linux_portal_request::tests::private_bus_owned_remote_fd_lifecycle" if remote_fd else
         "linux_portal_request::tests::private_bus_owned_request_lifecycle")
@@ -321,29 +324,54 @@ def run():
                     require(time.monotonic() < deadline, "Owned Xvfb did not become ready")
                     time.sleep(0.05)
             assert_fixture(fixture, env)
-            command = ["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
-                       "--locked", "-p", "lanvox-desktop", TEST, "--", "--ignored", "--exact",
-                       "--test-threads=1", "--nocapture"]
-            print(f"Running one opt-in test on verified private bus PID {bus.pid}: {TEST}", flush=True)
-            with (fixture / "test.log").open("wb") as log:
-                child = spawn_owned(command, children, cwd=repo, env=env, stdout=log,
-                                    stderr=subprocess.STDOUT)
-                deadline = time.monotonic() + 300
-                while not child_exited(child):
-                    require(not child_exited(bus), "Private bus exited during lifecycle test")
-                    if xvfb is not None:
-                        require(not child_exited(xvfb), "Owned Xvfb exited during parent test")
-                    require(time.monotonic() < deadline, "Portal lifecycle gate exceeded 300 seconds")
-                    time.sleep(0.05)
-                status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
-                output = (fixture / "test.log").read_bytes()
-                sys.stdout.buffer.write(output)
-                sys.stdout.flush()
-                require(status.si_code == os.CLD_EXITED and status.si_status == 0,
-                        "Portal lifecycle Cargo gate failed")
-                require(re.search(rb"test result: ok\. 1 passed; 0 failed;", output),
-                        "Exact ignored filter did not run exactly one passing test")
-                result = 0
+            capacity_test = "linux_portal_session::tests::session_custody_capacity_and_drop_matrix"
+            tests = ([(capacity_test, "capacity.log"), (TEST, "test.log")]
+                     if session_custody else [(TEST, "test.log")])
+            for test_name, log_name in tests:
+                mem = Path("/proc/meminfo").read_text(encoding="utf-8")
+                available = re.search(r"^MemAvailable:\s+(\d+) kB$", mem, re.MULTILINE)
+                require(available and int(available[1]) >= 4194304, "Need 4 GiB available RAM")
+                require(shutil.disk_usage(repo).free >= 20 * 1024**3, "Need 20 GiB free disk")
+                assert_fixture(fixture, env)
+                command = ["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
+                           "--locked", "-p", "lanvox-desktop", test_name, "--", "--ignored", "--exact",
+                           "--test-threads=1", "--nocapture"]
+                print(f"Running one opt-in test on verified private bus PID {bus.pid}: {test_name}", flush=True)
+                with (fixture / log_name).open("wb") as log:
+                    child = spawn_owned(command, children, cwd=repo, env=env, stdout=log,
+                                        stderr=subprocess.STDOUT)
+                    deadline = time.monotonic() + 300
+                    while not child_exited(child):
+                        require(not child_exited(bus), "Private bus exited during lifecycle test")
+                        if xvfb is not None:
+                            require(not child_exited(xvfb), "Owned Xvfb exited during parent test")
+                        require(time.monotonic() < deadline, "Portal lifecycle gate exceeded 300 seconds")
+                        time.sleep(0.05)
+                    status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+                    output = (fixture / log_name).read_bytes()
+                    sys.stdout.buffer.write(output)
+                    sys.stdout.flush()
+                    require(status.si_code == os.CLD_EXITED and status.si_status == 0,
+                            "Portal lifecycle Cargo gate failed")
+                    require(re.search(rb"test result: ok\. 1 passed; 0 failed;", output),
+                            "Exact ignored filter did not run exactly one passing test")
+                    if session_custody:
+                        require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
+                                               output, re.MULTILINE)) == 1,
+                                "Exact custody matrix summary missing")
+                        if test_name == capacity_test:
+                            require(re.findall(rb"^session-custody-capacity-complete:([^\r\n]*)$",
+                                               output, re.MULTILINE) == [b"32"],
+                                    "Exact capacity32 marker missing or duplicated")
+                        else:
+                            cases = re.findall(rb"^session-custody-case-complete:([^\r\n]*)$",
+                                               output, re.MULTILINE)
+                            require(cases == [b"unpolled", b"acquisition", b"remote-ready", b"held-close"],
+                                    "Ordered session custody cases missing")
+                cleanup_child(child, children[-1][1])
+                children.pop()
+                print(f"Exact test process reaped: {test_name}", flush=True)
+            result = 0
     except (Exception, KeyboardInterrupt) as error:
         print(f"Linux portal fixture: {error}", file=sys.stderr)
     finally:
@@ -366,7 +394,7 @@ def run():
         if result != 0:
             # These logs belong only to this isolated synthetic fixture. Bound
             # failure evidence so CI retains display/bus startup errors too.
-            for name in ("bus.log", "xvfb.log", "test.log"):
+            for name in ("bus.log", "xvfb.log", "capacity.log", "test.log"):
                 path = fixture / name
                 if path.is_file():
                     with path.open("rb") as log:

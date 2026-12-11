@@ -4,7 +4,7 @@ Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor �
 
 ## 获取、撤销与终态
 
-生产入口先检查当前 Tokio runtime，再通过原 WebviewWindow 创建 ParentLease。原窗口派发器仍在 GTK 线程取得原窗口，identifier 保留操作代与 surface generation。owner 取得原父窗口授权后创建专用 connection，再启动真实 `OwnedScreenCast::start_remote`；成功转交时保留完整 OwnedPortalRemote。
+生产入口先检查当前 Tokio runtime，再预留独立的 Session 容量，最后通过原 WebviewWindow 创建 ParentLease。容量耗尽返回既有 `ParentError::Busy`，发生在父窗口派发与 connector 构造之前；父窗口创建失败会释放预留容量。原窗口派发器仍在 GTK 线程取得原窗口，identifier 保留操作代与 surface generation。owner 取得原父窗口授权后创建专用 connection，再启动真实 `OwnedScreenCast::start_remote`；成功转交时保留完整 OwnedPortalRemote。
 
 状态依次为 AcquiringParent、Connecting、AcquiringRemote、RemoteReady 或 Ended。读取状态直接复核原 parent authorization、portal status/current 和 actor completion；通知仅驱动清理，不延长授权。取消先同步关闭联合状态，再唤醒 retained owner。已观察到的终态粘性保留；portal 的 SessionClosed/OwnerChanged 优先于 actor 完成通知产生的后备错误。
 
@@ -15,6 +15,18 @@ Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor �
 retained owner 顺序执行：关闭联合授权，释放 owned remote FD 并 await 原 portal actor 的真实 join，关闭专用 connection，最后 await 原 parent owner-thread release。单项超时或错误不能转换为成功；SessionCleanup 分别记录终态原因、portal join/cleanup、connection close 及 parent ReleaseOutcome。
 
 调用者可先取得可克隆的 SessionCompletion，再消费 stop_and_wait。公开 stop 等待被取消或丢弃时，原 owner 和 worker join 仍由 RetainedTask 持有；通过保留回执重新等待。丢弃公开 session 同步请求取消。runtime/进程终止不保证进程内清理；既有 Shared/Control poisoning 与 Drop panic 仍可能进程致命，本切片不声称任意 panic 恢复。
+
+## C8d2c 运行时销毁时的实际资源保留（6d0dddd 已验证）
+
+私有 `SessionCustody` 在 spawn 前直接包住实际 `Owner::run(connect)`，持有安全的 `Pin<Box<F>>` 和真实全局 32 个 Session 许可。Pending future 被销毁时，先撤销独立 authority，再将实际 future 与许可一起保留至进程退出，最后向外部观察者发布 `Abandoned`。正常 Ready 则销毁已完成工作、释放许可并发布 `Completed`，原清理输出不变。观察者不占容量；累计 32 次异常保留后拒绝新会话。此上限独立于原 parent 的 32 槽，不能相加，也不代表字节数有界。
+
+Session 直接 await 现有 consuming portal joined 方法，确保原 wrapper 和等待中的原 JoinHandle 位于同一个受保护 future 内。外部 retained_stop API 保持原状。`CustodyState::Completed` 只说明实际工作返回，返回内容仍可能是 Unconfirmed；真实 worker join 仍由独立 `SessionCompletion` 证明，`WorkerJoinFailed` / `ReaperLost` 不能转换为清理成功。后者本身也不能证明资源已进入异常保留。
+
+该机制仅保护 Pending future 中仍被捕获的本地资源。portal actor、zbus 内部任务、GTK surface 和 provider 可独立终止或撤权；新 runtime 不能复活旧 actor。任意 poll 内 panic 可能先展开栈并销毁局部资源，不能据此承诺 panic 恢复。正常取消已在等待 portal Close 前释放原 FD，因此 held-Close 保留的是剩余租约、join、parent 与 connection，不是已关闭的 FD。
+
+新增 `--session-custody` 门槛使用两个独立进程：容量矩阵先验证正常完成释放许可，再验证真实 32 次未 poll/Pending 保留与 Busy；实际 GTK/Session 矩阵分别销毁 unpolled、acquisition、remote-ready、held-close 四种状态的 runtime。后者检查原 authority、Abandoned、外层失败回执、原 parent registry、connector Drop 计数及真实 FD 状态，测试最后的显式 GTK 清理不算产品清理成功。容量测试不证明 32 个真实 GTK Session，也未动态覆盖 public Tauri 构造入口的 Busy-before-dispatch；该入口顺序目前由源码审查支撑。
+
+精确 `6d0dddd` 的 CI 已完成 Linux 类型检查、严格 lint、容量矩阵和四案例原生门槛：容量测试输出 `session-custody-capacity-complete:32`；原生矩阵按 `unpolled`、`acquisition`、`remote-ready`、`held-close` 顺序完成，测试进程和私有总线/Xvfb 均已回收。完整证据保存在 `.packaging/validation/6d0dddd/`，但该诊断仍不等于产品批准。本切片没有 child 资源交接、PipeWire/native client、帧 IPC、manager/UI 或系统发送接入。
 
 ## 联合验证设计
 

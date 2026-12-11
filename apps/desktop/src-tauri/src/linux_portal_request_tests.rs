@@ -2623,6 +2623,7 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
     use std::task::{Context, Waker};
+    let permit = super::super::linux_portal_session::reserve_test_session().unwrap();
     let (authority, binding) = CaptureAuthority::pair();
     let (mut parent, lease) =
         TestParentOwner::begin_with_authority(application, Some(authority.clone()));
@@ -2637,7 +2638,7 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
         parent.expected_parent().to_owned(),
     )
     .await;
-    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) }, permit);
     combined_drive(&mut parent, combined_ready(&session)).await;
     assert_eq!(
         fake.observed.actual_parent.lock().unwrap().as_deref(),
@@ -2646,6 +2647,7 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
     assert!(parent.registered());
     assert_eq!(parent.release_commands(), 0);
     assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+    let custody = session.observe_custody();
     let mut receipt = session.observe_cleanup();
     if !abandon_wait {
         session.cancel();
@@ -2693,6 +2695,10 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
         combined_drive(&mut parent, stop).await.unwrap()
     };
     assert_eq!(receipt.snapshot(), Some(Ok(cleanup)));
+    assert_eq!(
+        custody.snapshot(),
+        super::super::linux_portal_session::CustodyState::Completed
+    );
     combined_cleanup(cleanup, EndReason::Cancelled, &fake);
     assert!(!parent.registered());
     assert_eq!(parent.release_commands(), 1);
@@ -2703,6 +2709,7 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
 async fn combined_unmap_pending_open(application: &gtk::Application) {
     use super::super::linux_portal_parent::{combined_fixture::TestParentOwner, ParentError};
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
+    let permit = super::super::linux_portal_session::reserve_test_session().unwrap();
     let (authority, binding) = CaptureAuthority::pair();
     let (mut parent, lease) =
         TestParentOwner::begin_with_authority(application, Some(authority.clone()));
@@ -2717,7 +2724,7 @@ async fn combined_unmap_pending_open(application: &gtk::Application) {
         parent.expected_parent().to_owned(),
     )
     .await;
-    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) }, permit);
     combined_drive(&mut parent, fake.observed.entered.notified()).await;
     assert_eq!(
         fake.observed.actual_parent.lock().unwrap().as_deref(),
@@ -2754,6 +2761,7 @@ async fn combined_unmap_pending_open(application: &gtk::Application) {
 async fn combined_remote_closed(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
+    let permit = super::super::linux_portal_session::reserve_test_session().unwrap();
     let (authority, binding) = CaptureAuthority::pair();
     let (mut parent, lease) =
         TestParentOwner::begin_with_authority(application, Some(authority.clone()));
@@ -2768,7 +2776,7 @@ async fn combined_remote_closed(application: &gtk::Application) {
         parent.expected_parent().to_owned(),
     )
     .await;
-    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) }, permit);
     combined_drive(&mut parent, fake.observed.entered.notified()).await;
     fake.observed.release.send_replace(true);
     combined_drive(&mut parent, combined_ready(&session)).await;
@@ -2820,6 +2828,7 @@ async fn combined_remote_closed(application: &gtk::Application) {
 async fn combined_unpolled_stop_drop(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason};
+    let permit = super::super::linux_portal_session::reserve_test_session().unwrap();
     let (authority, binding) = CaptureAuthority::pair();
     let (mut parent, lease) =
         TestParentOwner::begin_with_authority(application, Some(authority.clone()));
@@ -2834,7 +2843,7 @@ async fn combined_unpolled_stop_drop(application: &gtk::Application) {
         parent.expected_parent().to_owned(),
     )
     .await;
-    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) });
+    let session = begin_with_test_parent(lease, async move { Ok(connect(&address).await) }, permit);
     combined_drive(&mut parent, combined_ready(&session)).await;
     assert_eq!(
         fake.observed.actual_parent.lock().unwrap().as_deref(),
@@ -2878,6 +2887,7 @@ async fn combined_unpolled_stop_drop(application: &gtk::Application) {
 async fn combined_owner_replacement(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
+    let permit = super::super::linux_portal_session::reserve_test_session().unwrap();
     let (authority, binding) = CaptureAuthority::pair();
     let (mut parent, lease) =
         TestParentOwner::begin_with_authority(application, Some(authority.clone()));
@@ -2890,8 +2900,11 @@ async fn combined_owner_replacement(application: &gtk::Application) {
     )
     .await;
     let connector_address = address.clone();
-    let session =
-        begin_with_test_parent(lease, async move { Ok(connect(&connector_address).await) });
+    let session = begin_with_test_parent(
+        lease,
+        async move { Ok(connect(&connector_address).await) },
+        permit,
+    );
     combined_drive(&mut parent, combined_ready(&session)).await;
     assert_eq!(
         fake.observed.actual_parent.lock().unwrap().as_deref(),
@@ -3037,4 +3050,171 @@ async fn authority_actor_outside_lock_panic_revokes_before_completion_closes() {
         operation.retained_stop().wait().await,
         Ok(PortalJoinOutcome::ActorFailed)
     );
+}
+
+// Separate exact test process: each case intentionally quarantines one actual
+// Session future. It must never share a process with the ordinary six cases.
+#[test]
+#[ignore = "requires isolated owned private Xvfb/bus runtime-custody runner"]
+fn private_x11_parent_portal_session_runtime_custody() {
+    use crate::linux_portal_parent::{
+        combined_fixture::TestParentOwner, release_all_on_main_thread,
+    };
+    use crate::linux_portal_session::{begin_with_test_parent, reserve_test_session, CustodyState};
+    use gtk::prelude::ApplicationExt;
+    use std::io::{ErrorKind, Read};
+
+    struct ConnectorWitness(Arc<AtomicUsize>);
+    impl Drop for ConnectorWitness {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let application = TestParentOwner::application(); // actual isolation guard before GTK
+    for case in ["unpolled", "acquisition", "remote-ready", "held-close"] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let permit = reserve_test_session().unwrap(); // before parent dispatch/connect
+        let (authority, _binding) = CaptureAuthority::pair();
+        let (mut parent, lease) =
+            TestParentOwner::begin_with_authority(&application, Some(authority.clone()));
+        // Dispatch original GTK acquisition without polling the Session worker.
+        parent.pump();
+        assert!(parent.registered());
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        let fake = if matches!(case, "remote-ready" | "held-close") {
+            Some(runtime.block_on(FakePortal::start_with_parent(
+                &address,
+                Behavior {
+                    hold_close: case == "held-close",
+                    ..Default::default()
+                },
+                parent.expected_parent().to_owned(),
+            )))
+        } else {
+            None
+        };
+        let drops = Arc::new(AtomicUsize::new(0));
+        let witness = ConnectorWitness(drops.clone());
+        let (entered, mut connector_entered) = watch::channel(false);
+        let session = {
+            let _entered = runtime.enter();
+            begin_with_test_parent(
+                lease,
+                async move {
+                    let _witness = witness;
+                    entered.send_replace(true);
+                    if case == "acquisition" {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(connect(&address).await)
+                },
+                permit,
+            )
+        };
+        let custody = session.observe_custody();
+        let receipt = session.observe_cleanup();
+        if case == "acquisition" {
+            runtime.block_on(combined_drive(&mut parent, async {
+                connector_entered
+                    .wait_for(|entered| *entered)
+                    .await
+                    .unwrap();
+            }));
+        } else if matches!(case, "remote-ready" | "held-close") {
+            runtime.block_on(combined_drive(&mut parent, combined_ready(&session)));
+            let fake = fake.as_ref().unwrap();
+            assert_eq!(
+                fake.observed.actual_parent.lock().unwrap().as_deref(),
+                Some(parent.expected_parent())
+            );
+            assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+            if case == "held-close" {
+                session.cancel();
+                runtime.block_on(combined_drive(
+                    &mut parent,
+                    fake.observed.entered.notified(),
+                ));
+                // cancel already dropped the actual FD; only lease/join/parent
+                // and connection remain in custody at the held-Close boundary.
+                runtime.block_on(async {
+                    let peers = take_remote_peers(fake);
+                    assert_eq!(peers.len(), 1);
+                    for peer in peers {
+                        remote_eof(peer).await;
+                    }
+                });
+            }
+        }
+        assert_eq!(custody.snapshot(), CustodyState::Pending);
+        assert!(receipt.snapshot().is_none());
+        assert_eq!(parent.release_commands(), 0);
+        assert!(parent.registered());
+        if case != "held-close" {
+            assert!(authority.is_current());
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            usize::from(matches!(case, "remote-ready" | "held-close"))
+        );
+        drop(runtime); // no status/cancel call can rescue missing Drop revocation
+        assert!(!authority.is_current());
+        assert_eq!(custody.snapshot(), CustodyState::Abandoned);
+        assert!(matches!(receipt.snapshot(), Some(Err(_))));
+        parent.pump();
+        assert_eq!(
+            parent.release_commands(),
+            0,
+            "Session Drop must not release original parent"
+        );
+        assert!(parent.registered());
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            usize::from(matches!(case, "remote-ready" | "held-close"))
+        );
+        if case == "remote-ready" {
+            // Keep this peer a standard socket: its assertion runs after the
+            // original runtime is gone and must not register with a reactor.
+            let mut peers =
+                std::mem::take(&mut *fake.as_ref().unwrap().observed.remote_peers.lock().unwrap());
+            assert_eq!(peers.len(), 1);
+            let mut peer = peers.pop().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let mut byte = [0];
+            assert_eq!(
+                peer.read(&mut byte).unwrap_err().kind(),
+                ErrorKind::WouldBlock,
+                "actual original FD remains in the abandoned remote wrapper"
+            );
+        }
+        // Only this exact isolated process owns the GTK registry. Explicit test
+        // teardown is distinct from production cleanup; no success receipt made.
+        release_all_on_main_thread().unwrap();
+        parent.finish();
+        drop(session);
+        if let Some(fake) = fake {
+            assert!(fake.task.is_finished());
+            let cleanup = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            cleanup.block_on(async {
+                let terminated = fake
+                    .task
+                    .await
+                    .expect_err("original service runtime was destroyed");
+                assert!(
+                    terminated.is_cancelled(),
+                    "runtime teardown must not conceal provider panic"
+                );
+                // Await only the already terminated task; never claim a new
+                // runtime can revive this connection's old actors.
+                drop(fake.connection);
+            });
+        }
+        println!("\nsession-custody-case-complete:{case}");
+    }
+    application.quit();
 }

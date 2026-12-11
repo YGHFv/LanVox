@@ -5,7 +5,10 @@
 use super::linux_capture_authority::{self as authority, AuthorityGuard};
 use lanvox_video::{CaptureAuthority, CaptureAuthorityBinding};
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::watch;
 use zbus::Connection;
@@ -18,6 +21,105 @@ use super::linux_portal_request::{
 use super::linux_retained_task::{RetainedTask, WorkerFailure};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+const SESSION_LIMIT: usize = 32;
+static SESSION_OUTSTANDING: AtomicUsize = AtomicUsize::new(0);
+
+// Independent from parent admission: also bounds incomplete cleanup futures.
+pub(super) struct SessionPermit {
+    _private: (),
+}
+impl SessionPermit {
+    fn reserve() -> Result<Self, ParentError> {
+        SESSION_OUTSTANDING
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < SESSION_LIMIT).then_some(count + 1)
+            })
+            .map_err(|_| ParentError::Busy)?;
+        Ok(Self { _private: () })
+    }
+}
+impl Drop for SessionPermit {
+    fn drop(&mut self) {
+        SESSION_OUTSTANDING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CustodyState {
+    Pending,
+    Completed,
+    // Actual local retention decision, never an actor join or cleanup receipt.
+    Abandoned,
+}
+
+#[derive(Clone)]
+pub(super) struct CustodyObservation(watch::Receiver<CustodyState>);
+impl CustodyObservation {
+    pub fn snapshot(&self) -> CustodyState {
+        *self.0.borrow()
+    }
+}
+
+// Only the actual Session owner is wrapped in production. Cancellation while
+// Pending is protected; arbitrary panic-stack unwinding is not recoverable.
+struct SessionCustody<F> {
+    work: Option<Pin<Box<F>>>,
+    permit: Option<SessionPermit>,
+    authority: Option<CaptureAuthority>,
+    outcome: watch::Sender<CustodyState>,
+}
+impl<F> SessionCustody<F> {
+    fn new(
+        work: F,
+        permit: SessionPermit,
+        authority: Option<CaptureAuthority>,
+    ) -> (Self, CustodyObservation) {
+        let (outcome, observation) = watch::channel(CustodyState::Pending);
+        (
+            Self {
+                work: Some(Box::pin(work)),
+                permit: Some(permit),
+                authority,
+                outcome,
+            },
+            CustodyObservation(observation),
+        )
+    }
+}
+impl<F: Future> Future for SessionCustody<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this
+            .work
+            .as_mut()
+            .expect("Session owner polled after completion")
+            .as_mut()
+            .poll(cx)
+        {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(output) => {
+                authority::invalidate(&this.authority);
+                drop(this.work.take());
+                drop(this.permit.take());
+                this.outcome.send_replace(CustodyState::Completed);
+                Poll::Ready(output)
+            }
+        }
+    }
+}
+impl<F> Drop for SessionCustody<F> {
+    fn drop(&mut self) {
+        authority::invalidate(&self.authority);
+        if let Some(work) = self.work.take() {
+            // Heap pin is moved, never F. Keep the actual future and capacity
+            // together; no retained publisher can leave the observer Pending.
+            std::mem::forget((work, self.permit.take().expect("Session custody permit")));
+            self.outcome.send_replace(CustodyState::Abandoned);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EndReason {
@@ -186,6 +288,7 @@ pub(super) struct OwnedPortalSession {
     shared: Arc<Shared>,
     owner: RetainedTask<SessionCleanup>,
     changes: watch::Receiver<()>,
+    custody: CustodyObservation,
 }
 
 /// Keep an observation before consuming stop if a cancelled waiter must be
@@ -206,6 +309,10 @@ impl SessionCompletion {
 }
 
 impl OwnedPortalSession {
+    pub fn observe_custody(&self) -> CustodyObservation {
+        self.custody.clone()
+    }
+
     pub fn observe_cleanup(&self) -> SessionCompletion {
         SessionCompletion {
             owner: self.owner.clone(),
@@ -214,9 +321,10 @@ impl OwnedPortalSession {
 
     pub fn begin(original: tauri::WebviewWindow) -> Result<Self, ParentError> {
         tokio::runtime::Handle::try_current().map_err(|_| ParentError::Unavailable)?;
+        let permit = SessionPermit::reserve()?;
         // Enforce the existing 32-parent bound before spawning any task.
         let parent = ParentLease::begin(original)?;
-        Ok(Self::from_parent(parent, Connection::session()))
+        Ok(Self::from_parent(parent, Connection::session(), permit))
     }
 
     /// Creates the common one-way authority before original-window dispatch.
@@ -225,9 +333,13 @@ impl OwnedPortalSession {
         original: tauri::WebviewWindow,
     ) -> Result<(Self, CaptureAuthorityBinding), ParentError> {
         tokio::runtime::Handle::try_current().map_err(|_| ParentError::Unavailable)?;
+        let permit = SessionPermit::reserve()?;
         let (authority, binding) = CaptureAuthority::pair();
         let parent = ParentLease::begin_with_authority(original, Some(authority))?;
-        Ok((Self::from_parent(parent, Connection::session()), binding))
+        Ok((
+            Self::from_parent(parent, Connection::session(), permit),
+            binding,
+        ))
     }
 
     // A connector future creates exactly one dedicated connection. The same
@@ -235,6 +347,7 @@ impl OwnedPortalSession {
     fn from_parent(
         parent: ParentLease,
         connect: impl Future<Output = zbus::Result<Connection>> + Send + 'static,
+        permit: SessionPermit,
     ) -> Self {
         let authority = parent.authority();
         let (cancel, cancellation) = watch::channel(false);
@@ -259,12 +372,14 @@ impl OwnedPortalSession {
             portal: None,
             connection: None,
         };
-        let owner = RetainedTask::spawn_with_authority(work.run(connect), authority);
+        let (work, custody) = SessionCustody::new(work.run(connect), permit, authority.clone());
+        let owner = RetainedTask::spawn_with_authority(work, authority);
         let changes = shared.changed.subscribe();
         Self {
             shared,
             owner,
             changes,
+            custody,
         }
     }
 
@@ -317,11 +432,12 @@ enum PortalOwner {
 
 impl PortalOwner {
     async fn stop_and_wait(self) -> Result<PortalJoinOutcome, WorkerFailure> {
-        let mut receipt = match self {
-            Self::Acquiring(owner) => owner.retained_stop(),
-            Self::Remote(owner) => owner.retained_stop(),
-        };
-        receipt.wait().await
+        // Keep the real wrapper in this directly nested future, not in a
+        // second independently destructible Tokio retained worker.
+        Ok(match self {
+            Self::Acquiring(owner) => owner.stop_and_wait_joined().await,
+            Self::Remote(owner) => owner.stop_and_wait_joined().await,
+        })
     }
 }
 
@@ -481,8 +597,14 @@ async fn cancelled(receiver: &mut watch::Receiver<bool>) {
 pub(super) fn begin_with_test_parent(
     parent: ParentLease,
     connect: impl Future<Output = zbus::Result<Connection>> + Send + 'static,
+    permit: SessionPermit,
 ) -> OwnedPortalSession {
-    OwnedPortalSession::from_parent(parent, connect)
+    OwnedPortalSession::from_parent(parent, connect, permit)
+}
+
+#[cfg(test)]
+pub(super) fn reserve_test_session() -> Result<SessionPermit, ParentError> {
+    SessionPermit::reserve()
 }
 
 #[cfg(test)]

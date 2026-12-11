@@ -4,7 +4,15 @@
 
 当前功能盘点与重新排序的实施计划统一见 [PROJECT-ROADMAP.md](PROJECT-ROADMAP.md)。本文件以下历史阶段、旧排期和当时的待办保留为恢复证据；后续顺序以新路线图为准。
 
-## 当前状态（2026-12-11）：deab787 资格闭合；C8d2b 托管原语待新 SHA 验证
+## 当前状态（2026-12-11）：C8d2b 已普通推送；C8d2c Session 保留机制待验证
+
+`6d0dddd8544de01c5e35997b2b3dbf2840d46850` 的精确 [CI 48712663555](https://github.com/YGHFv/LanVox/actions/runs/48712663555) 四 job 全部成功。已独立核验 vault 十次、C2/C3/C4/C5、联合六案例、真实生命周期/导入与资源托管 12 案例，15 个源码哈希和实际收据一致。新 Debian 包只读检查通过，SHA256 `a9b65274909f7543b27b1cc2e70f2770fc16a0877108737faad2005ff706b47b`；未安装运行。本地证据已归档，C8d2c 仍须下一精确 SHA 验证。
+
+当前集成 [C8d2c 实际 Session 运行时资源保留](LINUX-PORTAL-SESSION.md)：在父窗口派发前预留真实独立 32 槽，直接保护实际 Owner future，Pending 销毁先撤权再保留原 future/许可；正常返回释放容量，真实 join 与清理结果仍独立。Session 直接等待原 portal joined 方法，避免真实资源被另一个 runtime task 单独销毁。新增独立容量进程及实际 GTK/Session 四状态 runtime 销毁门槛；Linux 编译、严格 lint 和原生执行待下一精确 SHA CI。容量测试不代表 32 个真实 GTK Sessions，public Tauri Busy-before-dispatch 动态覆盖仍缺失。
+
+后续仍须将实际 portal 资源交给 child、在真实 wait 后保护异步 cleanup，再完成 native 初始化、SPA raw buffer、有界帧 IPC、manager/UI。Linux 系统屏幕发送继续禁用；Wayland、D01–D12 和长期性能目标未完成。当前切片未提供这些产品能力，也未获 C5/C8d 生产批准。
+
+## 历史状态（2026-12-11）：deab787 资格闭合；C8d2b 托管原语待新 SHA 验证
 
 精确 `deab78773e057b8e2da9cdb5789582505b9a33c6` 的 [CI 48705814520](https://github.com/YGHFv/LanVox/actions/runs/48705814520) 四 job 成功。Linux Tauri 174 passed / 6 ignored，vault 十次、C2/C3/C4、联合六案例、自有进程回收及 C5 均通过。C8d2a feature clippy/build/test-build、四个有序导入案例及两份 parent-death 收据均实际核验；13 个源码哈希与精确 Git blob 匹配，runner/二进制身份相符。Debian 13,377,502 字节，只读检查通过，SHA256 `0f85279bf10e1f625d857b80daca0d834b444246f3f0dc7178f4388ef58550fb`。完整证据保存在 `.packaging/validation/deab787/`，包未安装或启动。
 

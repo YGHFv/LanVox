@@ -74,6 +74,7 @@ fn handle_with_blocked_worker() -> (
             shared: shared.clone(),
             owner,
             changes,
+            custody: CustodyObservation(watch::channel(CustodyState::Pending).1),
         },
         release_tx,
         finished_rx,
@@ -169,4 +170,106 @@ fn common_revocation_fails_closed_without_latching_an_invented_cause() {
         shared.status(),
         SessionStatus::Ended(EndReason::Portal(PortalError::SessionClosed))
     );
+}
+
+// Actual production custody mechanism; private mechanical tests do not replace
+// the separate real Session/GTK/portal runtime destruction qualification.
+#[test]
+fn custody_ready_returns_actual_output_and_drops_capture_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Witness(Arc<AtomicUsize>);
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let drops = Arc::new(AtomicUsize::new(0));
+    let witness = Witness(drops.clone());
+    let (authority, _binding) = CaptureAuthority::pair();
+    let permit = SessionPermit::reserve().unwrap();
+    let (work, observation) = SessionCustody::new(
+        async move {
+            let _witness = witness;
+            ReleaseOutcome::Unconfirmed
+        },
+        permit,
+        Some(authority.clone()),
+    );
+    let mut work = Box::pin(work);
+    assert_eq!(
+        work.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(ReleaseOutcome::Unconfirmed)
+    );
+    assert_eq!(observation.snapshot(), CustodyState::Completed);
+    assert!(!authority.is_current());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(work.permit.is_none());
+    drop(work);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[ignore = "intentional bounded quarantine; run exact in its own process"]
+fn session_custody_capacity_and_drop_matrix() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Witness {
+        drops: Arc<AtomicUsize>,
+        authority: CaptureAuthority,
+    }
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            assert!(!self.authority.is_current());
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    assert_eq!(SESSION_OUTSTANDING.load(Ordering::SeqCst), 0);
+    let (completed, retained_observer) = SessionCustody::new(
+        std::future::ready(ReleaseOutcome::Unconfirmed),
+        SessionPermit::reserve().unwrap(),
+        None,
+    );
+    assert_eq!(SESSION_OUTSTANDING.load(Ordering::SeqCst), 1);
+    let mut completed = Box::pin(completed);
+    assert_eq!(
+        completed
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(ReleaseOutcome::Unconfirmed)
+    );
+    assert_eq!(retained_observer.snapshot(), CustodyState::Completed);
+    assert_eq!(SESSION_OUTSTANDING.load(Ordering::SeqCst), 0);
+    drop(completed);
+    // Keep this observation through the full matrix; it must not own capacity.
+    let drops = Arc::new(AtomicUsize::new(0));
+    for index in 0..SESSION_LIMIT {
+        let permit = SessionPermit::reserve().unwrap();
+        let (authority, _binding) = CaptureAuthority::pair();
+        let witness = Witness {
+            drops: drops.clone(),
+            authority: authority.clone(),
+        };
+        let (work, observation) = SessionCustody::new(
+            async move {
+                let _witness = witness;
+                std::future::pending::<()>().await;
+            },
+            permit,
+            Some(authority.clone()),
+        );
+        let mut work = Box::pin(work);
+        if index % 2 == 1 {
+            assert!(work
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+        }
+        drop(work);
+        assert!(!authority.is_current());
+        assert_eq!(observation.snapshot(), CustodyState::Abandoned);
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(SESSION_OUTSTANDING.load(Ordering::SeqCst), SESSION_LIMIT);
+    assert!(matches!(SessionPermit::reserve(), Err(ParentError::Busy)));
+    assert_eq!(retained_observer.snapshot(), CustodyState::Completed);
+    println!("\nsession-custody-capacity-complete:32");
 }

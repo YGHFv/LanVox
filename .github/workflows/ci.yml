@@ -190,6 +190,14 @@ jobs:
           set -euo pipefail
           mkdir -p .packaging/linux-logs
           bash scripts/test-linux-portal-request.sh --parent-portal 2>&1 | tee .packaging/linux-logs/portal-session-tests.log
+      - name: Test session custody capacity and actual runtime teardown
+        # Two sequential exact processes, each capped at300s plus fixture cleanup.
+        timeout-minutes: 12
+        if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .packaging/linux-logs
+          bash scripts/test-linux-portal-request.sh --session-custody 2>&1 | tee .packaging/linux-logs/session-custody-tests.log
       - name: Diagnose native PipeWire FD ownership without a daemon
         id: linux_pipewire_diagnostic
         # Independent diagnostic: preserve vault/C2/C3/C4 collection. Failure

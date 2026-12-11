@@ -274,7 +274,7 @@ impl OwnedScreenCast {
         RetainedTask::spawn_with_authority(self.stop_and_wait_joined(), authority)
     }
 
-    async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
+    pub(super) async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
         self.cancel();
         match self.task.take().expect("owned cleanup task").await {
             Ok(outcome) => PortalJoinOutcome::Joined(outcome),
@@ -412,7 +412,7 @@ impl OwnedPortalRemote {
         RetainedTask::spawn_with_authority(self.stop_and_wait_joined(), authority)
     }
 
-    async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
+    pub(super) async fn stop_and_wait_joined(mut self) -> PortalJoinOutcome {
         self.cancel();
         self.lease
             .take()
