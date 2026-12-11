@@ -120,6 +120,7 @@ def coordinate(root, command, env, log, spawn_test, source_binary, source_sha, o
         report["test_prepared"] = True
         # Source's original8s begins here AFTER GTK/Tokio/factory checks.
         deadline = time.monotonic() + 8
+        report["stage"] = "source-spawn"
         source_env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home),
                       "XDG_RUNTIME_DIR": str(runtime), "PIPEWIRE_RUNTIME_DIR": str(runtime),
                       "PIPEWIRE_CONFIG_NAME": str(selected), "PIPEWIRE_DEBUG": "0",
@@ -131,12 +132,14 @@ def coordinate(root, command, env, log, spawn_test, source_binary, source_sha, o
                 pass_fds=(passed_control.fileno(),), env=source_env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr, close_fds=True)
             passed_control.close()
+            report["stage"] = "source-ready"
             kind, payload = shared.receive(control, min(deadline, time.monotonic() + 2))
             if kind != 1 or payload[8:] != bytes(24):
                 raise RuntimeError("actual SourceReady required")
             node, port = struct.unpack("!II", payload[:8])
             if node in (0, 0xffffffff) or port in (0, 0xffffffff) or node == port:
                 raise RuntimeError("source real IDs invalid")
+            report.update(stage="source-identity", source_ready={"node":node,"port":port})
             before = shared.identity(source.pid)
             if shared.sha(Path(f"/proc/{source.pid}/exe")) != source_sha:
                 raise RuntimeError("actual source executable differs")
@@ -147,18 +150,22 @@ def coordinate(root, command, env, log, spawn_test, source_binary, source_sha, o
                     raise RuntimeError("source loaded module missing")
             if before != shared.identity(source.pid):
                 raise RuntimeError("source identity changed")
+            report.update(libraries=libraries, process_identity_stable=True, executable_sha256=source_sha)
             remaining_ms = int((deadline - time.monotonic()) * 1000)
             if not 1 <= remaining_ms <= 8000:
                 raise TimeoutError("source identity total deadline")
             shared.send(bridge, bridge_record(shared, 2, struct.pack("!III20s", node, port, remaining_ms, bytes(20))))
+            report["stage"] = "helper-announce"
             announced = expected(shared, bridge, min(deadline, time.monotonic() + 2), 3)
             helper, connector = struct.unpack("!II", announced[:8])
             if (announced[8:] != bytes(24) or not 1 < helper <= 0x7fffffff
                     or connector != test.pid or helper == connector):
                 raise RuntimeError("actual Owner correlation/connector mismatch")
             # Numeric helper PID is only correlated. Never signal/wait it here.
+            report.update(stage="source-bind", helper_pid=helper, connector_pid=connector)
             bind = shared.RECORD.pack(b"LVFS", 1, 16, shared.OPERATION, shared.EPOCH, bytes(8), announced)
             shared.send(control, bind)
+            report["stage"] = "source-link-active"
             kind, payload = shared.receive(control, min(deadline, time.monotonic() + 2))
             if kind != 2 or payload[16:] != bytes(16):
                 raise RuntimeError("actual LinkActive required")
@@ -166,10 +173,12 @@ def coordinate(root, command, env, log, spawn_test, source_binary, source_sha, o
             ids = (node, port, client, input_node, input_port, link)
             if len(set(ids)) != 6 or any(value in (0, 0xffffffff) for value in ids):
                 raise RuntimeError("real source/input/link IDs invalid")
+            report.update(stage="test-stop-source", link_active={"client":client,"node":input_node,"port":input_port,"link":link})
             shared.send(bridge, bridge_record(shared, 4, payload))
             stopped = expected(shared, bridge, min(deadline, time.monotonic() + 2), 5)
             if stopped != bytes(32):
                 raise RuntimeError("StopSource reserved payload")
+            report["stage"] = "source-stopped"
             shared.send(control, shared.record(17))
             kind, payload = shared.receive(control, min(deadline, time.monotonic() + 2))
             if kind != 3:
@@ -177,6 +186,7 @@ def coordinate(root, command, env, log, spawn_test, source_binary, source_sha, o
             dequeued, queued, errors, filled = struct.unpack("!QQQQ", payload)
             if dequeued != queued or errors or not 2 <= filled < 256 or filled > dequeued:
                 raise RuntimeError("source linked queue/copy counters invalid")
+            report["stage"] = "source-wait"
             status = source.wait(timeout=max(0.001, deadline-time.monotonic()))
             if status != 0 or time.monotonic() >= deadline:
                 raise RuntimeError("actual source wait0 within original deadline required")
@@ -196,14 +206,30 @@ def coordinate(root, command, env, log, spawn_test, source_binary, source_sha, o
                           source_control_eof=True,counters={"dequeued":dequeued,"queued":queued,
                                                            "queue_errors":errors,"filled":filled})
         cleanup_runtime(runtime, runtime_parent)
+        report["stage"] = "test-terminal-eof"
         terminal_eof(bridge) # actual test has finished helper wait+original cleanup
         report.update(test_bridge_eof=True, passed=True, cleanup_required=False, runtime_removed_after_wait=True, stage="complete")
         return test
+    except BaseException as error:
+        # Fixed diagnostic class/stage only. Never log arbitrary payload or
+        # provider exception text; failure never becomes a successful receipt.
+        report["failure_type"] = type(error).__name__
+        if source is not None:
+            report["source_elapsed_ms_at_failure"] = max(0, int((time.monotonic() - (deadline - 8)) * 1000))
+        raise
     finally:
         try:
-            if source is not None and source.returncode is None:
-                source.kill() # exclusive unreaped Popen, never discovered numeric authority
-                source.wait(timeout=2)
+            if source is not None:
+                # poll/wait acts only on our exact owned Popen. A pre-cleanup
+                # negative status distinguishes an already-observed signal exit
+                # from a later rescue kill attempt; no numeric PID probe.
+                report["source_status_before_cleanup"] = source.poll()
+                report["source_cleanup_kill_attempted"] = False
+                if source.returncode is None:
+                    report["source_cleanup_kill_attempted"] = True
+                    source.kill()
+                    source.wait(timeout=2)
+                report["source_status_after_cleanup"] = source.returncode
         finally:
             for endpoint in (bridge, passed_bridge, control, passed_control):
                 endpoint.close()

@@ -66,7 +66,7 @@ def receive(channel, deadline, magic=b"LVFS"):
             for descriptor in rights:
                 os.close(descriptor)
     if ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(data) != 64:
-        raise RuntimeError("source event length/ancillary/EOF")
+        raise RuntimeError(f"source event length/ancillary/EOF (bytes={len(data)}, ancillary={len(ancillary)}, flags={flags})")
     actual_magic, version, kind, operation, epoch, reserved, payload = RECORD.unpack(data)
     if (actual_magic, version, operation, epoch, reserved) != (magic, 1, OPERATION, EPOCH, bytes(8)):
         raise RuntimeError("source event header")
