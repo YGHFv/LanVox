@@ -1,5 +1,14 @@
 # Linux 父窗口与 portal 联合会话
 
+## 当前进展（2026-12-11）：b89c240 全门槛与精确包通过；C8d2d 待新 SHA
+
+精确 `b89c240f36a76778edcbc57d35d93290cbbb27a5` 的 [CI 48724515658](https://github.com/YGHFv/LanVox/actions/runs/48724515658) 四 job 全部成功。Linux 根/legacy/Tauri 测试与严格 lint、十次独立 vault、C2/C3/C4、六项 combined、Session 容量/实际 runtime 销毁、C5 四诊断以及 child lifecycle/escrow 12 案例/FD import 四案例/两份 parent-death 收据均已实际核验。精确 Debian 只读审计通过，SHA256 `de1d230f6075f92feff792d21fb49edab3d7ba2936bcf84bd60f017419a20df0`，版本 `0.1.3`、`amd64`；未安装或启动。完整证据归档在 `.packaging/validation/b89c240/`。C5 仍是 `production_approved:false`。这闭合了此前 Android 投影测试断言修正的新 SHA 验证，不改写旧失败记录。
+
+本轮新增 [C8d2d 实际 portal 到诊断 child 交接](LINUX-PORTAL-CHILD.md)，复用原 Session 获取与清理，实际资源和同一准入额度在 child escrow 中保留，只有真实 wait 后才开始异步 cleanup；五案例含实际 ECHILD 隔离与 take 前/后 runtime 销毁。源码与 runner 已集成，但新 Linux 编译、严格 lint、原生矩阵及新精确 SHA CI/包尚待取得，不能继承 b89c240。Linux 系统屏幕发送仍禁用；生产 PipeWire/SPA 帧、有界 IPC、manager/UI、Wayland、D01–D12 和长期性能仍未完成。
+
+下文旧“当前状态”“待新 SHA”均保留为当时历史，以本段最新精确 SHA 记录为准。
+
+
 Stage24C7c 将原 GTK 父窗口租约、专用 D-Bus connection、portal actor 和 owned remote FD 纳入一个内部 `OwnedPortalSession`。精确 `123478e` 已通过 Linux 编译、严格 lint、普通 Tauri 测试（150 passed / 6 ignored）和独立联合门槛（1 passed / 0 failed / 0 ignored），六个案例完成标记与自有进程回收均已核验。该轮 Linux 根/legacy 测试另有失败，因此不是全平台通过，也没有新 Debian 包。没有新增产品命令、UI 或 Linux 系统屏幕发送，`RemoteReady` 只表示持有原 portal FD，不表示取得真实帧。
 
 ## 获取、撤销与终态

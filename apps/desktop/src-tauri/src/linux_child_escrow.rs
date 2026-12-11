@@ -244,3 +244,34 @@ pub(super) fn start<T: Send + 'static>(
 #[cfg(test)]
 #[path = "linux_child_escrow_tests.rs"]
 mod tests;
+
+// Concrete diagnostic operation, never a callback or generic mutable accessor.
+#[cfg(all(test, feature = "fd-import-fixture"))]
+impl CleanupObserver<super::linux_portal_session::child::PortalChildBundle> {
+    pub(super) fn queue_portal_import(
+        &self,
+        ticket: super::linux_portal_request::RemoteImportTicket,
+        sender: super::linux_fd_import::ArmedSender,
+    ) -> Result<super::linux_fd_import::ImportQueued, super::linux_portal_session::child::QueueError>
+    {
+        use super::linux_portal_session::child::QueueError;
+        let mut contents = self
+            .slot
+            .contents
+            .lock()
+            .map_err(|_| QueueError::CustodyUnavailable)?;
+        if contents.available
+            || self.child.snapshot() != State::Running
+            || !self.slot.authority.is_current()
+        {
+            return Err(QueueError::SessionNotReady);
+        }
+        let (bundle, _) = contents
+            .held
+            .as_mut()
+            .ok_or(QueueError::CustodyUnavailable)?;
+        // Slot -> Shared -> original parent/portal locks; no inverse acquisition
+        // exists in finalizer/take/Drop. One nonblocking send, no await/callback.
+        bundle.queue_import(ticket, sender)
+    }
+}

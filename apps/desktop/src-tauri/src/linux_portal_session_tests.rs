@@ -273,3 +273,21 @@ fn session_custody_capacity_and_drop_matrix() {
     assert_eq!(retained_observer.snapshot(), CustodyState::Completed);
     println!("\nsession-custody-capacity-complete:32");
 }
+
+#[test]
+fn shared_admission_has_one_reservation_and_observer_does_not_keep_it() {
+    let admission = Arc::new(SessionPermit::reserve().unwrap());
+    let weak = Arc::downgrade(&admission);
+    let bundle_reference = admission.clone();
+    let (mut work, observation) =
+        SessionCustody::with_admission(std::future::ready(17), admission, None);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(Pin::new(&mut work).poll(&mut cx), Poll::Ready(17));
+    assert_eq!(observation.snapshot(), CustodyState::Completed);
+    assert!(weak.upgrade().is_some(), "real bundle reservation remains");
+    drop(bundle_reference);
+    assert!(
+        weak.upgrade().is_none(),
+        "observer has no admission ownership"
+    );
+}

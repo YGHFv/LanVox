@@ -65,7 +65,7 @@ impl CustodyObservation {
 // Pending is protected; arbitrary panic-stack unwinding is not recoverable.
 struct SessionCustody<F> {
     work: Option<Pin<Box<F>>>,
-    permit: Option<SessionPermit>,
+    permit: Option<Arc<SessionPermit>>,
     authority: Option<CaptureAuthority>,
     outcome: watch::Sender<CustodyState>,
 }
@@ -73,6 +73,14 @@ impl<F> SessionCustody<F> {
     fn new(
         work: F,
         permit: SessionPermit,
+        authority: Option<CaptureAuthority>,
+    ) -> (Self, CustodyObservation) {
+        Self::with_admission(work, Arc::new(permit), authority)
+    }
+
+    fn with_admission(
+        work: F,
+        permit: Arc<SessionPermit>,
         authority: Option<CaptureAuthority>,
     ) -> (Self, CustodyObservation) {
         let (outcome, observation) = watch::channel(CustodyState::Pending);
@@ -366,11 +374,13 @@ impl OwnedPortalSession {
         // Construct the owner guard before spawn, not inside its first poll.
         let work = Owner {
             _authority_guard: AuthorityGuard::new(authority.clone()),
-            parent,
+            resources: Some(SessionResources {
+                parent,
+                portal: None,
+                connection: None,
+            }),
             shared: owner_state,
             cancel: cancellation,
-            portal: None,
-            connection: None,
         };
         let (work, custody) = SessionCustody::new(work.run(connect), permit, authority.clone());
         let owner = RetainedTask::spawn_with_authority(work, authority);
@@ -441,26 +451,13 @@ impl PortalOwner {
     }
 }
 
-struct Owner {
-    // First field drops before any original owner/connection on unwinding.
-    _authority_guard: AuthorityGuard,
+struct SessionResources {
     parent: ParentLease,
-    shared: Arc<Shared>,
-    cancel: watch::Receiver<bool>,
     portal: Option<PortalOwner>,
     connection: Option<Connection>,
 }
-
-impl Owner {
-    async fn run(
-        mut self,
-        connect: impl Future<Output = zbus::Result<Connection>>,
-    ) -> SessionCleanup {
-        let reason = self.acquire_and_wait(connect).await;
-        // An actor completion/cancellation wake can race a concrete terminal
-        // publication. Prefer the authoritative reason before latching fallback.
-        let reason = self.shared.recorded_failure().unwrap_or(reason);
-        let reason = self.shared.end(reason);
+impl SessionResources {
+    async fn cleanup(mut self, reason: EndReason, shared: &Shared) -> SessionCleanup {
         let portal = match self.portal.take() {
             Some(owner) => Some(owner.stop_and_wait().await),
             None => None,
@@ -481,7 +478,7 @@ impl Owner {
         let parent = self.parent.stop_and_wait().await;
         // Observers retain no GTK resource, but drop their permits after cleanup.
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = shared.state.lock().unwrap();
             state.parent = None;
             state.portal = None;
             state.actor = None;
@@ -493,37 +490,72 @@ impl Owner {
             parent,
         }
     }
+}
 
-    async fn acquire_and_wait(
+struct Owner {
+    // First field revokes before any original resource on ordinary unwinding.
+    _authority_guard: AuthorityGuard,
+    resources: Option<SessionResources>,
+    shared: Arc<Shared>,
+    cancel: watch::Receiver<bool>,
+}
+impl Owner {
+    async fn run(
+        mut self,
+        connect: impl Future<Output = zbus::Result<Connection>>,
+    ) -> SessionCleanup {
+        let reason = match self.acquire_remote(connect).await {
+            Ok(()) => self.wait_remote().await,
+            Err(reason) => reason,
+        };
+        let reason = self.shared.recorded_failure().unwrap_or(reason);
+        let reason = self.shared.end(reason);
+        self.resources
+            .take()
+            .expect("owned session resources")
+            .cleanup(reason, &self.shared)
+            .await
+    }
+
+    async fn acquire_remote(
         &mut self,
         connect: impl Future<Output = zbus::Result<Connection>>,
-    ) -> EndReason {
+    ) -> Result<(), EndReason> {
         let identifier = tokio::select! {
             biased;
-            _ = cancelled(&mut self.cancel) => return EndReason::Cancelled,
-            result = self.parent.await_parent() => match result {
+            _ = cancelled(&mut self.cancel) => return Err(EndReason::Cancelled),
+            result = self.resources.as_mut().expect("owned acquisition resources").parent.await_parent() => match result {
                 Ok(identifier) => identifier,
-                Err(error) => return EndReason::Parent(error),
+                Err(error) => return Err(EndReason::Parent(error)),
             },
         };
-        let Some(authorization) = self.parent.authorization(&identifier) else {
-            return EndReason::Parent(ParentError::SurfaceInvalidated);
+        let Some(authorization) = self
+            .resources
+            .as_mut()
+            .expect("owned acquisition resources")
+            .parent
+            .authorization(&identifier)
+        else {
+            return Err(EndReason::Parent(ParentError::SurfaceInvalidated));
         };
         self.shared.state.lock().unwrap().parent = Some(authorization.clone());
         self.shared.advance(SessionStatus::Connecting);
         let connection = tokio::select! {
             biased;
-            _ = cancelled(&mut self.cancel) => return EndReason::Cancelled,
-            _ = authorization.original_invalidated() => return EndReason::Parent(ParentError::SurfaceInvalidated),
+            _ = cancelled(&mut self.cancel) => return Err(EndReason::Cancelled),
+            _ = authorization.original_invalidated() => return Err(EndReason::Parent(ParentError::SurfaceInvalidated)),
             result = tokio::time::timeout(CONNECT_TIMEOUT, connect) => match result {
                 Ok(Ok(connection)) => connection,
-                Ok(Err(_)) => return EndReason::ConnectionFailed,
-                Err(_) => return EndReason::ConnectionTimedOut,
+                Ok(Err(_)) => return Err(EndReason::ConnectionFailed),
+                Err(_) => return Err(EndReason::ConnectionTimedOut),
             },
         };
-        self.connection = Some(connection.clone());
+        self.resources
+            .as_mut()
+            .expect("owned acquisition resources")
+            .connection = Some(connection.clone());
         if let Some(reason) = self.shared.recorded_failure() {
-            return reason;
+            return Err(reason);
         }
         let operation = match OwnedScreenCast::start_remote_with_authority(
             connection,
@@ -531,7 +563,7 @@ impl Owner {
             self.shared.authority.clone(),
         ) {
             Ok(operation) => operation,
-            Err(error) => return EndReason::Portal(error),
+            Err(error) => return Err(EndReason::Portal(error)),
         };
         let mut observation = operation.observe();
         let mut completion = operation.observe_completion();
@@ -540,37 +572,84 @@ impl Owner {
             state.portal = Some(observation.clone());
             state.actor = Some(completion.clone());
         }
-        self.portal = Some(PortalOwner::Acquiring(operation));
+        self.resources
+            .as_mut()
+            .expect("owned acquisition resources")
+            .portal = Some(PortalOwner::Acquiring(operation));
         self.shared.advance(SessionStatus::AcquiringRemote);
         loop {
             if let Some(reason) = self.shared.recorded_failure() {
-                return reason;
+                return Err(reason);
             }
             match observation.status() {
-                PortalStatus::Ended(error) => return EndReason::Portal(error),
+                PortalStatus::Ended(error) => return Err(EndReason::Portal(error)),
                 PortalStatus::Ready(_)
-                    if matches!(self.portal, Some(PortalOwner::Acquiring(_))) =>
+                    if matches!(
+                        self.resources
+                            .as_mut()
+                            .expect("owned acquisition resources")
+                            .portal,
+                        Some(PortalOwner::Acquiring(_))
+                    ) =>
                 {
                     // Recheck immediately before transfer and again after it.
                     if let Some(reason) = self.shared.recorded_failure() {
-                        return reason;
+                        return Err(reason);
                     }
-                    let Some(PortalOwner::Acquiring(operation)) = self.portal.take() else {
+                    let Some(PortalOwner::Acquiring(operation)) = self
+                        .resources
+                        .as_mut()
+                        .expect("owned acquisition resources")
+                        .portal
+                        .take()
+                    else {
                         unreachable!()
                     };
                     match operation.try_into_remote_retained() {
-                        Ok(remote) => self.portal = Some(PortalOwner::Remote(remote)),
+                        Ok(remote) => {
+                            self.resources
+                                .as_mut()
+                                .expect("owned acquisition resources")
+                                .portal = Some(PortalOwner::Remote(remote))
+                        }
                         Err((operation, error)) => {
-                            self.portal = Some(PortalOwner::Acquiring(operation));
-                            return EndReason::Portal(error);
+                            self.resources
+                                .as_mut()
+                                .expect("owned acquisition resources")
+                                .portal = Some(PortalOwner::Acquiring(operation));
+                            return Err(EndReason::Portal(error));
                         }
                     }
                     if let Some(reason) = self.shared.recorded_failure() {
-                        return reason;
+                        return Err(reason);
                     }
                     self.shared.advance(SessionStatus::RemoteReady);
+                    return Ok(());
                 }
                 _ => {}
+            }
+            tokio::select! {
+                biased;
+                _ = cancelled(&mut self.cancel) => return Err(EndReason::Cancelled),
+                _ = authorization.original_invalidated() => return Err(EndReason::Parent(ParentError::SurfaceInvalidated)),
+                _ = completion.terminated() => return Err(self.shared.recorded_failure().unwrap_or(EndReason::PortalActorTerminated)),
+                _ = observation.changed() => {},
+            }
+        }
+    }
+
+    async fn wait_remote(&mut self) -> EndReason {
+        let (authorization, mut observation, mut completion) = {
+            let state = self.shared.state.lock().unwrap();
+            (
+                state.parent.clone().expect("acquired original parent"),
+                state.portal.clone().expect("acquired original portal"),
+                state.actor.clone().expect("acquired original actor"),
+            )
+        };
+        loop {
+            if let Some(reason) = self.shared.recorded_failure() {
+                return reason;
             }
             tokio::select! {
                 biased;
@@ -610,3 +689,7 @@ pub(super) fn reserve_test_session() -> Result<SessionPermit, ParentError> {
 #[cfg(test)]
 #[path = "linux_portal_session_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "fd-import-fixture"))]
+#[path = "linux_portal_session_child.rs"]
+pub(super) mod child;

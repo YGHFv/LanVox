@@ -107,7 +107,10 @@ def main():
     parser.add_argument("--linux-ci-tools-ready", action="store_true", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fd-import", action="store_true")
+    parser.add_argument("--portal-child", action="store_true")
     args = parser.parse_args()
+    if args.portal_child and not args.fd_import:
+        parser.error("--portal-child requires --fd-import")
     root = Path(__file__).resolve().parents[1]
     if sys.platform != "linux" or not (root / ".git").exists():
         raise SystemExit("Linux checkout required")
@@ -189,6 +192,16 @@ def main():
                     "apps/desktop/src-tauri/src/linux_child_import.rs",
                     "apps/desktop/src-tauri/src/linux_child_import_tests.rs",
                     "apps/desktop/src-tauri/src/bin/lanvox-fd-import-fixture.rs",
+                ])
+            if args.portal_child:
+                sources.extend([
+                    "apps/desktop/src-tauri/src/linux_portal_session.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_session_child.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_session_tests.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_parent.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_request.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_request_tests.rs",
+                    "scripts/test-linux-portal-request.sh",
                 ])
             evidence["source_sha256"] = {p: sha(root / p) for p in sources}
             commands = evidence["commands"]
@@ -287,6 +300,37 @@ def main():
                 if receipt.get("executable_sha256") != sha(import_fixture):
                     raise RuntimeError("import parent-death executable identity mismatch")
                 evidence["fd_import_parent_death_passed"] = True
+            if args.portal_child:
+                run([str(test), "linux_fd_import::fixture::armed_tests::", "--test-threads=1"],
+                    output / "armed-parser.log", 30, commands, env)
+                text = (output / "armed-parser.log").read_text(encoding="utf-8")
+                if len(re.findall(r"^test result: ok\. 3 passed; 0 failed; 0 ignored;", text, re.M)) != 1:
+                    raise RuntimeError("actual three-case ARMED parser evidence missing")
+                admission_test = "linux_portal_session::tests::shared_admission_has_one_reservation_and_observer_does_not_keep_it"
+                run([str(test), admission_test, "--exact", "--test-threads=1"],
+                    output / "shared-admission.log", 30, commands, env)
+                text = (output / "shared-admission.log").read_text(encoding="utf-8")
+                if len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", text, re.M)) != 1:
+                    raise RuntimeError("actual shared Session admission evidence missing")
+                evidence["armed_parser_passed"] = True
+                evidence["shared_admission_passed"] = True
+                expected = {
+                    "test": "linux_portal_request::tests::private_x11_parent_portal_child_handoff",
+                    "test_sha256": evidence["executables"][test.name],
+                    "helper_sha256": evidence["executables"][import_fixture.name],
+                    "cases": ["explicit-stop", "spawn-rollback", "runtime-before-take", "runtime-after-take",
+                              "ambiguous-wait"],
+                    "owned_processes_reaped": True, "production_approved": False,
+                }
+                run(["bash", str(root / "scripts/test-linux-portal-request.sh"), "--portal-child",
+                     str(test), expected["test_sha256"], str(import_fixture), expected["helper_sha256"]],
+                    output / "portal-child-matrix.log", 340, commands, env)
+                text = (output / "portal-child-matrix.log").read_text(encoding="utf-8")
+                rows = re.findall(r"^portal-child-runner-receipt:([^\r\n]*)$", text, re.M)
+                if len(rows) != 1 or json.loads(rows[0]) != expected:
+                    raise RuntimeError("portal child actual runner receipt mismatch")
+                evidence["portal_child"] = expected
+                evidence["portal_child_matrix_passed"] = True
             evidence["passed"] = True
         except BaseException as error:
             evidence["failure"] = f"{type(error).__name__}: {error}"

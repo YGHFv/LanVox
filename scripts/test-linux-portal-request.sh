@@ -9,6 +9,8 @@ command -v python3 >/dev/null || { printf 'Missing preinstalled python3.\n' >&2;
 repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 exec python3 - "$repo" "$@" <<'PY'
 import ctypes
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -22,21 +24,30 @@ import time
 from xml.sax.saxutils import escape
 
 options = sys.argv[2:]
+portal_child = bool(options and options[0] == "--portal-child")
+child_inputs = None
+if portal_child and options != ["--portal-child", "--self-test"]:
+    if len(options) != 5:
+        raise SystemExit("Use --portal-child TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256")
+    child_inputs = options[1:]
+    options = ["--portal-child"]
 parent_x11 = "--parent-x11" in options
 parent_portal = "--parent-portal" in options
 session_custody = "--session-custody" in options
-with_x11 = parent_x11 or parent_portal or session_custody
+with_x11 = parent_x11 or parent_portal or session_custody or portal_child
 remote_fd = "--remote-fd" in options
 if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"],
                    ["--remote-fd"], ["--remote-fd", "--self-test"],
                    ["--parent-portal"], ["--parent-portal", "--self-test"],
-                   ["--session-custody"], ["--session-custody", "--self-test"]):
-    raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal | --session-custody] [--self-test]")
+                   ["--session-custody"], ["--session-custody", "--self-test"],
+                   ["--portal-child"], ["--portal-child", "--self-test"]):
+    raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal | --session-custody | --portal-child TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256] [--self-test]")
 kind = "parent" if with_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
 # Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
-TEST = ("linux_portal_request::tests::private_x11_parent_portal_session_runtime_custody" if session_custody else
+TEST = ("linux_portal_request::tests::private_x11_parent_portal_child_handoff" if portal_child else
+        "linux_portal_request::tests::private_x11_parent_portal_session_runtime_custody" if session_custody else
         "linux_portal_request::tests::private_x11_parent_portal_session_lifecycle" if parent_portal else
         "linux_portal_parent::tests::private_x11_parent_lifecycle" if parent_x11 else
         "linux_portal_request::tests::private_bus_owned_remote_fd_lifecycle" if remote_fd else
@@ -52,6 +63,40 @@ os.umask(0o077)
 def require(ok, message):
     if not ok:
         raise RuntimeError(message)
+
+
+def checked_child_executables():
+    require(child_inputs is not None, "Missing compiled child fixture identity")
+    paths = []
+    for supplied, expected in zip(child_inputs[::2], child_inputs[1::2]):
+        path = Path(supplied)
+        require(path.is_absolute() and path.resolve(strict=True) == path and
+                not path.is_symlink() and path.is_file(), "Invalid compiled executable path")
+        relative = path.relative_to(repo / ".packaging")
+        require(len(relative.parts) >= 4 and
+                relative.parts[0].startswith("owner-lifecycle-ci-") and
+                relative.parts[1] == "target", "Executable outside diagnostic target")
+        mode = path.stat()
+        require(mode.st_uid == os.getuid() and mode.st_nlink == 1 and
+                mode.st_mode & 0o7022 == 0 and
+                os.access(path, os.X_OK), "Executable owner/mode mismatch")
+        current = repo / ".packaging"
+        for component in relative.parts[:-1]:
+            current = current / component
+            directory = current.lstat()
+            require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.getuid() and
+                    directory.st_mode & 0o022 == 0,
+                    "Executable parent must be an owned, non-writable real directory")
+        require(re.fullmatch(r"[0-9a-f]{64}", expected), "Invalid executable SHA256")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        require(digest.hexdigest() == expected, "Compiled executable SHA256 mismatch")
+        paths.append(path)
+    require(paths[0] != paths[1] and paths[1].name == "lanvox-fd-import-fixture",
+            "Unexpected helper identity")
+    return paths
 
 
 def owned_directory(path):
@@ -94,7 +139,8 @@ def fixture_env(fixture):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("DBUS_", "XDG_", "LANVOX_PORTAL_TEST_", "LANVOX_PARENT_TEST_")) and
            key not in ("DISPLAY", "WAYLAND_DISPLAY", "GNOME_KEYRING_CONTROL",
-                       "GNOME_KEYRING_PID", "SSH_AUTH_SOCK", "GDK_BACKEND", "XAUTHORITY")}
+                       "GNOME_KEYRING_PID", "SSH_AUTH_SOCK", "GDK_BACKEND", "XAUTHORITY",
+                       "LANVOX_FD_IMPORT_FIXTURE_BIN")}
     # Toolchain/cache remain available; application HOME/config remain isolated.
     original_home = Path(os.environ["HOME"])
     env["CARGO_HOME"] = os.environ.get("CARGO_HOME", str(original_home / ".cargo"))
@@ -243,7 +289,7 @@ def cleanup_child(child, identity):
 
 
 def run():
-    for tool in ("dbus-daemon", "dbus-send", "cargo") + (("Xvfb",) if with_x11 else ()):
+    for tool in ("dbus-daemon", "dbus-send") + (() if portal_child else ("cargo",)) + (("Xvfb",) if with_x11 else ()):
         require(shutil.which(tool), f"Missing preinstalled tool: {tool}")
     # Become subreaper before starting any owned process; nothing is installed.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -253,8 +299,11 @@ def run():
     available = re.search(r"^MemAvailable:\s+(\d+) kB$", mem, re.MULTILINE)
     require(available and int(available[1]) >= 4194304, "Need 4 GiB available RAM")
     require(shutil.disk_usage(repo).free >= 20 * 1024**3, "Need 20 GiB free disk")
+    compiled = checked_child_executables() if portal_child else None
     fixture = make_fixture()
     env = fixture_env(fixture)
+    if compiled:
+        env["LANVOX_FD_IMPORT_FIXTURE_BIN"] = str(compiled[1])
     children = []
     pending = fixture / "process-cleanup-pending"
     result = 1
@@ -336,6 +385,10 @@ def run():
                 command = ["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
                            "--locked", "-p", "lanvox-desktop", test_name, "--", "--ignored", "--exact",
                            "--test-threads=1", "--nocapture"]
+                if portal_child:
+                    checked_child_executables()
+                    command = [str(compiled[0]), test_name, "--ignored", "--exact",
+                               "--test-threads=1", "--nocapture"]
                 print(f"Running one opt-in test on verified private bus PID {bus.pid}: {test_name}", flush=True)
                 with (fixture / log_name).open("wb") as log:
                     child = spawn_owned(command, children, cwd=repo, env=env, stdout=log,
@@ -355,6 +408,16 @@ def run():
                             "Portal lifecycle Cargo gate failed")
                     require(re.search(rb"test result: ok\. 1 passed; 0 failed;", output),
                             "Exact ignored filter did not run exactly one passing test")
+                    if portal_child:
+                        require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
+                                               output, re.MULTILINE)) == 1,
+                                "Exact portal child matrix summary missing")
+                        cases = re.findall(rb"^portal-child-case-complete:([^\r\n]*)$",
+                                           output, re.MULTILINE)
+                        require(cases == [b"explicit-stop", b"spawn-rollback", b"runtime-before-take",
+                                          b"runtime-after-take", b"ambiguous-wait"],
+                                "Ordered portal child cases missing")
+                        checked_child_executables()
                     if session_custody:
                         require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
                                                output, re.MULTILINE)) == 1,
@@ -417,6 +480,13 @@ def run():
             print(f"Fixture retained for unconfirmed cleanup: {fixture}", file=sys.stderr)
     require(result == 0, "Private portal lifecycle gate did not pass with confirmed cleanup")
     print(f"Isolated Linux {kind} lifecycle gate passed; owned processes reaped.")
+    if portal_child:
+        print("portal-child-runner-receipt:" + json.dumps({
+            "test": TEST, "test_sha256": child_inputs[1], "helper_sha256": child_inputs[3],
+            "cases": ["explicit-stop", "spawn-rollback", "runtime-before-take", "runtime-after-take",
+                      "ambiguous-wait"],
+            "owned_processes_reaped": True, "production_approved": False,
+        }, sort_keys=True), flush=True)
 
 
 def interrupted(signum, _frame):

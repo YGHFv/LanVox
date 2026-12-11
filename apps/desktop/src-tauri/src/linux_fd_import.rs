@@ -4,7 +4,7 @@
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::io::{fcntl_getfd, Errno, FdFlags};
 use rustix::net::{
@@ -88,8 +88,16 @@ impl ImportSender {
         identity: ImportIdentity,
         resource: OwnedFd,
     ) -> Result<ImportQueued, ImportError> {
+        self.send_core(identity, resource.as_fd())
+    }
+
+    fn send_core(
+        self,
+        identity: ImportIdentity,
+        resource: BorrowedFd<'_>,
+    ) -> Result<ImportQueued, ImportError> {
         let bytes = identity.record();
-        let descriptors = [resource.as_fd()];
+        let descriptors = [resource];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut ancillary = SendAncillaryBuffer::new(&mut space);
         if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors)) {
@@ -104,8 +112,27 @@ impl ImportSender {
         if count != RECORD_LEN {
             return Err(ImportError::UnexpectedSendLength);
         }
-        // self and resource drop exactly once; no retry even after errors.
+        // Sender always drops; caller retains the borrowed resource. No retry.
         Ok(ImportQueued)
+    }
+}
+
+// Only the actual parser creates ArmedSender; no caller readiness boolean.
+#[cfg(all(test, feature = "fd-import-fixture"))]
+pub(super) enum ArmAttempt {
+    Pending(ImportSender),
+    Armed(ArmedSender),
+}
+#[cfg(all(test, feature = "fd-import-fixture"))]
+pub(super) struct ArmedSender(ImportSender);
+#[cfg(all(test, feature = "fd-import-fixture"))]
+impl ArmedSender {
+    pub(super) fn queue_borrowed(
+        self,
+        identity: ImportIdentity,
+        resource: BorrowedFd<'_>,
+    ) -> Result<ImportQueued, ImportError> {
+        self.0.send_core(identity, resource)
     }
 }
 

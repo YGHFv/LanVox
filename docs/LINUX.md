@@ -1,5 +1,14 @@
 # Linux 桌面构建与原生集成
 
+## 当前进展（2026-12-11）：b89c240 全门槛与精确包通过；C8d2d 待新 SHA
+
+精确 `b89c240f36a76778edcbc57d35d93290cbbb27a5` 的 [CI 48724515658](https://github.com/YGHFv/LanVox/actions/runs/48724515658) 四 job 全部成功。Linux 根/legacy/Tauri 测试与严格 lint、十次独立 vault、C2/C3/C4、六项 combined、Session 容量/实际 runtime 销毁、C5 四诊断以及 child lifecycle/escrow 12 案例/FD import 四案例/两份 parent-death 收据均已实际核验。精确 Debian 只读审计通过，SHA256 `de1d230f6075f92feff792d21fb49edab3d7ba2936bcf84bd60f017419a20df0`，版本 `0.1.3`、`amd64`；未安装或启动。完整证据归档在 `.packaging/validation/b89c240/`。C5 仍是 `production_approved:false`。这闭合了此前 Android 投影测试断言修正的新 SHA 验证，不改写旧失败记录。
+
+本轮新增 [C8d2d 实际 portal 到诊断 child 交接](LINUX-PORTAL-CHILD.md)，复用原 Session 获取与清理，实际资源和同一准入额度在 child escrow 中保留，只有真实 wait 后才开始异步 cleanup；五案例含实际 ECHILD 隔离与 take 前/后 runtime 销毁。源码与 runner 已集成，但新 Linux 编译、严格 lint、原生矩阵及新精确 SHA CI/包尚待取得，不能继承 b89c240。Linux 系统屏幕发送仍禁用；生产 PipeWire/SPA 帧、有界 IPC、manager/UI、Wayland、D01–D12 和长期性能仍未完成。
+
+下文旧“当前状态”“待新 SHA”均保留为当时历史，以本段最新精确 SHA 记录为准。
+
+
 ## 当前状态（2026-12-11）：b7c7dfc 的 C8d2c 门槛通过；Tauri 存量测试失败
 
 精确 `b7c7dfc94df7327c5370806ce6acfa9679b0cd5a` 的 [CI 48718594581](https://github.com/YGHFv/LanVox/actions/runs/48718594581) 四 job 已结束：Windows、Android 与 Docker 成功；Linux Tauri 测试 **174 passed / 1 failed / 8 ignored**。唯一失败为 `android_screen_share::native::policy_tests::exact_nonce_wrong_generation_consumes_original_and_wrong_nonce_preserves_it`，它把非阻塞提交必须立即成功写成硬断言。Linux 严格 Tauri lint、C8d2c 32 槽容量及四状态 GTK/Session runtime 销毁、C8d1 lifecycle/import、portal/GTK 联合与 C2/C3/C4/C5 诊断均实际成功；vault 因 Tauri 测试前置失败而 skipped，Debian 构建/上传 skipped，本 SHA 没有新包。

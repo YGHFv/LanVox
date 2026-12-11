@@ -3218,3 +3218,305 @@ fn private_x11_parent_portal_session_runtime_custody() {
     }
     application.quit();
 }
+
+// Each runtime-loss case deliberately retains real resources. Separate process
+// from every old matrix; only this fixture owns the GTK registry.
+#[cfg(feature = "fd-import-fixture")]
+#[test]
+#[ignore = "requires isolated owned Xvfb/bus plus exact fd-import fixture binary"]
+fn private_x11_parent_portal_child_handoff() {
+    use crate::linux_child_lifetime::{CleanupReceipt, State as ChildState};
+    use crate::linux_portal_parent::{
+        combined_fixture::TestParentOwner, release_all_on_main_thread,
+    };
+    use crate::linux_portal_session::{child, reserve_test_session, CustodyState};
+    use gtk::prelude::ApplicationExt;
+    use std::io::{ErrorKind, Read};
+    use std::path::PathBuf;
+    use tokio::io::AsyncReadExt;
+
+    let executable =
+        PathBuf::from(std::env::var_os("LANVOX_FD_IMPORT_FIXTURE_BIN").expect("explicit helper"));
+    assert!(executable.is_absolute());
+    let metadata = std::fs::symlink_metadata(&executable).unwrap();
+    assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+    let missing = executable.with_extension("deliberately-missing-handoff-fixture");
+    assert!(!missing.exists());
+    let application = TestParentOwner::application(); // own runner guards before GTK
+    assert_eq!(child::admitted_sessions(), 0);
+    let mut retained = 0;
+    for case in [
+        "explicit-stop",
+        "spawn-rollback",
+        "runtime-before-take",
+        "runtime-after-take",
+        "ambiguous-wait",
+    ] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let permit = reserve_test_session().unwrap(); // BEFORE dispatch/connect
+        assert_eq!(child::admitted_sessions(), retained + 1);
+        let (authority, _binding) = CaptureAuthority::pair();
+        let (mut parent, lease) =
+            TestParentOwner::begin_with_authority(&application, Some(authority.clone()));
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        let fake = runtime.block_on(FakePortal::start_with_parent(
+            &address,
+            Behavior {
+                hold_close: true,
+                ..Default::default()
+            },
+            parent.expected_parent().to_owned(),
+        ));
+        let session = {
+            let _entered = runtime.enter();
+            child::begin(
+                lease,
+                async move { Ok(connect(&address).await) },
+                permit,
+                if case == "spawn-rollback" {
+                    missing.clone()
+                } else {
+                    executable.clone()
+                },
+                if case == "ambiguous-wait" {
+                    crate::linux_child_lifetime::TestFault::StealExactWait
+                } else {
+                    crate::linux_child_lifetime::TestFault::None
+                },
+            )
+        };
+        let custody = session.observe_custody();
+        let mut receipt = session.observe_cleanup();
+        let mut observation = runtime.block_on(combined_drive(&mut parent, async {
+            loop {
+                if let Some(child) = session.child() {
+                    break child;
+                }
+                assert!(
+                    receipt.snapshot().is_none(),
+                    "unexpected pre-child rollback"
+                );
+                tokio::task::yield_now().await;
+            }
+        }));
+        let mut retained_peer = None;
+        if case != "spawn-rollback" {
+            runtime.block_on(combined_drive(&mut parent, async {
+                loop {
+                    match session.startup() {
+                        child::Startup::Queued => break,
+                        child::Startup::NotStarted => tokio::task::yield_now().await,
+                        other => panic!("actual import failed: {other:?}"),
+                    }
+                }
+            }));
+            let mut peers = runtime.block_on(async { take_remote_peers(&fake) });
+            assert_eq!(peers.len(), 1);
+            let mut peer = peers.pop().unwrap();
+            runtime.block_on(combined_drive(&mut parent, async {
+                let mut token = [0; 3];
+                peer.read_exact(&mut token).await.unwrap();
+                assert_eq!(
+                    &token, b"CAP",
+                    "actual portal-returned capability reached child"
+                );
+            }));
+            retained_peer = Some(peer.into_std().unwrap());
+            assert!(authority.is_current());
+            assert_eq!(observation.snapshot(), ChildState::Running);
+            assert_eq!(fake.observed.session_closes.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(
+            fake.observed.actual_parent.lock().unwrap().as_deref(),
+            Some(parent.expected_parent())
+        );
+        assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+        assert!(parent.registered());
+        assert_eq!(parent.release_commands(), 0);
+
+        if case != "runtime-before-take" && case != "ambiguous-wait" {
+            if case != "spawn-rollback" {
+                session.cancel();
+            }
+            runtime.block_on(combined_drive(
+                &mut parent,
+                fake.observed.entered.notified(),
+            ));
+            let state = observation.snapshot();
+            let ChildState::Finished {
+                child: actual,
+                cleanup: CleanupReceipt::ReturnedOk,
+            } = state
+            else {
+                panic!("held Close requires actual finished wait before local cleanup: {state:?}");
+            };
+            if case == "spawn-rollback" {
+                assert!(!actual.spawned && !actual.reaped());
+            } else {
+                assert!(actual.spawned && actual.reaped());
+            }
+            assert!(!authority.is_current());
+            assert_eq!(parent.release_commands(), 0);
+            assert!(parent.registered());
+            assert!(receipt.snapshot().is_none());
+            // Remote.cancel already drops original FD; child has actually reaped.
+            runtime.block_on(combined_drive(&mut parent, async {
+                if let Some(peer) = retained_peer.take() {
+                    remote_eof(tokio::net::UnixStream::from_std(peer).unwrap()).await;
+                } else {
+                    let peers = take_remote_peers(&fake);
+                    assert_eq!(peers.len(), 1);
+                    for peer in peers {
+                        remote_eof(peer).await;
+                    }
+                }
+            }));
+        }
+
+        if matches!(case, "explicit-stop" | "spawn-rollback") {
+            fake.observed.release.send_replace(true);
+            let result = runtime
+                .block_on(combined_drive(&mut parent, receipt.wait()))
+                .unwrap();
+            assert!(matches!(
+                result.child,
+                Some(ChildState::Finished {
+                    cleanup: CleanupReceipt::ReturnedOk,
+                    ..
+                })
+            ));
+            if case == "explicit-stop" {
+                assert_eq!(result.startup, child::Startup::Queued);
+            } else {
+                assert_ne!(result.startup, child::Startup::Queued);
+            }
+            let cleanup = result
+                .cleanup
+                .expect("actual asynchronous cleanup returned");
+            let expected_reason = if case == "explicit-stop" {
+                crate::linux_portal_session::EndReason::Cancelled
+            } else {
+                crate::linux_portal_session::EndReason::SupervisorFailed
+            };
+            combined_cleanup(cleanup, expected_reason, &fake);
+            assert_eq!(custody.snapshot(), CustodyState::Completed);
+            assert_eq!(parent.release_commands(), 1);
+            assert!(!parent.registered());
+            assert_eq!(child::admitted_sessions(), retained);
+            runtime.block_on(fake.close());
+            parent.finish();
+            drop(session);
+            drop(runtime);
+        } else if case == "ambiguous-wait" {
+            // Release the exact helper's exchange after CAP and the original
+            // ownership assertions. Its competing wait does not run Plan's
+            // deadline loop; do not depend on the 7s hold-received sleep here.
+            let peer = retained_peer.take().unwrap();
+            let mut peer =
+                runtime.block_on(async { tokio::net::UnixStream::from_std(peer).unwrap() });
+            runtime.block_on(combined_drive(&mut parent, async {
+                use tokio::io::AsyncWriteExt;
+                peer.write_all(b"ACK").await.unwrap();
+            }));
+            retained_peer = Some(peer.into_std().unwrap());
+            let result = runtime
+                .block_on(combined_drive(&mut parent, receipt.wait()))
+                .unwrap();
+            let ChildState::Finished {
+                child: actual,
+                cleanup,
+            } = observation.snapshot()
+            else {
+                panic!(
+                    "actual child owner did not finish: {:?}",
+                    observation.snapshot()
+                );
+            };
+            assert!(actual.spawned && !actual.reaped());
+            assert_eq!(actual.wait_error, Some(libc::ECHILD));
+            assert!(!actual.kill_attempted);
+            assert_eq!(cleanup, CleanupReceipt::Quarantined);
+            assert!(matches!(
+                result.child,
+                Some(ChildState::Finished {
+                    cleanup: CleanupReceipt::Quarantined,
+                    ..
+                })
+            ));
+            assert_eq!(result.startup, child::Startup::Queued);
+            assert!(
+                result.cleanup.is_none(),
+                "unconfirmed wait cannot start portal cleanup"
+            );
+            assert_eq!(custody.snapshot(), CustodyState::Completed);
+            assert!(!authority.is_current());
+            assert!(parent.registered());
+            assert_eq!(parent.release_commands(), 0);
+            assert_eq!(fake.observed.session_closes.load(Ordering::Relaxed), 0);
+            assert_eq!(child::admitted_sessions(), retained + 1);
+            let mut peer = retained_peer.take().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                Read::read(&mut peer, &mut [0; 1]).unwrap_err().kind(),
+                ErrorKind::WouldBlock,
+                "unconfirmed child wait retains original portal FD"
+            );
+            // The fixture explicitly dismantles GTK/runtime state. It does not
+            // publish SessionCleanup or release the quarantined SessionPermit.
+            drop(session);
+            release_all_on_main_thread().unwrap();
+            parent.finish();
+            runtime.block_on(fake.close());
+            drop(runtime);
+        } else {
+            assert_eq!(custody.snapshot(), CustodyState::Pending);
+            drop(runtime); // no status/cancel rescue for the before-take case
+            assert!(!authority.is_current());
+            assert_eq!(custody.snapshot(), CustodyState::Abandoned);
+            assert!(matches!(receipt.snapshot(), Some(Err(_))));
+            let cleanup_runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let state = cleanup_runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(4), observation.finished())
+                    .await
+                    .unwrap()
+            });
+            assert!(
+                matches!(state, ChildState::Finished { child: actual, cleanup: CleanupReceipt::ReturnedOk } if actual.reaped())
+            );
+            parent.pump();
+            assert!(parent.registered());
+            assert_eq!(parent.release_commands(), 0);
+            if case == "runtime-before-take" {
+                let mut peer = retained_peer.take().unwrap();
+                peer.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    Read::read(&mut peer, &mut [0; 1]).unwrap_err().kind(),
+                    ErrorKind::WouldBlock,
+                    "actual reaped child does not close original remote kept in escrow"
+                );
+            }
+            retained += 1;
+            assert_eq!(child::admitted_sessions(), retained);
+            // Explicit test-only teardown; never manufacture Session cleanup.
+            release_all_on_main_thread().unwrap();
+            parent.finish();
+            drop(session);
+            cleanup_runtime.block_on(async {
+                assert!(fake
+                    .task
+                    .await
+                    .expect_err("original runtime gone")
+                    .is_cancelled());
+                drop(fake.connection);
+            });
+        }
+        println!("\nportal-child-case-complete:{case}");
+    }
+    application.quit();
+}
