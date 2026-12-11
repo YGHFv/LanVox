@@ -152,6 +152,7 @@ def main():
     parser.add_argument("--portal-child", action="store_true")
     parser.add_argument("--native-init", action="store_true")
     parser.add_argument("--native-source", action="store_true")
+    parser.add_argument("--native-stream", action="store_true")
     args = parser.parse_args()
     if args.portal_child and not args.fd_import:
         parser.error("--portal-child requires --fd-import")
@@ -159,6 +160,8 @@ def main():
         parser.error("--native-init requires --portal-child and --fd-import")
     if args.native_source and not args.native_init:
         parser.error("--native-source requires --native-init")
+    if args.native_stream and not args.native_source:
+        parser.error("--native-stream requires --native-source")
     root = Path(__file__).resolve().parents[1]
     if sys.platform != "linux" or not (root / ".git").exists():
         raise SystemExit("Linux checkout required")
@@ -258,9 +261,11 @@ def main():
                 sources.extend([
                     "apps/desktop/src-tauri/build.rs",
                     "apps/desktop/src-tauri/src/linux_native_control.rs",
+                    "apps/desktop/src-tauri/src/linux_fixed_control.rs",
                     "apps/desktop/src-tauri/src/linux_native_init_fixture.rs",
                     "apps/desktop/src-tauri/src/native/native-init.c",
                     "apps/desktop/src-tauri/src/native/native-init.h",
+                    "apps/desktop/src-tauri/src/native/native-stream.inc",
                     "scripts/pipewire-qualification/run-diagnostic.py",
                     "scripts/pipewire-qualification/snapshot-native.py",
                     "scripts/pipewire-qualification/client-diagnostic.conf",
@@ -273,6 +278,15 @@ def main():
                     "scripts/pipewire-qualification/source-bootstrap.conf",
                     "scripts/pipewire-qualification/run-source-bootstrap.py",
                 ])
+            if args.native_stream:
+                sources.extend([
+                    "apps/desktop/src-tauri/src/linux_stream_control.rs",
+                    "apps/desktop/src-tauri/src/linux_stream_bridge.rs",
+                    "apps/desktop/src-tauri/src/linux_native_stream_fixture.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_raw_stream_test.rs",
+                    "scripts/pipewire-qualification/stream-client.conf",
+                    "scripts/pipewire-qualification/run-raw-stream.py",
+                ])
             evidence["source_sha256"] = {p: sha(root / p) for p in sources}
             commands = evidence["commands"]
             run(["rustc", "--version"], output / "rustc.log", 15, commands, env)
@@ -282,6 +296,7 @@ def main():
             target = output / "target"
             common = ["--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked",
                       "--target-dir", str(target), "--features",
+                      "native-stream-fixture" if args.native_stream else
                       "native-source-fixture" if args.native_source else
                       "native-init-fixture" if args.native_init else
                       "fd-import-fixture" if args.fd_import else "owner-lifecycle-fixture"]
@@ -520,6 +535,43 @@ def main():
                         raise RuntimeError("actual source bootstrap case evidence incomplete")
                 evidence["source_bootstrap"] = expected_source
                 evidence["source_bootstrap_matrix_passed"] = True
+            if args.native_stream:
+                for basename, protocol_test in [
+                    ("stream-control", "linux_stream_control::tests::actual_seqpacket_stream_control_matrix"),
+                    ("stream-bridge", "linux_stream_bridge::tests::strict_bridge_metadata_and_phase_records"),
+                ]:
+                    run([str(test), protocol_test, "--exact", "--test-threads=1"],
+                        output / (basename + ".log"), 30, commands, env)
+                    text = (output / (basename + ".log")).read_text(encoding="utf-8")
+                    if (len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", text, re.M)) != 1
+                            or f"test {protocol_test} ... ok" not in text):
+                        raise RuntimeError("actual stream pure codec gate missing")
+                    evidence[basename.replace("-", "_") + "_passed"] = True
+                raw_output = output / "raw-stream-evidence"
+                raw_output.mkdir(mode=0o700, parents=False, exist_ok=False)
+                env.update(
+                    LANVOX_STREAM_CLIENT_CONFIG=str(root / "scripts/pipewire-qualification/stream-client.conf"),
+                    LANVOX_STREAM_EVIDENCE=str(raw_output),
+                    LANVOX_STREAM_SOURCE_BIN=str(frozen_source),
+                    LANVOX_STREAM_SOURCE_SHA256=source_snapshot["sha256"],
+                )
+                raw_expected = dict(expected,
+                    test="linux_portal_request::tests::private_x11_parent_portal_raw_stream",
+                    cases=["linked-two-patterns"])
+                run(["bash", str(root / "scripts/test-linux-portal-request.sh"), "--raw-stream",
+                     str(frozen_test), expected["test_sha256"], str(frozen_helper), expected["helper_sha256"]],
+                    output / "raw-stream-matrix.log", 100, commands, env)
+                text = (output / "raw-stream-matrix.log").read_text(encoding="utf-8")
+                rows = re.findall(r"^raw-stream-runner-receipt:([^\r\n]*)$", text, re.M)
+                if len(rows) != 1 or json.loads(rows[0]) != raw_expected:
+                    raise RuntimeError("exact raw-stream actual runner receipt mismatch")
+                snapshot = json.loads((raw_output / "linked-two-patterns-before.json").read_text(encoding="utf-8"))
+                if (snapshot.get("source_sha256") != env["LANVOX_NATIVE_IDENTITY_SOURCE_SHA256"]
+                        or snapshot.get("process_identity_stable") is not True
+                        or snapshot.get("production_approved") is not False or not snapshot.get("libraries")):
+                    raise RuntimeError("actual raw helper loaded identity receipt missing")
+                evidence["raw_stream"] = raw_expected
+                evidence["raw_stream_matrix_passed"] = True
             evidence["passed"] = True
         except BaseException as error:
             evidence["failure"] = f"{type(error).__name__}: {error}"

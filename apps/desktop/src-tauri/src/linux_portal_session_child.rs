@@ -131,10 +131,19 @@ pub(crate) struct NativeLaunch {
     pub stderr: std::fs::File,
 }
 
+#[cfg(feature = "native-stream-fixture")]
+pub(crate) struct StreamLaunch {
+    pub native: NativeLaunch,
+    pub source_node: u32,
+    pub marker: String,
+}
+
 enum Launch {
     Import(PathBuf),
     #[cfg(feature = "native-init-fixture")]
     Native(NativeLaunch),
+    #[cfg(feature = "native-stream-fixture")]
+    Stream(StreamLaunch),
 }
 
 #[cfg(feature = "native-init-fixture")]
@@ -151,6 +160,43 @@ pub(crate) fn begin_native(
         Launch::Native(launch),
         TestFault::None,
     )
+}
+
+#[cfg(feature = "native-stream-fixture")]
+pub(crate) fn begin_stream(
+    parent: ParentLease,
+    connect: impl Future<Output = zbus::Result<Connection>> + Send + 'static,
+    permit: SessionPermit,
+    launch: StreamLaunch,
+) -> DiagnosticSession {
+    begin_configured(
+        parent,
+        connect,
+        permit,
+        Launch::Stream(launch),
+        TestFault::None,
+    )
+}
+
+#[cfg(feature = "native-init-fixture")]
+fn native_command(
+    launch: NativeLaunch,
+    mode: &str,
+    extra: &[String],
+) -> (Command, Duration, Option<std::sync::mpsc::SyncSender<u32>>) {
+    let mut command = Command::new(launch.executable);
+    command
+        .args([mode, &std::process::id().to_string(), "7", "11"])
+        .args(extra)
+        .env_clear()
+        .env("HOME", launch.home)
+        .env("XDG_RUNTIME_DIR", launch.runtime)
+        .env("XDG_CONFIG_HOME", launch.config_home)
+        .env("PIPEWIRE_CONFIG_NAME", launch.config_file)
+        .env("PIPEWIRE_DEBUG", "0")
+        .stdout(Stdio::from(launch.control))
+        .stderr(Stdio::from(launch.stderr));
+    (command, Duration::from_secs(10), Some(launch.announce))
 }
 
 fn begin_configured(
@@ -225,6 +271,29 @@ impl Owner {
         if let Err(reason) = self.acquire_remote(connect).await {
             return self.child_rollback(reason, Startup::NotStarted).await;
         }
+        #[cfg(feature = "native-stream-fixture")]
+        if let Launch::Stream(stream) = &launch {
+            // Inspect the actual acquired original remote before issuing its
+            // import ticket or spawning any helper. Node is correlation only;
+            // original authority/currentness and escrow remain authoritative.
+            let matches = self
+                .resources
+                .as_ref()
+                .and_then(|r| r.portal.as_ref())
+                .is_some_and(|portal| match portal {
+                    PortalOwner::Remote(remote) => {
+                        remote.stream().node == stream.source_node
+                            && stream.source_node != 0
+                            && stream.source_node != u32::MAX
+                    }
+                    _ => false,
+                });
+            if !matches {
+                return self
+                    .child_rollback(EndReason::SupervisorFailed, Startup::SetupFailed)
+                    .await;
+            }
+        }
         // Setup is synchronous: original Owner retains all resources until the
         // fixed escrow installation either succeeds or returns the exact bundle.
         let identity =
@@ -259,24 +328,22 @@ impl Owner {
             }
             #[cfg(feature = "native-init-fixture")]
             Launch::Native(launch) => {
-                let mut command = Command::new(launch.executable);
                 let mode = if launch.early {
                     "native-missing"
                 } else {
                     "native-object"
                 };
-                command
-                    .args([mode, &std::process::id().to_string(), "7", "11"])
-                    .env_clear()
-                    .env("HOME", launch.home)
-                    .env("XDG_RUNTIME_DIR", launch.runtime)
-                    .env("XDG_CONFIG_HOME", launch.config_home)
-                    .env("PIPEWIRE_CONFIG_NAME", launch.config_file)
-                    .env("PIPEWIRE_DEBUG", "0")
-                    .stdin(receiver.fixture_into_stdio())
-                    .stdout(Stdio::from(launch.control))
-                    .stderr(Stdio::from(launch.stderr));
-                (command, Duration::from_secs(10), Some(launch.announce))
+                let (mut command, deadline, announce) = native_command(launch, mode, &[]);
+                command.stdin(receiver.fixture_into_stdio());
+                (command, deadline, announce)
+            }
+            #[cfg(feature = "native-stream-fixture")]
+            Launch::Stream(launch) => {
+                let extra = [launch.source_node.to_string(), launch.marker];
+                let (mut command, deadline, announce) =
+                    native_command(launch.native, "native-stream", &extra);
+                command.stdin(receiver.fixture_into_stdio());
+                (command, deadline, announce)
             }
         };
         let plan = Plan {

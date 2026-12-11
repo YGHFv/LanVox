@@ -368,6 +368,16 @@ struct Observed {
     remote_peers: Mutex<Vec<std::os::unix::net::UnixStream>>,
     remote_sent: Notify,
     opens: AtomicUsize,
+    #[cfg(feature = "native-stream-fixture")]
+    native_source: Option<NativeSourceReply>,
+}
+// This belongs only to the NEW fixture constructor. The test has already
+// connected this exact endpoint to its checked SourceReady listener. Move it
+// once through the ordinary D-Bus h reply; no clone/model/extra native connect.
+#[cfg(feature = "native-stream-fixture")]
+struct NativeSourceReply {
+    node: u32,
+    endpoint: Mutex<Option<std::os::fd::OwnedFd>>,
 }
 struct FakePortal {
     connection: Connection,
@@ -381,6 +391,45 @@ impl FakePortal {
     }
 
     async fn start_with_parent(address: &str, behavior: Behavior, expected_parent: String) -> Self {
+        Self::start_configured(
+            address,
+            behavior,
+            expected_parent,
+            #[cfg(feature = "native-stream-fixture")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(feature = "native-stream-fixture")]
+    async fn start_with_native_source(
+        address: &str,
+        expected_parent: String,
+        node: u32,
+        endpoint: std::os::fd::OwnedFd,
+    ) -> Self {
+        assert!(node != 0 && node != u32::MAX);
+        Self::start_configured(
+            address,
+            Behavior {
+                hold_close: true,
+                ..Default::default()
+            },
+            expected_parent,
+            Some(NativeSourceReply {
+                node,
+                endpoint: Mutex::new(Some(endpoint)),
+            }),
+        )
+        .await
+    }
+
+    async fn start_configured(
+        address: &str,
+        behavior: Behavior,
+        expected_parent: String,
+        #[cfg(feature = "native-stream-fixture")] native_source: Option<NativeSourceReply>,
+    ) -> Self {
         let connection = connect(address).await;
         let mut messages = MessageStream::from(&connection);
         connection.request_name(SERVICE).await.unwrap();
@@ -398,6 +447,8 @@ impl FakePortal {
             remote_peers: Mutex::new(Vec::new()),
             remote_sent: Notify::new(),
             opens: AtomicUsize::new(0),
+            #[cfg(feature = "native-stream-fixture")]
+            native_source,
         });
         let state = observed.clone();
         let service = connection.clone();
@@ -594,7 +645,16 @@ async fn fake_call(
                 session.as_str()
             }),
         )]),
-        "Start" => valid_stream(),
+        "Start" => {
+            #[cfg(feature = "native-stream-fixture")]
+            if let Some(source) = &state.native_source {
+                return_native_stream(source.node)
+            } else {
+                valid_stream()
+            }
+            #[cfg(not(feature = "native-stream-fixture"))]
+            valid_stream()
+        }
         _ => HashMap::new(),
     };
     if behavior.closed_on_start && member == "Start" {
@@ -627,6 +687,14 @@ async fn fake_call(
             .await
             .unwrap();
     }
+}
+
+#[cfg(feature = "native-stream-fixture")]
+fn return_native_stream(node: u32) -> Results {
+    stream_map(vec![
+        Variant::from(node),
+        Variant::from(HashMap::<String, OwnedVariant>::new()),
+    ])
 }
 
 async fn ended(operation: &OwnedScreenCast) -> PortalError {
@@ -1290,6 +1358,30 @@ async fn fake_open_remote(
             .await
             .unwrap();
     } else if !matches!(behavior.remote_reply, RemoteReply::NoReply) {
+        #[cfg(feature = "native-stream-fixture")]
+        let (reply, peers) = if let Some(source) = &state.native_source {
+            let endpoint = source
+                .endpoint
+                .lock()
+                .unwrap()
+                .take()
+                .expect("native remote consumed once");
+            // Guard ended above. Message owns its serialized reference; no
+            // descriptor alias remains in Observed or crosses the send await.
+            let reply = Message::method_return(&header)
+                .sender(connection.unique_name().unwrap().as_str())
+                .build(&zbus::Fd::from(&endpoint))
+                .unwrap();
+            drop(endpoint);
+            (reply, Vec::new())
+        } else {
+            build_remote_reply(
+                &message,
+                connection.unique_name().unwrap().as_str(),
+                behavior.remote_reply,
+            )
+        };
+        #[cfg(not(feature = "native-stream-fixture"))]
         let (reply, peers) = build_remote_reply(
             &message,
             connection.unique_name().unwrap().as_str(),
@@ -3949,3 +4041,6 @@ fn private_x11_parent_portal_native_init() {
     }
     application.quit();
 }
+
+#[cfg(feature = "native-stream-fixture")]
+include!("linux_portal_raw_stream_test.rs");

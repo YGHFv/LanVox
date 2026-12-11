@@ -1,5 +1,15 @@
 # Linux portal 子进程原生初始化资格
 
+## 当前进展（2026-12-11）：bda7838 四平台/source 八项/精确包闭合；C8f2 待新 SHA
+
+精确 `bda783841311c7ffc5241560da3633e7cd8469e4` 的 [CI 48748483781](https://github.com/YGHFv/LanVox/actions/runs/48748483781) 四 job 全部成功，无失败或跳过步骤。全部旧门槛、vault 十次、pure control1、native-init 两场景及35项源码哈希均独立核验；source 八项实际有序场景取得精确收据、wait0/74、EOF、运行目录清理和稳定库身份。source stop计数全0，只资格启动/控制，不是帧交付。
+
+精确0.1.3/amd64 Debian只读审计通过：13,370,998字节、21项payload无fixture，默认GUI17项直接动态依赖无PipeWire；source server/helper有PipeWire，feature test无。Debian SHA256 `d9f5b96f045f09b29dd7abbed1203538d10a4a7ceb1ff35c4f0822a2c56d3a28`；未安装或启动。证据 `.packaging/validation/bda7838/AUDIT.md`，本地包归档 `.packaging/archives/20261211-stage24c8f1-linux-bda7838/`。
+
+新切片 [C8f2原Session真实流复制](LINUX-NATIVE-STREAM.md) 已接入opt-in源码：保留原authority/Session/FD import/escrow/实际Owner wait，核对原PortalStream.node，关联实际Client/INPUT与Link，helper验证两个完整固定BGRx图案。正常停止先quiesce，server实际wait0后才helper最终清理，并验证held Close期间parent/准入保留及原async cleanup。额外LVSC/LVSB严格协议复用唯一固定记录传输，终结双端halfclose/EOF，不承载像素。43份源码哈希、全部旧门槛及新精确SHA Linux编译/strict lint/真实流资格/四job/新包仍须取得，不能继承bda7838。
+
+本切片只实现正常linked-two-patterns场景；原node不匹配、authority-after-first-frame、真实unsupported format/layout和servergone负向资格仍待追加。Linux系统屏幕发送继续禁用；生产frame IPC/原Ingress准入、manager/UI、Wayland、D01–D12真机与长期性能未完成。下文历次“当前”段保留为历史。
+
 本阶段把实际 Session 的 portal remote 经既有 C8a FD 导入器交给独立诊断 helper，再调用公开 PipeWire C API。精确 `263761cb4eba0acf5c24dca8136b82a3a148c79e` 的 [CI 48740834102](https://github.com/YGHFv/LanVox/actions/runs/48740834102) 已完成四平台全部成功，Linux C编译、严格lint、helper/test/默认GUI直接链接隔离、pure control1/0/0与两个有序native案例（enclosing1/0/0，1.90s）、实际回收及三份稳定库快照均独立核验。30份source哈希精确对应提交；完整记录在 `.packaging/validation/263761c/AUDIT.md`。这仍只资格初始化/对象disconnect，不证明真实server协商、stream或像素。后继 [C8f1 source启动](LINUX-NATIVE-SOURCE.md) 使用独立特性/可执行文件，新资格待新SHA。Linux 系统屏幕发送继续禁用。
 
 `native-init-fixture` 显式依赖既有 `fd-import-fixture`。C shim 只编入 Linux 下的 opt-in `lanvox-fd-import-fixture`；构建脚本关闭 cc/pkg-config 的自动链接元数据，使用该 binary 专属链接参数。library test 仅注册纯协议模块，不注册 FFI wrapper。CI 必须实际检查 helper 的 `libpipewire-0.3.so.0` 动态依赖，以及 feature library test 没有 PipeWire 动态依赖。普通产品构建没有启用该特性，不安装诊断 helper。

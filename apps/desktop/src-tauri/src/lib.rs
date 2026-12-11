@@ -41,6 +41,8 @@ mod linux_child_lifetime;
 #[cfg(target_os = "linux")]
 mod linux_fd_import;
 #[cfg(all(test, target_os = "linux", feature = "native-init-fixture"))]
+mod linux_fixed_control;
+#[cfg(all(test, target_os = "linux", feature = "native-init-fixture"))]
 mod linux_native_control;
 #[cfg(target_os = "linux")]
 mod linux_portal_parent;
@@ -50,6 +52,10 @@ mod linux_portal_request;
 mod linux_portal_session;
 #[cfg(target_os = "linux")]
 mod linux_retained_task;
+#[cfg(all(test, target_os = "linux", feature = "native-stream-fixture"))]
+mod linux_stream_bridge;
+#[cfg(all(test, target_os = "linux", feature = "native-stream-fixture"))]
+mod linux_stream_control;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
 mod native_overlay;

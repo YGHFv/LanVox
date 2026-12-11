@@ -52,7 +52,7 @@ def record(kind):
     return RECORD.pack(b"LVFS", 1, kind, OPERATION, EPOCH, bytes(8), bytes(32))
 
 
-def receive(channel, deadline):
+def receive(channel, deadline, magic=b"LVFS"):
     with selectors.DefaultSelector() as selector:
         selector.register(channel, selectors.EVENT_READ)
         if not selector.select(max(0, deadline - time.monotonic())):
@@ -67,8 +67,8 @@ def receive(channel, deadline):
                 os.close(descriptor)
     if ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(data) != 64:
         raise RuntimeError("source event length/ancillary/EOF")
-    magic, version, kind, operation, epoch, reserved, payload = RECORD.unpack(data)
-    if (magic, version, operation, epoch, reserved) != (b"LVFS", 1, OPERATION, EPOCH, bytes(8)):
+    actual_magic, version, kind, operation, epoch, reserved, payload = RECORD.unpack(data)
+    if (actual_magic, version, operation, epoch, reserved) != (magic, 1, OPERATION, EPOCH, bytes(8)):
         raise RuntimeError("source event header")
     return kind, payload
 

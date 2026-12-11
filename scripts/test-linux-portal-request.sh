@@ -26,7 +26,8 @@ from xml.sax.saxutils import escape
 options = sys.argv[2:]
 portal_child = bool(options and options[0] == "--portal-child")
 native_init = bool(options and options[0] == "--native-init")
-compiled_child = portal_child or native_init
+raw_stream = bool(options and options[0] == "--raw-stream")
+compiled_child = portal_child or native_init or raw_stream
 child_inputs = None
 if compiled_child and "--self-test" not in options:
     if len(options) != 5:
@@ -43,13 +44,15 @@ if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--se
                    ["--parent-portal"], ["--parent-portal", "--self-test"],
                    ["--session-custody"], ["--session-custody", "--self-test"],
                    ["--portal-child"], ["--portal-child", "--self-test"],
-                   ["--native-init"], ["--native-init", "--self-test"]):
+                   ["--native-init"], ["--native-init", "--self-test"],
+                   ["--raw-stream"], ["--raw-stream", "--self-test"]):
     raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal | --session-custody | --portal-child | --native-init TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256] [--self-test]")
 kind = "parent" if with_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
 # Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
-TEST = ("linux_portal_request::tests::private_x11_parent_portal_native_init" if native_init else
+TEST = ("linux_portal_request::tests::private_x11_parent_portal_raw_stream" if raw_stream else
+        "linux_portal_request::tests::private_x11_parent_portal_native_init" if native_init else
         "linux_portal_request::tests::private_x11_parent_portal_child_handoff" if portal_child else
         "linux_portal_request::tests::private_x11_parent_portal_session_runtime_custody" if session_custody else
         "linux_portal_request::tests::private_x11_parent_portal_session_lifecycle" if parent_portal else
@@ -144,6 +147,58 @@ def checked_native_inputs():
     return values
 
 
+def checked_stream_inputs():
+    # Keep original native-init paths and evidence checks unchanged. This is the
+    # additional explicit real-stream feature; it never selects ambient paths.
+    values = {}
+    for variable, relative in [
+        ("LANVOX_NATIVE_IDENTITY_SCRIPT", "scripts/pipewire-qualification/snapshot-native.py"),
+        ("LANVOX_STREAM_CLIENT_CONFIG", "scripts/pipewire-qualification/stream-client.conf"),
+    ]:
+        path = Path(os.environ.get(variable, ""))
+        require(path.is_absolute() and path == repo / relative and path.resolve(strict=True) == path,
+                "Unexpected raw-stream source input")
+        mode = path.lstat()
+        require(stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid() and mode.st_mode & 0o7022 == 0,
+                "Raw-stream source input ownership/type/mode")
+        values[variable] = str(path)
+    utility = repo / "scripts/pipewire-qualification/run-diagnostic.py"
+    expected = os.environ.get("LANVOX_NATIVE_IDENTITY_SOURCE_SHA256", "")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected) and hashlib.sha256(utility.read_bytes()).hexdigest() == expected,
+            "Raw-stream identity utility hash mismatch")
+    values["LANVOX_NATIVE_IDENTITY_SOURCE_SHA256"] = expected
+    evidence = Path(os.environ.get("LANVOX_STREAM_EVIDENCE", ""))
+    require(evidence.is_absolute() and evidence.resolve(strict=True) == evidence
+            and evidence.parent.parent == repo / ".packaging"
+            and evidence.parent.name.startswith("owner-lifecycle-ci-")
+            and evidence.name == "raw-stream-evidence", "Unexpected raw-stream evidence directory")
+    owned_directory(evidence.parent)
+    owned_directory(evidence)
+    require(not list(evidence.iterdir()), "Raw-stream evidence begins empty")
+    values["LANVOX_STREAM_EVIDENCE"] = str(evidence)
+    binary = Path(os.environ.get("LANVOX_STREAM_SOURCE_BIN", ""))
+    digest = os.environ.get("LANVOX_STREAM_SOURCE_SHA256", "")
+    require(binary.is_absolute() and binary.resolve(strict=True) == binary
+            and binary.is_relative_to(evidence.parent / "target")
+            and binary.name == "lanvox-native-source-fixture", "Unexpected private source executable")
+    mode = binary.lstat()
+    require(stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid() and mode.st_nlink == 1
+            and stat.S_IMODE(mode.st_mode) == 0o500
+            and re.fullmatch(r"[0-9a-f]{64}", digest)
+            and hashlib.sha256(binary.read_bytes()).hexdigest() == digest,
+            "Exact source executable snapshot identity/mode")
+    current = binary.parent
+    while current != repo / ".packaging":
+        mode = current.lstat()
+        require(stat.S_ISDIR(mode.st_mode) and mode.st_uid == os.getuid() and mode.st_mode & 0o7022 == 0,
+                "Source executable parent ownership/mode")
+        current = current.parent
+    values.update(LANVOX_STREAM_SOURCE_BIN=str(binary), LANVOX_STREAM_SOURCE_SHA256=digest,
+                  RUNNER_TEMP=os.environ["RUNNER_TEMP"])
+    require(os.environ.get("CI") == "true", "Explicit raw-stream CI qualification required")
+    return values
+
+
 def checked_parent(path):
     require(path.resolve() == path, f"Symlink/escaped parent: {path}")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -175,7 +230,7 @@ def assert_fixture(fixture, env):
 def fixture_env(fixture):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("DBUS_", "XDG_", "LANVOX_PORTAL_TEST_", "LANVOX_PARENT_TEST_",
-                                  "LANVOX_NATIVE_")) and
+                                  "LANVOX_NATIVE_", "LANVOX_STREAM_")) and
            key not in ("DISPLAY", "WAYLAND_DISPLAY", "GNOME_KEYRING_CONTROL",
                        "GNOME_KEYRING_PID", "SSH_AUTH_SOCK", "GDK_BACKEND", "XAUTHORITY",
                        "LANVOX_FD_IMPORT_FIXTURE_BIN")}
@@ -327,7 +382,7 @@ def cleanup_child(child, identity):
 
 
 def run():
-    for tool in ("dbus-daemon", "dbus-send") + (() if compiled_child else ("cargo",)) + (("Xvfb",) if with_x11 else ()) + (("git", "readelf", "dpkg-query") if native_init else ()):
+    for tool in ("dbus-daemon", "dbus-send") + (() if compiled_child else ("cargo",)) + (("Xvfb",) if with_x11 else ()) + (("git", "readelf", "dpkg-query") if native_init or raw_stream else ()):
         require(shutil.which(tool), f"Missing preinstalled tool: {tool}")
     # Become subreaper before starting any owned process; nothing is installed.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -338,7 +393,7 @@ def run():
     require(available and int(available[1]) >= 4194304, "Need 4 GiB available RAM")
     require(shutil.disk_usage(repo).free >= 20 * 1024**3, "Need 20 GiB free disk")
     compiled = checked_child_executables() if compiled_child else None
-    native_inputs = checked_native_inputs() if native_init else None
+    native_inputs = checked_stream_inputs() if raw_stream else checked_native_inputs() if native_init else None
     fixture = make_fixture()
     env = fixture_env(fixture)
     if compiled:
@@ -432,8 +487,23 @@ def run():
                                "--test-threads=1", "--nocapture"]
                 print(f"Running one opt-in test on verified private bus PID {bus.pid}: {test_name}", flush=True)
                 with (fixture / log_name).open("wb") as log:
-                    child = spawn_owned(command, children, cwd=repo, env=env, stdout=log,
-                                        stderr=subprocess.STDOUT)
+                    if raw_stream:
+                        def load_module(name, relative):
+                            import importlib.util
+                            spec = importlib.util.spec_from_file_location(name, repo / relative)
+                            module = importlib.util.module_from_spec(spec)
+                            spec.loader.exec_module(module)
+                            return module
+                        coordinator = load_module("lanvox_raw_stream", "scripts/pipewire-qualification/run-raw-stream.py")
+                        identity_module = load_module("lanvox_raw_identity", "scripts/pipewire-qualification/run-diagnostic.py")
+                        def spawn_test(command, **options):
+                            return spawn_owned(command, children, cwd=repo, **options)
+                        child = coordinator.coordinate(repo, command, env, log, spawn_test,
+                            Path(env["LANVOX_STREAM_SOURCE_BIN"]), env["LANVOX_STREAM_SOURCE_SHA256"],
+                            Path(env["LANVOX_STREAM_EVIDENCE"]) / "source", identity_module)
+                    else:
+                        child = spawn_owned(command, children, cwd=repo, env=env, stdout=log,
+                                            stderr=subprocess.STDOUT)
                     deadline = time.monotonic() + 300
                     while not child_exited(child):
                         require(not child_exited(bus), "Private bus exited during lifecycle test")
@@ -453,15 +523,39 @@ def run():
                         require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
                                                output, re.MULTILINE)) == 1,
                                 "Exact portal child matrix summary missing")
-                        marker = rb"native-init-case-complete:" if native_init else rb"portal-child-case-complete:"
+                        marker = (rb"raw-stream-case-complete:" if raw_stream else
+                                  rb"native-init-case-complete:" if native_init else rb"portal-child-case-complete:")
                         cases = re.findall(rb"^" + marker + rb"([^\r\n]*)$",
                                            output, re.MULTILINE)
-                        expected_cases = ([b"missing-protocol", b"object-disconnect"] if native_init else
+                        expected_cases = ([b"linked-two-patterns"] if raw_stream else
+                                          [b"missing-protocol", b"object-disconnect"] if native_init else
                                           [b"explicit-stop", b"spawn-rollback", b"runtime-before-take",
                                            b"runtime-after-take", b"ambiguous-wait"])
                         require(cases == expected_cases,
                                 "Ordered portal child cases missing")
                         checked_child_executables()
+                        if raw_stream:
+                            evidence = Path(env["LANVOX_STREAM_EVIDENCE"])
+                            helper = json.loads((evidence / "linked-two-patterns.json").read_text(encoding="utf-8"))
+                            source = json.loads((evidence / "source/receipt.json").read_text(encoding="utf-8"))
+                            require(helper.get("passed") is True and source.get("passed") is True
+                                    and helper.get("production_approved") is False and source.get("production_approved") is False,
+                                    "Exact raw source/helper receipts missing")
+                            require(helper.get("actual_helper_wait") is True and helper.get("helper_exit_code") == 0
+                                    and helper.get("original_session_cleanup") is True
+                                    and helper.get("held_close_order") is True and helper.get("session_admission") == 0
+                                    and helper.get("parent_registry_released") is True,
+                                    "Original helper/Session cleanup receipt missing")
+                            require(source.get("actual_source_wait") is True and source.get("source_exit_code") == 0
+                                    and source.get("runtime_removed_after_wait") is True,
+                                    "Independent actual source wait/cleanup missing")
+                            require(helper["helper_pid"] == source["helper_pid"]
+                                    and helper["connector_pid"] == source["connector_pid"]
+                                    and helper["source_node"] == source["source_ready"]["node"]
+                                    and helper["source_port"] == source["source_ready"]["port"]
+                                    and helper["input_node"] == source["link_active"]["node"]
+                                    and helper["source_filled"] == source["counters"]["filled"],
+                                    "Raw exact cross-owner correlation mismatch")
                     if session_custody:
                         require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
                                                output, re.MULTILINE)) == 1,
@@ -525,9 +619,11 @@ def run():
     require(result == 0, "Private portal lifecycle gate did not pass with confirmed cleanup")
     print(f"Isolated Linux {kind} lifecycle gate passed; owned processes reaped.")
     if compiled_child:
-        print(("native-init-runner-receipt:" if native_init else "portal-child-runner-receipt:") + json.dumps({
+        print(("raw-stream-runner-receipt:" if raw_stream else
+               "native-init-runner-receipt:" if native_init else "portal-child-runner-receipt:") + json.dumps({
             "test": TEST, "test_sha256": child_inputs[1], "helper_sha256": child_inputs[3],
-            "cases": (["missing-protocol", "object-disconnect"] if native_init else
+            "cases": (["linked-two-patterns"] if raw_stream else
+                      ["missing-protocol", "object-disconnect"] if native_init else
                       ["explicit-stop", "spawn-rollback", "runtime-before-take", "runtime-after-take",
                        "ambiguous-wait"]),
             "owned_processes_reaped": True, "production_approved": False,

@@ -1,14 +1,10 @@
 //! Pure native-control protocol shared by the opt-in helper and actual tests.
-//! No FFI, native library link, fd acquisition, process spawn or authority token.
-use rustix::io::Errno;
-use rustix::net::{
-    getpeername, recvmsg, send, sockopt, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage,
-    RecvFlags, ReturnFlags, SendFlags, SocketType,
-};
-use std::io::{self, IoSliceMut};
-use std::mem::MaybeUninit;
+//! LVNI bytes and public diagnostic behavior preserved; shared fixed transport.
+pub(crate) use super::linux_fixed_control::validate_socket;
+use super::linux_fixed_control::{invalid, send_record, try_receive, wait_readable};
+use std::io;
 use std::num::NonZeroU64;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 const RECORD_LEN: usize = 32;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -33,67 +29,8 @@ pub(crate) fn record(operation: NonZeroU64, epoch: NonZeroU64, kind: Kind) -> [u
     bytes
 }
 
-fn system(error: Errno) -> io::Error {
-    io::Error::from_raw_os_error(error.raw_os_error())
-}
-
-fn invalid() -> io::Error {
-    io::ErrorKind::InvalidData.into()
-}
-
-pub(crate) fn validate_socket(channel: &OwnedFd, expected: SocketType) -> io::Result<()> {
-    // Shape is not launcher authorization. Fresh-main, factory endpoint, actual
-    // child Owner and original Session authority remain independent requirements.
-    if sockopt::socket_type(channel).map_err(system)? != expected
-        || sockopt::socket_domain(channel).map_err(system)? != AddressFamily::UNIX
-        || sockopt::socket_passcred(channel).map_err(system)?
-        || getpeername(channel).map_err(system)?.is_none()
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
 pub(crate) fn event(channel: &OwnedFd, bytes: &[u8; RECORD_LEN]) -> io::Result<()> {
-    // A single bounded record, no ancillary data, no retry on EAGAIN/EINTR.
-    if send(channel, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL).map_err(system)?
-        != RECORD_LEN
-    {
-        return Err(io::ErrorKind::WriteZero.into());
-    }
-    Ok(())
-}
-
-fn wait_readable(channel: &OwnedFd, deadline: Instant) -> io::Result<()> {
-    loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(io::ErrorKind::TimedOut.into());
-        };
-        // Two-second upper bound; round up submillisecond remainder, not down.
-        let milliseconds = remaining.as_millis().saturating_add(1).min(2_000) as i32;
-        let mut descriptor = libc::pollfd {
-            fd: channel.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: initialized one-element array, owned descriptor remains live.
-        let result = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if result == 0 {
-            continue;
-        }
-        if descriptor.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
-        // HUP reaches recvmsg: no payload is an invalid command, never success.
-        return Ok(());
-    }
+    send_record(channel, bytes)
 }
 
 pub(crate) fn command(channel: &OwnedFd, expected: &[u8; RECORD_LEN]) -> io::Result<()> {
@@ -116,61 +53,25 @@ fn command_until(
     }
 }
 
-/// One nonblocking attempt, shared by child poll loop and parent async loop.
-/// False means EAGAIN only; EOF, malformed payload and ancillary are terminal.
+/// One nonblocking attempt; false means EAGAIN only. Shared transport drains
+/// ancillary before exact LVNI record comparison, including malformed rights.
 pub(crate) fn try_command(channel: &OwnedFd, expected: &[u8; RECORD_LEN]) -> io::Result<bool> {
-    let mut bytes = [0; RECORD_LEN];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8), ScmCredentials(1))];
-    let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-    let message = match recvmsg(
-        channel,
-        &mut [IoSliceMut::new(&mut bytes)],
-        &mut ancillary,
-        RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
-    ) {
-        Ok(message) => message,
-        Err(Errno::AGAIN) => return Ok(false),
-        Err(error) => return Err(system(error)),
-    };
-    let mut unexpected = false;
-    // Drain every delivered OwnedFd before ANY metadata rejection. As in
-    // C8a, rustix owns undrained rights; Linux closes rights lost to CTRUNC.
-    // Unknown ancillary not exposed by rustix cannot be identified here;
-    // the private factory must keep credential/other options disabled.
-    for control in ancillary.drain() {
-        unexpected = true;
-        if let RecvAncillaryMessage::ScmRights(descriptors) = control {
-            for descriptor in descriptors {
-                drop(descriptor);
-            }
-        }
+    match try_receive::<RECORD_LEN>(channel)? {
+        None => Ok(false),
+        Some(bytes) if bytes == *expected => Ok(true),
+        Some(_) => Err(invalid()),
     }
-    if unexpected
-        || message
-            .flags
-            .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
-    {
-        return Err(invalid());
-    }
-    // The private writer emits only nonempty fixed records. recvmsg cannot
-    // distinguish a hostile zero-length SEQPACKET record from actual EOF;
-    // both terminate this protocol. Ancillary/truncation was checked first.
-    if message.bytes == 0 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    if message.bytes != RECORD_LEN || bytes != *expected {
-        return Err(invalid());
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::net::{send, sockopt, AddressFamily, SendFlags, SocketType};
     use rustix::net::{
         sendmsg, socketpair, SendAncillaryBuffer, SendAncillaryMessage, SocketFlags,
     };
     use std::io::Read;
+    use std::mem::MaybeUninit;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
 

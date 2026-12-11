@@ -20,6 +20,9 @@ fn main() {
 
 #[cfg(feature = "native-init-fixture")]
 fn native_fixture() {
+    // The shared diagnostic C translation unit includes this source in both
+    // old initialization and new stream feature builds.
+    println!("cargo:rerun-if-changed=src/native/native-stream.inc");
     compile_fixture(
         "lanvox_native_init",
         "lanvox-fd-import-fixture",

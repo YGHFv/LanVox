@@ -6,14 +6,27 @@ mod linux_child_lifetime;
 #[path = "../linux_fd_import.rs"]
 mod linux_fd_import;
 #[cfg(all(target_os = "linux", feature = "native-init-fixture"))]
+#[path = "../linux_fixed_control.rs"]
+mod linux_fixed_control;
+#[cfg(all(target_os = "linux", feature = "native-init-fixture"))]
 #[path = "../linux_native_control.rs"]
 mod linux_native_control;
 #[cfg(all(target_os = "linux", feature = "native-init-fixture"))]
 #[path = "../linux_native_init_fixture.rs"]
 mod linux_native_init_fixture;
 
+#[cfg(all(target_os = "linux", feature = "native-stream-fixture"))]
+#[path = "../linux_native_stream_fixture.rs"]
+mod linux_native_stream_fixture;
+#[cfg(all(target_os = "linux", feature = "native-stream-fixture"))]
+#[path = "../linux_stream_control.rs"]
+mod linux_stream_control;
+
 #[cfg(target_os = "linux")]
-fn execute() -> std::io::Result<u8> {
+fn execute(started: std::time::Instant) -> std::io::Result<u8> {
+    let _ = started; // Original modes retain their existing budgets.
+    #[cfg(feature = "native-stream-fixture")]
+    let stream_deadline = started + std::time::Duration::from_secs(8);
     use linux_fd_import::{ImportIdentity, ImportReceiver};
     use std::io::{Read, Write};
     use std::num::NonZeroU64;
@@ -21,8 +34,10 @@ fn execute() -> std::io::Result<u8> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    let arguments: Vec<_> = std::env::args().take(6).collect();
-    if arguments.len() != 5 {
+    let arguments: Vec<_> = std::env::args().take(8).collect();
+    let stream_mode = cfg!(feature = "native-stream-fixture")
+        && arguments.get(1).is_some_and(|mode| mode == "native-stream");
+    if arguments.len() != if stream_mode { 7 } else { 5 } {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let parent: libc::pid_t = arguments[2]
@@ -37,8 +52,9 @@ fn execute() -> std::io::Result<u8> {
     if parent <= 1 {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let native_mode = cfg!(feature = "native-init-fixture")
+    let native_init_mode = cfg!(feature = "native-init-fixture")
         && matches!(arguments[1].as_str(), "native-missing" | "native-object");
+    let native_mode = native_init_mode || stream_mode;
     // SAFETY: scalar prctl in a fresh executable. Owner keeps the actual creator
     // thread alive through wait; getppid by itself does not close that race.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0
@@ -158,6 +174,30 @@ fn execute() -> std::io::Result<u8> {
         // is constructed in these modes. The import parser already consumed
         // its distinct fd0 channel; it is never duplicated for native control.
         let control = unsafe { OwnedFd::from_raw_fd(1) };
+        #[cfg(feature = "native-stream-fixture")]
+        if stream_mode {
+            let source_node: u32 = arguments[5]
+                .parse()
+                .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+            if source_node == 0
+                || source_node == u32::MAX
+                || arguments[6].len() != 32
+                || !arguments[6]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            return linux_native_stream_fixture::execute(
+                resource,
+                control,
+                operation,
+                epoch,
+                source_node,
+                &arguments[6],
+                stream_deadline,
+            );
+        }
         return linux_native_init_fixture::execute(
             resource,
             control,
@@ -185,7 +225,9 @@ fn execute() -> std::io::Result<u8> {
 
 fn main() {
     #[cfg(target_os = "linux")]
-    let status = i32::from(execute().unwrap_or(73));
+    let started = std::time::Instant::now();
+    #[cfg(target_os = "linux")]
+    let status = i32::from(execute(started).unwrap_or(73));
     #[cfg(not(target_os = "linux"))]
     let status = 73;
     std::process::exit(status);

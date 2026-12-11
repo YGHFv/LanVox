@@ -1,6 +1,6 @@
 # Linux 私有 source 启动与控制资格
 
-C8f1 把公开 PipeWire API 的私有 listener/context、connect_self OUTPUT、registry Node/Port 和受控停止接到独立 fresh executable。源码已集成；Linux C编译、实际八案例和精确新SHA CI尚待取得。production_approved:false，Linux系统屏幕发送继续禁用。
+C8f1 把公开 PipeWire API 的私有 listener/context、connect_self OUTPUT、registry Node/Port 和受控停止接到独立 fresh executable。源码及精确bda7838资格已闭合；[CI48748483781](https://github.com/YGHFv/LanVox/actions/runs/48748483781)四job与精确Debian只读审计通过。production_approved:false，Linux系统屏幕发送继续禁用。
 
 前一阶段精确263761cb4eba0acf5c24dca8136b82a3a148c79e的 [CI48740834102](https://github.com/YGHFv/LanVox/actions/runs/48740834102) 四job全部成功，C8e初始化两案例与精确Debian只读审计闭合。它不提供本阶段source graph、协议负例或图像证据。
 
@@ -33,10 +33,10 @@ server配置复制到当前资格输出的私有目录，runtime由已核验RUNN
 bash scripts/test-linux-owner-lifecycle.sh --fd-import --portal-child --native-init --native-source
 ```
 
-runner保留全部旧门槛，追加35份source身份记录、新server readelf、八项有序标记和精确收据。每项receipt含实际库身份。只有源码归档/复审及本地适用检查后普通源码推送，随后新精确SHA必须实际编译执行并核验四job/全部旧门槛/精确Debian；不得继承263761c。
+bda7838 runner保留全部旧门槛，记录35份source身份、新server readelf、八项有序标记和精确收据；新stream feature继续保留它们，并扩展至43份source。每项receipt含实际库身份。只有源码归档/复审及本地适用检查后普通源码推送，随后新精确SHA必须实际编译执行并核验四job/全部旧门槛/精确Debian；不得继承前一提交。bda7838八场景已实际通过，七项负例的EPROTO来自精确runner成功分支，原JSON没有独立保存raw errno；rights EOF在wait后，非live drain屏障。stop全零计数没有像素证据。该精确Debian SHA256为d9f5b96f045f09b29dd7abbed1203538d10a4a7ceb1ff35c4f0822a2c56d3a28。
 
 ## 明确未完成
 
 本阶段没有资格外部client access grant、helper Client/Node身份绑定、显式Link ACTIVE、协商格式、SPA buffer读取或确定图案复制。source现有graph代码不等于这些路径已执行。内核SEC_PID对应原connector，SCM_RIGHTS不会把它变成helper；后续helperPID须来自实际Owner宣告，并与Client/Node自述PID、marker和operation关联，数字不授予kill/wait权限。
 
-客户端单帧复制候选仍在ignored目录审查，未接入本阶段。C8f2必须把实际SourceReady node与原PortalStream.node精确比对，继续原Session/FD/authority/准入/async cleanup和真实helper wait，证明两个不同的正确BGRx复制、每次dequeue唯一queue、格式拒绝/stop/authority loss/servergone等路径。生产frame IPC还需原父Ingress Ticket先reserve再发单credit并一直持有到原submit_rows；没有后补ticket或helper数字授权。manager/UI、Wayland、D01–D12设备验收与长期性能仍未完成。
+[C8f2](LINUX-NATIVE-STREAM.md)已接入独立opt-in真实原Session与双图案复制源码，精确新SHA Linux资格仍待取得；本阶段bda7838不提供这些证据。正常stop源码不替代格式拒绝、authority loss或servergone负向资格。生产frame IPC还需原父Ingress Ticket先reserve再发单credit并一直持有到原submit_rows；没有后补ticket或helper数字授权。manager/UI、Wayland、D01–D12设备验收与长期性能仍未完成。
