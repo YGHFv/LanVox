@@ -4047,3 +4047,6 @@ include!("linux_portal_raw_stream_test.rs");
 
 #[cfg(all(target_os = "linux", feature = "native-frame-fixture"))]
 include!("linux_portal_owned_frame_test.rs");
+
+#[cfg(feature = "native-frame-fixture")]
+include!("production_live_qualification_test.rs");

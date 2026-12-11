@@ -111,6 +111,7 @@ impl Drop for DiagnosticSession {
 // shared with the outer Pending custodian, never with external observations.
 pub(crate) struct PortalChildBundle {
     resources: SessionResources,
+    production_frame: Option<ProductionFrameBinding>,
     admission: Arc<SessionPermit>,
     shared: Arc<Shared>,
     #[cfg(feature = "native-frame-fixture")]
@@ -275,6 +276,7 @@ impl PortalChildBundle {
     async fn cleanup(self, reason: EndReason) -> SessionCleanup {
         let Self {
             resources,
+            production_frame,
             admission,
             shared,
             #[cfg(feature = "native-frame-fixture")]
@@ -285,6 +287,7 @@ impl PortalChildBundle {
         // awaits. Runtime loss retains this same captured work, not a facade.
         #[cfg(feature = "native-frame-fixture")]
         drop(frame);
+        drop(production_frame); // retain original raw/ticket/channels through actual async cleanup
         drop(admission); // after actual async cleanup, never just after try_take
         result
     }
@@ -323,6 +326,7 @@ pub(crate) struct StreamLaunch {
 }
 
 enum Launch {
+    Production(Box<ProductionLaunch>),
     Import(PathBuf),
     #[cfg(feature = "native-init-fixture")]
     Native(NativeLaunch),
@@ -514,6 +518,11 @@ impl Owner {
                 return result;
             }
         }
+        if let Launch::Production(launch) = launch {
+            return self
+                .run_production_acquired(*launch, admission, publish_child, publish_startup)
+                .await;
+        }
         // Setup is synchronous: original Owner retains all resources until the
         // fixed escrow installation either succeeds or returns the exact bundle.
         let identity =
@@ -537,6 +546,7 @@ impl Owner {
         #[cfg(feature = "native-frame-fixture")]
         let mut frame_publisher = None;
         let (command, deadline, announce_fixture_child) = match launch {
+            Launch::Production(_) => unreachable!("handled before original finite path"),
             Launch::Import(executable) => {
                 let mut command = Command::new(executable);
                 let mode = if matches!(fault, TestFault::StealExactWait) {
@@ -593,6 +603,7 @@ impl Owner {
             resources: self.resources.take().expect("actual acquired resources"),
             admission,
             shared: self.shared.clone(),
+            production_frame: None,
             #[cfg(feature = "native-frame-fixture")]
             frame: frame_binding,
         };
@@ -718,7 +729,7 @@ async fn inline_startup(
         }
     }
     loop {
-        match sender.try_arm() {
+        match sender.try_original_arm() {
             Ok(ArmAttempt::Armed(sender)) => {
                 return match custody.queue_portal_import(ticket, sender) {
                     Ok(_) => Startup::Queued,
@@ -738,4 +749,184 @@ async fn inline_startup(
 // Only an isolated diagnostic process may compare exact global counts.
 pub(crate) fn admitted_sessions() -> usize {
     SESSION_OUTSTANDING.load(Ordering::Acquire)
+}
+
+// Insert inside original Session child, not a second portal/OS child engine.
+use crate::linux_child_lifetime::{
+    CloseOriginal, DriverAccess, ParentError as ProductionParentError, ProductionFrameBinding,
+    ProductionLaunch,
+};
+
+impl PortalChildBundle {
+    pub(crate) fn production_source_node(&self) -> Result<u32, ProductionParentError> {
+        self.shared
+            .probe_remote_current()
+            .map_err(|_| ProductionParentError::Unavailable)?;
+        match self.resources.portal.as_ref() {
+            Some(PortalOwner::Remote(remote)) => {
+                let node = remote.stream().node;
+                if node == 0 || node > i32::MAX as u32 {
+                    return Err(ProductionParentError::Protocol);
+                }
+                Ok(node)
+            }
+            _ => Err(ProductionParentError::Unavailable),
+        }
+    }
+    pub(crate) fn production_original_authority(&self) -> CaptureAuthority {
+        self.shared
+            .authority
+            .clone()
+            .expect("actual original production authority")
+    }
+    pub(crate) fn install_production_binding(
+        &mut self,
+        binding: ProductionFrameBinding,
+        access: &DriverAccess,
+    ) -> Result<(), ProductionParentError> {
+        self.production_source_node()?;
+        if self.production_frame.is_some() {
+            return Err(ProductionParentError::Protocol);
+        }
+        binding.assert_driver(access)?;
+        self.production_frame = Some(binding);
+        Ok(())
+    }
+    pub(crate) fn production_binding_for_driver(
+        &mut self,
+        access: &DriverAccess,
+    ) -> Result<&mut ProductionFrameBinding, ProductionParentError> {
+        self.production_source_node()?;
+        let binding = self
+            .production_frame
+            .as_mut()
+            .ok_or(ProductionParentError::Unavailable)?;
+        binding.assert_driver(access)?;
+        Ok(binding)
+    }
+    pub(crate) fn production_stop_once(
+        &mut self,
+        access: &DriverAccess,
+    ) -> Result<(), ProductionParentError> {
+        // No source/capability probe: terminal Stop after revocation only. Exact
+        // sealed binding identity is checked inside the concrete operation.
+        self.production_frame
+            .as_mut()
+            .ok_or(ProductionParentError::Unavailable)?
+            .stop_once(access)
+    }
+    pub(crate) fn production_fail(&mut self, access: &DriverAccess) -> Option<CloseOriginal> {
+        // Revoked capability cannot authorize a new operation. This only emits
+        // original terminal close after Slot and keeps original pending custody.
+        self.production_frame
+            .as_mut()
+            .and_then(|binding| binding.fail(access).ok())
+    }
+}
+
+pub(crate) fn begin_production(
+    parent: ParentLease,
+    permit: SessionPermit,
+    launch: ProductionLaunch,
+) -> DiagnosticSession {
+    begin_configured(
+        parent,
+        zbus::Connection::session(),
+        permit,
+        Launch::Production(Box::new(launch)),
+        TestFault::None,
+    )
+}
+
+impl Owner {
+    async fn run_production_acquired(
+        mut self,
+        launch: ProductionLaunch,
+        admission: Arc<SessionPermit>,
+        publish_child: watch::Sender<Option<Observation>>,
+        publish_startup: watch::Sender<Startup>,
+    ) -> ChildCleanup {
+        let identity = launch.import_identity();
+        let ticket = match self.resources.as_mut().and_then(|r| r.portal.as_mut()) {
+            Some(PortalOwner::Remote(remote)) => remote.issue_import_ticket(identity),
+            _ => Err(PortalError::Cancelled),
+        };
+        let (ticket, sender, receiver) = match (ticket, import_pair()) {
+            (Ok(ticket), Ok((sender, receiver))) => (ticket, sender, receiver),
+            _ => {
+                let result = self
+                    .child_rollback(EndReason::SupervisorFailed, Startup::SetupFailed)
+                    .await;
+                drop(launch);
+                return result;
+            }
+        };
+        let bundle = PortalChildBundle {
+            resources: self
+                .resources
+                .take()
+                .expect("actual original acquired resources"),
+            admission,
+            shared: self.shared.clone(),
+            production_frame: None,
+            #[cfg(feature = "native-frame-fixture")]
+            frame: None,
+        };
+        let (mut driver, mut custody) = match launch.install_original(bundle, receiver) {
+            Ok(started) => started,
+            Err(bundle) => {
+                let reason = self.shared.end(EndReason::SupervisorFailed);
+                let cleanup = bundle.cleanup(reason).await;
+                return ChildCleanup {
+                    startup: Startup::AdmissionFailed,
+                    child: None,
+                    cleanup: Some(cleanup),
+                    #[cfg(feature = "native-frame-fixture")]
+                    frame_terminal: None,
+                };
+            }
+        };
+        let mut child = driver.observe();
+        publish_child.send_replace(Some(child.clone()));
+        let startup_work = inline_startup(sender, ticket, &custody, &mut child);
+        let startup = tokio::select! {
+            biased;
+            _ = self.wait_remote() => Startup::Interrupted,
+            result = tokio::time::timeout(Duration::from_secs(2), startup_work) => result.unwrap_or(Startup::TimedOut),
+        };
+        publish_startup.send_replace(startup);
+        let observed = if startup == Startup::Queued {
+            tokio::select! {
+                biased;
+                reason = self.wait_remote() => Some(reason),
+                _ = child.finished() => None,
+                _ = driver.drive() => None,
+            }
+        } else {
+            None
+        };
+        let reason = self
+            .shared
+            .recorded_failure()
+            .or(observed)
+            .unwrap_or(EndReason::SupervisorFailed);
+        let reason = self.shared.end(reason);
+        driver.cancel();
+        let child = child.finished().await;
+        custody.wait().await;
+        let cleanup = match custody.try_take() {
+            // Original bundle/ingress/binding and admission stay through actual
+            // portal actor/connection/parent cleanup, not protocol terminal.
+            Ok(bundle) => Some(bundle.cleanup(reason).await),
+            Err(_) => None,
+        };
+        drop(driver);
+        ChildCleanup {
+            startup,
+            child: Some(child),
+            cleanup,
+            #[cfg(feature = "native-frame-fixture")]
+            frame_terminal: None,
+        }
+    }
 }

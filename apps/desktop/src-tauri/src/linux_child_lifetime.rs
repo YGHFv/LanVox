@@ -1,4 +1,4 @@
-//! Generic, native-free child lifetime experiment; no portal adapter exists.
+//! Child owner with finite diagnostics and a private continuous lifecycle policy.
 #![allow(dead_code)]
 use lanvox_video::CaptureAuthority;
 use std::process::{Child, Command, ExitStatus};
@@ -6,6 +6,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+#[path = "linux_child_live_policy.rs"]
+mod live_policy; // private: only actual owner and its trusted driver descendants
+
+#[cfg(all(test, feature = "fd-import-fixture"))]
+#[path = "production_parent_driver.rs"]
+mod production_driver;
+#[cfg(all(test, feature = "fd-import-fixture"))]
+pub(crate) use production_driver::{
+    prepare_window as prepare_production_window, CloseOriginal, DriverAccess, FormatSnapshot,
+    Negotiated, ParentError, PreparationError, PreparedProduction, ProductionFrameBinding,
+    ProductionLaunch, ProductionOperation, Reservation,
+};
+
+#[cfg(all(test, feature = "fd-import-fixture"))]
+pub(crate) use production_driver::qualification::install_positive_probe as production_qualification_install;
 
 const OWNER_LIMIT: usize = 32;
 static OWNERS: AtomicUsize = AtomicUsize::new(0);
@@ -82,6 +98,32 @@ pub(crate) struct Plan {
     #[cfg(test)]
     pub(super) fault: TestFault,
 }
+// Private execution projection. Public diagnostic Plan remains unchanged.
+enum RunPolicy {
+    Finite(Duration),
+    Live(live_policy::LiveWatch),
+}
+struct Execution {
+    command: Command,
+    policy: RunPolicy,
+    #[cfg(feature = "owner-lifecycle-fixture")]
+    announce_fixture_child: Option<std::sync::mpsc::SyncSender<u32>>,
+    #[cfg(test)]
+    fault: TestFault,
+}
+impl From<Plan> for Execution {
+    fn from(plan: Plan) -> Self {
+        Self {
+            command: plan.command,
+            policy: RunPolicy::Finite(plan.deadline),
+            #[cfg(feature = "owner-lifecycle-fixture")]
+            announce_fixture_child: plan.announce_fixture_child,
+            #[cfg(test)]
+            fault: plan.fault,
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) enum TestFault {
@@ -176,9 +218,49 @@ impl<T: Send + 'static, F: FnOnce(T, ChildReceipt) -> Result<(), ()> + Send + 's
         keepalive: T,
         finalize: F,
     ) -> Result<Self, StartFailure<T, F>> {
+        Self::install(plan.into(), authority, keepalive, finalize)
+    }
+
+    // Private actual-owner entry for its trusted production-driver descendant.
+    // Caller constructs the retained driver future with publisher already owned;
+    // never hand publisher to a public operation/escrow/JS facade.
+    fn start_live(
+        command: Command,
+        authority: CaptureAuthority,
+        keepalive: T,
+        finalize: F,
+    ) -> Result<(Self, live_policy::LivePublisher), StartFailure<T, F>> {
+        let (watch, publisher) = live_policy::live_pair(authority.clone());
+        let execution = Execution {
+            command,
+            policy: RunPolicy::Live(watch),
+            #[cfg(feature = "owner-lifecycle-fixture")]
+            announce_fixture_child: {
+                #[cfg(all(test, feature = "fd-import-fixture"))]
+                {
+                    production_driver::qualification::announce_sender()
+                }
+                #[cfg(not(all(test, feature = "fd-import-fixture")))]
+                {
+                    None
+                }
+            },
+            #[cfg(test)]
+            fault: TestFault::None,
+        };
+        let owner = Self::install(execution, authority, keepalive, finalize)?;
+        Ok((owner, publisher))
+    }
+
+    fn install(
+        plan: Execution,
+        authority: CaptureAuthority,
+        keepalive: T,
+        finalize: F,
+    ) -> Result<Self, StartFailure<T, F>> {
         if !authority.is_current()
-            || plan.deadline.is_zero()
-            || plan.deadline > Duration::from_secs(10)
+            || matches!(&plan.policy, RunPolicy::Finite(deadline)
+                if deadline.is_zero() || *deadline > Duration::from_secs(10))
             || OWNERS
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     (n < OWNER_LIMIT).then_some(n + 1)
@@ -347,7 +429,11 @@ impl<T, F> Drop for ChildGuard<'_, T, F> {
     }
 }
 
-fn run<T, F>(shared: &Shared<T, F>, sender: &watch::Sender<State>, mut plan: Plan) -> ChildReceipt {
+fn run<T, F>(
+    shared: &Shared<T, F>,
+    sender: &watch::Sender<State>,
+    mut plan: Execution,
+) -> ChildReceipt {
     if shared.stop.load(Ordering::Acquire) || !shared.authority.is_current() {
         return ChildReceipt::no_child(Cause::StopRequested);
     }
@@ -383,7 +469,10 @@ fn run<T, F>(shared: &Shared<T, F>, sender: &watch::Sender<State>, mut plan: Pla
         }
         TestFault::None => {}
     }
-    let deadline = Instant::now() + plan.deadline;
+    let (deadline, live) = match plan.policy {
+        RunPolicy::Finite(duration) => (Some(Instant::now() + duration), None),
+        RunPolicy::Live(watch) => (None, Some(watch)),
+    };
     loop {
         match child.child.try_wait() {
             Ok(Some(_)) => return child.finish(Cause::Exited, false),
@@ -410,7 +499,9 @@ fn run<T, F>(shared: &Shared<T, F>, sender: &watch::Sender<State>, mut plan: Pla
             Some(Cause::StopRequested)
         } else if !shared.authority.is_current() {
             Some(Cause::AuthorityRevoked)
-        } else if Instant::now() >= deadline {
+        } else if deadline.is_some_and(|end| Instant::now() >= end)
+            || live.as_ref().is_some_and(live_policy::LiveWatch::expired)
+        {
             Some(Cause::Deadline)
         } else {
             None

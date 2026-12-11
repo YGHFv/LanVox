@@ -1,4 +1,13 @@
 fn main() {
+    #[cfg(feature = "native-capture-helper")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        compile_fixture(
+            "lanvox_native_capture",
+            "lanvox-linux-capture-helper",
+            "src/native/native-capture.c",
+            "src/native/native-capture.h",
+        );
+    }
     #[cfg(feature = "native-init-fixture")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         native_fixture();
@@ -8,6 +17,15 @@ fn main() {
             "lanvox-native-source-fixture",
             "src/native/fixture-server.c",
             "src/native/fixture-server.h",
+        );
+    }
+    #[cfg(feature = "native-source-fixture")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        compile_fixture(
+            "lanvox_production_provider",
+            "lanvox-production-source-qualification",
+            "src/native/production-provider.c",
+            "src/native/production-provider.h",
         );
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
@@ -31,16 +49,16 @@ fn native_fixture() {
     );
 }
 
-#[cfg(feature = "native-init-fixture")]
+#[cfg(any(feature = "native-init-fixture", feature = "native-capture-helper"))]
 fn compile_fixture(name: &str, binary: &str, source: &str, header: &str) {
-    // This archive and its native dependencies belong only to the opt-in fresh
-    // fixture executable. Do not emit automatic package-wide link metadata.
+    // Each archive and its native dependencies belong only to the named opt-in
+    // helper/fixture binary. Do not emit package-wide native link metadata.
     let native = pkg_config::Config::new()
         .cargo_metadata(false)
         .atleast_version("0.3.48")
         .probe("libpipewire-0.3")
-        .expect("native-init fixture requires existing PipeWire dev headers");
-    assert!(native.frameworks.is_empty(), "Linux fixture only");
+        .expect("Linux native helper requires PipeWire >=0.3.48 development files");
+    assert!(native.frameworks.is_empty(), "Linux native binary only");
     let mut compiler = cc::Build::new();
     compiler
         .cargo_metadata(false)

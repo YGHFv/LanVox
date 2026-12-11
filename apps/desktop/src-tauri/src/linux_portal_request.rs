@@ -240,7 +240,6 @@ impl OwnedScreenCast {
                 fd: Some(resource.fd),
                 stream: resource.stream,
                 lease: Some(self),
-                #[cfg(all(test, feature = "fd-import-fixture"))]
                 import: RemoteImportState::new(),
             }),
             Err(error) => Err((self, error)),
@@ -393,18 +392,15 @@ pub(super) struct OwnedPortalRemote {
     fd: Option<OwnedFd>,
     stream: PortalStream,
     lease: Option<OwnedScreenCast>,
-    #[cfg(all(test, feature = "fd-import-fixture"))]
     import: RemoteImportState,
 }
 
-#[cfg(all(test, feature = "fd-import-fixture"))]
 struct RemoteImportState {
     identity: Arc<()>,
     issued: bool,
     attempted: bool,
     correlation: Option<super::linux_fd_import::ImportIdentity>,
 }
-#[cfg(all(test, feature = "fd-import-fixture"))]
 impl RemoteImportState {
     fn new() -> Self {
         Self {
@@ -417,12 +413,10 @@ impl RemoteImportState {
 }
 
 // Correlation and original remote identity only; never owns a descriptor.
-#[cfg(all(test, feature = "fd-import-fixture"))]
 pub(super) struct RemoteImportTicket {
     identity: Arc<()>,
     correlation: super::linux_fd_import::ImportIdentity,
 }
-#[cfg(all(test, feature = "fd-import-fixture"))]
 impl OwnedPortalRemote {
     pub(super) fn issue_import_ticket(
         &mut self,

@@ -103,40 +103,7 @@ impl ImportSender {
 
     // Shared decoder. Classify errno BEFORE error(Debug) erases WouldBlock.
     fn try_receive_armed(&self) -> io::Result<bool> {
-        let mut bytes = [0; ARMED.len()];
-        let mut space = [MaybeUninit::uninit();
-            rustix::cmsg_space!(ScmRights(MAX_RECEIVED_FDS), ScmCredentials(1))];
-        let mut ancillary = RecvAncillaryBuffer::new(&mut space);
-        let message = match recvmsg(
-            &self.channel,
-            &mut [IoSliceMut::new(&mut bytes)],
-            &mut ancillary,
-            RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
-        ) {
-            Ok(message) => message,
-            Err(Errno::AGAIN) => return Ok(false),
-            Err(error_code) => return Err(error(error_code)),
-        };
-        let mut unexpected = false;
-        for control in ancillary.drain() {
-            unexpected = true;
-            if let RecvAncillaryMessage::ScmRights(descriptors) = control {
-                // Close every actually delivered capability even on rejection.
-                for descriptor in descriptors {
-                    drop(descriptor);
-                }
-            }
-        }
-        if unexpected
-            || message
-                .flags
-                .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
-            || message.bytes != ARMED.len()
-            || &bytes != ARMED
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(true)
+        self.try_receive_original_armed()
     }
 }
 

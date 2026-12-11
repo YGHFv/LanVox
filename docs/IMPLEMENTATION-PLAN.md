@@ -1,5 +1,13 @@
 # 客户端与 IPv6 组网实施台账
 
+## 2026-12-12 P1 集成：连续后端及包装源码，资格尚未执行
+
+本轮集成基线为 `77a1d7cfce95479fa580c4d40baa6406252164c9`；主控隔离工作树已接入 34 份后端源码与 6 份包装变更，含原 Session node/import/custody、单 ticket checked cancel、同一实际 owner 的 Finite/Live 策略、LXCTv2/LXFP、独立 helper/native 和固定配置 Debian 包装。源码接线仍为私有资格路径，未新增产品采集入口；`native-capture-helper` 只供 opt-in 构建，Linux 系统发送保持禁用。
+
+已取得的独立本地证据为 helper 组件58/0/0、transport11/0/0、ABI/header harness 的 pixel/header15/0/0、parent policy19/0/0 及 helper/transport 独立严格 Clippy；共享测试有交叠，不累计为全链数量。Rust ABI 可独立检查、上述测试未调用 native C；C 仅以真实0.3.48头取得 syntax/ABI 检查，没有实际 native 链接/运行资格。这些证据不等同整合后新精确 SHA 的 CI、安装包或设备验收。
+
+P1 positive 资格已接入真实 Tauri/Session/provider 原路径及三个独立进程场景，尚未运行，P1 不勾选完成。下一集中门槛包括真实 native 链接、精确包/安装信任、连续与静态 NoFrame、权限/期限/故障及真实 wait/cleanup；P3 双端桌面独立待验。包装脚本、固定430LF配置、命令与限制统一见 [LINUX.md](LINUX.md)，不在台账重复诊断过程。主控遵守 jobs≤2/资源窗口，验证与审查通过后仅普通推送源码，补丁/日志/包本地归档。下文旧状态保持历史语义。
+
 ## 2026-12-12 恢复阶段：C8f2 精确审计闭合，C8g 接入待验证
 
 精确 `1c11838cf21deb69b907cce49b5f6f7e8732e266` 的 [CI 48773007001](https://github.com/YGHFv/LanVox/actions/runs/48773007001) 四 job 和全部步骤成功。独立核验 43 项源码身份、旧门槛/vault十次/source八项/LVSC/LVSB、两个完整 BGRx 图案、source/helper 真实 wait0、held Close、原 Session 异步清理与库身份。Windows core149/legacy138/Tauri119通过6ignored；Linux Tauri176通过8ignored。精确 Debian 13,371,254 字节、21项payload无fixture、GUI17项直接依赖无PipeWire，SHA256 `cbe672c85686ad5ea1b799fb8fb413f358a94e2b9ebb8ee45926bff0392630bd`；未安装启动。本地审计 `.packaging/validation/1c11838/AUDIT.md` 保留原空source-status checker失败，补充严格检查仅接受精确未跟踪pycache行，无跟踪修改。

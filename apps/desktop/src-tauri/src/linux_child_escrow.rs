@@ -487,3 +487,9 @@ enum FrameCommand {
     Quiesce,
     FinishStop,
 }
+
+#[cfg(all(test, feature = "fd-import-fixture"))]
+#[path = "production_parent_escrow.rs"]
+mod production;
+#[cfg(all(test, feature = "fd-import-fixture"))]
+pub(crate) use production::{FixedPortalFinalizer, PortalLiveInstall};

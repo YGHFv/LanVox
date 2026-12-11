@@ -100,6 +100,13 @@ jobs:
           node scripts/check-release.mjs
           node --test scripts/prepare-android.test.mjs
           bash -n scripts/build-linux.sh
+          bash -n scripts/build-linux-capture-package.sh
+          python3 -B - <<'PY'
+          import ast
+          from pathlib import Path
+          for name in ('check-linux-capture-package.py', 'check-linux-capture-installed.py'):
+              ast.parse((Path('scripts') / name).read_text(encoding='utf-8'))
+          PY
           python3 -B scripts/test-measure-linux-process.py
       - name: Check Linux platform UI and credential fallback
         env:
@@ -219,12 +226,106 @@ jobs:
         # 90m leaves415s for Python/hash/filesystem/cleanup overhead, not a
         # sum-of-job-maxima guarantee; the independent job cap remains150m.
         timeout-minutes: 90
-        run: bash scripts/test-linux-owner-lifecycle.sh --fd-import --portal-child --native-init --native-source --native-stream --owned-frames
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD --
+          bash scripts/test-linux-owner-lifecycle.sh --fd-import --portal-child --native-init --native-source --native-stream --owned-frames
+          git diff --exit-code HEAD --
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.
         # This job does not launch the application or create a release/tag.
         run: bash scripts/build-linux.sh 2>&1 | tee .packaging/linux-logs/package.log
+      - name: Link and test the opt-in continuous capture helper
+        # These component tests use the actual helper target and native link.
+        # They do not run a provider or qualify the complete parent lifecycle.
+        run: |
+          set -euo pipefail
+          test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 4194304
+          test "$(df -Pk . | awk 'NR == 2 {print $4}')" -ge 20971520
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
+            --features native-capture-helper --bin lanvox-linux-capture-helper -- -D warnings \
+            2>&1 | tee .packaging/linux-logs/production-helper-clippy.log
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
+            --features native-capture-helper --bin lanvox-linux-capture-helper -- --test-threads=1 \
+            2>&1 | tee .packaging/linux-logs/production-helper-tests.log
+      - name: Build and audit the opt-in capture Debian payload
+        id: linux_capture_package
+        # Separate default GUI build and helper-only link. No host install or
+        # product activation; retain the audited package locally on this runner.
+        run: |
+          set -euo pipefail
+          bash scripts/build-linux-capture-package.sh 2>&1 | tee .packaging/linux-logs/capture-package.log
+      - name: Build the private continuous capture provider
+        # Reuse this run's actual feature-test binary and its dependency target.
+        # The original lifecycle gate already compiled the new ignored test.
+        timeout-minutes: 22
+        run: |
+          set -euo pipefail
+          test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -ge 4194304
+          test "$(df -Pk . | awk 'NR == 2 {print $4}')" -ge 20971520
+          diagnostic="$GITHUB_WORKSPACE/.packaging/owner-lifecycle-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test -f "$diagnostic/test-build.log"
+          mkdir .packaging/production-qualification-ci
+          cp "$diagnostic/test-build.log" .packaging/production-qualification-ci/test-build.log
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
+            --target-dir "$diagnostic/target" --features native-frame-fixture \
+            --bin lanvox-production-source-qualification -- -D warnings \
+            2>&1 | tee .packaging/linux-logs/production-provider-clippy.log
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
+            --target-dir "$diagnostic/target" --features native-frame-fixture \
+            --bin lanvox-production-source-qualification --message-format=json \
+            > .packaging/production-qualification-ci/source-build.jsonl
+          git diff --exit-code HEAD --
+      - name: Install audited capture files and test the actual continuous path
+        # Explicit installation is confined to this disposable GitHub runner.
+        # The qualification scripts themselves run unprivileged and never install.
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import hashlib, json, os, pathlib, runpy
+          root = pathlib.Path.cwd().resolve(strict=True)
+          evidence = root / '.packaging/production-qualification-ci'
+          reports = list((root / '.packaging/linux-capture-package').glob('gate-*/QUALIFIED.json'))
+          if len(reports) != 1:
+              raise SystemExit('Need exactly one audited capture payload report')
+          report = reports[0].resolve(strict=True)
+          data = json.loads(report.read_text(encoding='utf-8'))
+          if data['schema'] != 1 or data['qualification'] != 'payload-only-product-disabled':
+              raise SystemExit('Unexpected payload qualification')
+          deb = pathlib.Path(data['deb']).resolve(strict=True)
+          if deb.parent != report.parent or hashlib.sha256(deb.read_bytes()).hexdigest() != data['deb_sha256']:
+              raise SystemExit('Audited Debian path or bytes changed')
+          binder = runpy.run_path('scripts/prepare-linux-production-qualification.py')
+          test = binder['artifact'](evidence / 'test-build.log', 'lanvox_desktop_lib', True)
+          source = binder['artifact'](evidence / 'source-build.jsonl', 'lanvox-production-source-qualification', False)
+          selected = [deb, report, report.parent / 'source-identity.json', test, source,
+                      pathlib.Path('/usr/bin/lanvox-linux-capture-helper')]
+          if any('\n' in str(path) or '\0' in str(path) for path in selected):
+              raise SystemExit('Unexpected artifact path')
+          (evidence / 'selection.list').write_bytes(b'\0'.join(os.fsencode(path) for path in selected) + b'\0')
+          (evidence / 'selection.json').write_text(json.dumps(list(map(str, selected)), indent=2) + '\n', encoding='utf-8')
+          PY
+          evidence="$GITHUB_WORKSPACE/.packaging/production-qualification-ci"
+          mapfile -d '' selected < "$evidence/selection.list"
+          test "${#selected[@]}" -eq 6
+          sudo dpkg -i "${selected[0]}"
+          python3 -B scripts/check-linux-capture-installed.py "${selected[1]}"
+          sudo install -d -o root -g root -m 0755 /usr/lib/lanvox-qualification
+          sudo install -o root -g root -m 0755 -- "${selected[3]}" /usr/lib/lanvox-qualification/lanvox-production-tests
+          sudo install -o root -g root -m 0755 -- "${selected[4]}" /usr/lib/lanvox-qualification/lanvox-production-source-qualification
+          sudo install -o root -g root -m 0755 -- "${selected[5]}" /usr/lib/lanvox-qualification/lanvox-linux-capture-helper
+          python3 -B scripts/prepare-linux-production-qualification.py \
+            --repo "$GITHUB_WORKSPACE" --qualified "${selected[1]}" --source-identity "${selected[2]}" \
+            --test-build-json "$evidence/test-build.log" --source-build-json "$evidence/source-build.jsonl" \
+            --output "$evidence/installed-manifest.json"
+          for case in static12s bgrx256x128 rgbx256x128; do
+            bash scripts/test-linux-portal-request.sh --production-live \
+              "$evidence/installed-manifest.json" "$case" "$evidence/$case" \
+              2>&1 | tee ".packaging/linux-logs/production-$case.log"
+          done
+          git diff --exit-code HEAD --
       - name: Verify lockfiles stayed unchanged
         if: always()
         run: git diff --exit-code -- Cargo.lock apps/desktop/src-tauri/Cargo.lock apps/desktop/pnpm-lock.yaml
@@ -242,6 +343,12 @@ jobs:
             .packaging/linux-build/gate-*/*.txt
             .packaging/linux-build/gate-*/*.sha256
             .packaging/linux-build/gate-*/*.desktop
+            .packaging/linux-capture-package/gate-*/*.json
+            .packaging/linux-capture-package/gate-*/*.txt
+            .packaging/linux-capture-package/gate-*/*.sha256
+            .packaging/production-qualification-ci/**/*.json
+            .packaging/production-qualification-ci/**/*.log
+            .packaging/production-qualification-ci/*.jsonl
             .packaging/owner-lifecycle-ci-*/*.log
             .packaging/owner-lifecycle-ci-*/results.json
             .packaging/owner-lifecycle-ci-*/native-init-evidence/*.json

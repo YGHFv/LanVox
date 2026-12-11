@@ -118,14 +118,11 @@ impl ImportSender {
 }
 
 // Only the actual parser creates ArmedSender; no caller readiness boolean.
-#[cfg(all(test, feature = "fd-import-fixture"))]
 pub(super) enum ArmAttempt {
     Pending(ImportSender),
     Armed(ArmedSender),
 }
-#[cfg(all(test, feature = "fd-import-fixture"))]
 pub(super) struct ArmedSender(ImportSender);
-#[cfg(all(test, feature = "fd-import-fixture"))]
 impl ArmedSender {
     pub(super) fn queue_borrowed(
         self,
@@ -220,3 +217,48 @@ mod tests;
 #[cfg(feature = "fd-import-fixture")]
 #[path = "linux_fd_import_fixture.rs"]
 mod fixture;
+
+// Original trusted launch handshake, shared by production and diagnostic parser.
+const ORIGINAL_ARMED: &[u8; 8] = b"LVREADY1";
+#[path = "production_fd_import_adapter.rs"]
+mod production_adapter;
+impl ImportSender {
+    fn try_receive_original_armed(&self) -> std::io::Result<bool> {
+        let mut bytes = [0; ORIGINAL_ARMED.len()];
+        let mut space = [MaybeUninit::uninit();
+            rustix::cmsg_space!(ScmRights(MAX_RECEIVED_FDS), ScmCredentials(1))];
+        let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+        let message = match recvmsg(
+            &self.channel,
+            &mut [IoSliceMut::new(&mut bytes)],
+            &mut ancillary,
+            RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
+        ) {
+            Ok(message) => message,
+            Err(Errno::AGAIN) => return Ok(false),
+            Err(error_code) => {
+                return Err(std::io::Error::from_raw_os_error(error_code.raw_os_error()))
+            }
+        };
+        let mut unexpected = false;
+        for control in ancillary.drain() {
+            unexpected = true;
+            if let RecvAncillaryMessage::ScmRights(descriptors) = control {
+                // Close every actually delivered capability even on rejection.
+                for descriptor in descriptors {
+                    drop(descriptor);
+                }
+            }
+        }
+        if unexpected
+            || message
+                .flags
+                .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
+            || message.bytes != ORIGINAL_ARMED.len()
+            || &bytes != ORIGINAL_ARMED
+        {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(true)
+    }
+}

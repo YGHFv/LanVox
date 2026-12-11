@@ -1,5 +1,35 @@
 # Linux 桌面构建与原生集成
 
+## 当前状态（2026-12-12）：P1 后端与打包源码已集成，实际资格待执行
+
+本轮以 `77a1d7cfce95479fa580c4d40baa6406252164c9` 为源码基线，主控在隔离工作树集成 34 份 P1 源码及 6 份包装变更。P1 指连续 Linux 捕获后端里程碑；源码集成不代表该里程碑完成。原 Session 的真实 node、operation/epoch、FD import、唯一 raw ticket/custody 和实际 child wait 接入私有 driver；同一 owner 保留原有限诊断策略并增加连续生命周期策略。生产数据使用 LXFP 有界分块，LXCTv2 管理 control/credit/NoFrame。独立 native helper 支持受限任意 BGRx/RGBx 帧，不沿用旧诊断的图案、两帧或固定运行时长。
+
+Linux 产品系统屏幕发送仍禁用。私有 parent/driver 接线目前用于资格路径，未开放 manager/UI 或公共捕获入口；构建 helper、收到 Pong、装配完整帧均不授予产品发送权。原能力、同一 pending ticket、期限和真实 wait/cleanup 仍须按原路径验证；Slot→raw 的同步提交/checked cancel 仍可能阻塞，不宣称严格 nonblocking。
+
+主控已实际执行 Linux helper 组件 **58 passed / 0 failed / 0 ignored**、独立 transport **11/0/0**、ABI/header harness 中 pixel/header **15/0/0**、parent 生命周期 policy **19/0/0**，helper/transport 独立严格 Clippy 也已通过。58 项中包含 codec/transport 等共享测试，以上计数不得相加冒充独立覆盖。ABI harness 可检查 Rust 布局，不调用 native C；15 项是像素与 header 测试。native C 仅取得真实 PipeWire 0.3.48 头文件下 syntax/ABI 检查，尚无实际链接、provider 或完整安装运行证据。这些是组件证据，不是新精确提交的全量 CI，也不是端到端或桌面验收。
+
+### opt-in helper 与 Debian 包装
+
+`native-capture-helper` 仅启用真实独立 helper target 的构建依赖，不依赖 fixture feature、不激活产品。GUI 默认构建不编译该 C translation unit，所有 PipeWire native 链接参数只发给 helper binary。Ubuntu22.04 x86_64 上准备好 [CI 中既有原生依赖](../.github/workflows/ci.yml)、Rust1.92.0、Node22 和 pnpm10.28.0 后，可由主控串行运行：
+
+```sh
+# 单独构建 helper；这不会启动捕获。
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 \
+  cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --release \
+  --target x86_64-unknown-linux-gnu --no-default-features \
+  --features native-capture-helper --bin lanvox-linux-capture-helper
+# opt-in 包装：先构建 helper，再以默认 feature 构建 GUI 并审计包。
+bash scripts/build-linux-capture-package.sh
+```
+
+包装脚本使用 jobs≤2、可用 RAM≥4GiB/磁盘≥20GiB 门槛，固定三份锁文件，保留 ignored 本地证据；不安装、启动、发布或上传二进制。普通 `scripts/build-linux.sh` 和基础 Tauri 配置保持原行为。opt-in 包包含 `/usr/bin/lanvox-desktop` 与 sibling `/usr/bin/lanvox-linux-capture-helper`，以及 root:root/0644 的 `/usr/share/lanvox/pipewire/capture-client.conf`。配置必须是 Git blob 与工作文件均匹配的 430 LF 字节，SHA256 `566de6632aa1ce6cf0d7ecad736b9052e4dcb4603c36ea801bb3b8d085626e73`；精确 `.gitattributes` 防止 autocrlf 转换。不得提供 `.d`、替代 `client.conf` 或任意配置路径。运行依赖显式包含 `libpipewire-0.3-0 (>= 0.3.48)`、`libpipewire-0.3-modules`、`libspa-0.2-modules`，保留既有 GUI 依赖。
+
+包检查脚本 `check-linux-capture-package.py` 用 tar 元数据、原始字节与 readelf 核验 root 所有权、模式、路径和 GUI/helper 链接隔离；`QUALIFIED.json` 仅表示 payload 合格。只有一次性 CI 环境显式安装该精确包后，桌面测试用户才运行 `python3 -B scripts/check-linux-capture-installed.py /绝对证据路径/QUALIFIED.json` 做只读安装检查。脚本不提权、不修复系统路径，不移除已有配置。当前包装源码已接入，实际构建/审计/安装门槛仍待执行。
+
+### 下一有限门槛
+
+P1 实际正向资格源码已接入真实 Tauri window→原 `prepare_window`→portal/source/import→native helper→原 ticket 的同一路径；该 runner 包含 static12s、BGRx256×128、RGBx256×128 三个独立进程场景，尚未运行，P1 不标完成。接下来集中取得实际 native 链接、root-owned 安装布局、连续任意帧、静态 NoFrame/checked cancel、撤权/断连与实际 wait/cleanup 证据，不能以普通 Pong 或 parent 未收到帧证明 no-credit 零 dequeue。P3 是后续两端实际桌面的发送/接收验收；私有 provider/Xvfb 测试不替代 X11/Wayland、manager/UI、D01–D12 及长期性能。以下历次“当前”段均为历史证据，不为本轮源码继承通过状态。
+
 ## 当前验证（2026-12-12）：1c11838 raw 正常场景闭合
 
 精确 `1c11838cf21deb69b907cce49b5f6f7e8732e266` 的 [CI 48773007001](https://github.com/YGHFv/LanVox/actions/runs/48773007001) 四job、全部旧门槛/vault十次/source八项、43项源码身份和原Session两个完整BGRx图案均已独立审计通过；source/helper实际wait0、held Close、原异步清理和库隔离通过。Debian0.1.3/amd64只读审计通过，21项payload无fixture、GUI直接依赖无PipeWire，SHA256 `cbe672c85686ad5ea1b799fb8fb413f358a94e2b9ebb8ee45926bff0392630bd`；未安装启动。CI只有精确未跟踪pycache目录，无跟踪修改，审计保留原空状态检查失败及严格补充检查。

@@ -985,3 +985,140 @@ fn raw_owner_drop_revokes_original_authority_before_terminal_observer() {
         .unwrap());
     assert!(ingress.shared.state.lock().unwrap().inflight.is_none());
 }
+
+#[test]
+fn checked_cancel_exact_ticket_releases_only_reservation_without_pixels_or_time() {
+    let (mut capturer, ingress, gate) = fixture(LinuxRawFormat::Bgrx);
+    let owned = ticket(&ingress, 1, 1);
+    assert!(ingress.cancel_reserved_buffer(owned).is_ok());
+    assert!(gate.terminal_reason().is_none());
+    {
+        let state = ingress.shared.state.lock().unwrap();
+        assert!(state.inflight.is_none());
+        assert!(state.accepted.is_none());
+        assert!(state.latest.is_none());
+    }
+    pending(&mut capturer);
+    let replacement = ticket(&ingress, 1, 2);
+    assert!(ingress
+        .submit_rows(replacement, layout(LinuxRawFormat::Bgrx), &[17; 16])
+        .unwrap());
+    let sample = ready(&mut capturer);
+    assert_eq!(sample.frame.timestamp_us, 2);
+    assert_eq!(sample.frame.rgba, [17, 17, 17, 255].repeat(4));
+}
+
+#[test]
+fn checked_cancel_foreign_ticket_returns_same_original_without_releasing_either() {
+    let (_first_capture, first, _) = fixture(LinuxRawFormat::Rgbx);
+    let (_second_capture, second, _) = fixture(LinuxRawFormat::Rgbx);
+    let owned = ticket(&first, 1, 1);
+    let serial = owned.serial;
+    let other = ticket(&second, 1, 1);
+    let returned = second.cancel_reserved_buffer(owned).err().unwrap();
+    assert_eq!(returned.serial, serial);
+    assert!(Weak::ptr_eq(
+        &returned.shared,
+        &Arc::downgrade(&first.shared)
+    ));
+    assert_eq!(first.shared.state.lock().unwrap().inflight, Some(serial));
+    assert_eq!(
+        second.shared.state.lock().unwrap().inflight,
+        Some(other.serial)
+    );
+    assert!(first.cancel_reserved_buffer(returned).is_ok());
+    assert!(second.cancel_reserved_buffer(other).is_ok());
+}
+
+#[test]
+fn checked_cancel_contended_state_returns_original_for_custody_then_can_retire() {
+    let (_capturer, ingress, _) = fixture(LinuxRawFormat::Rgba);
+    let owned = ticket(&ingress, 1, 1);
+    let serial = owned.serial;
+    let held = ingress.shared.state.lock().unwrap();
+    let returned = ingress.cancel_reserved_buffer(owned).err().unwrap();
+    assert_eq!(returned.serial, serial);
+    assert_eq!(held.inflight, Some(serial));
+    drop(held);
+    assert!(ingress.cancel_reserved_buffer(returned).is_ok());
+}
+
+#[test]
+fn checked_cancel_revoked_or_resized_ticket_never_reports_success_or_loses_custody() {
+    for revoke in [true, false] {
+        let (_capturer, ingress, gate) = fixture(LinuxRawFormat::Rgba);
+        let owned = ticket(&ingress, 1, 1);
+        let serial = owned.serial;
+        if revoke {
+            gate.cancel();
+        } else {
+            assert_eq!(ingress.begin_resize(1), Some(2));
+        }
+        let returned = ingress.cancel_reserved_buffer(owned).err().unwrap();
+        assert_eq!(returned.serial, serial);
+        assert_eq!(ingress.shared.state.lock().unwrap().inflight, Some(serial));
+        assert!(ingress.reserve_buffer(if revoke { 1 } else { 2 }).is_none());
+        drop(returned); // actual test teardown, not a successful NoFrame receipt
+        assert!(ingress.shared.state.lock().unwrap().inflight.is_none());
+    }
+}
+
+#[test]
+fn checked_cancel_keeps_previous_accepted_sample_and_its_time() {
+    let (mut capturer, ingress, _) = fixture(LinuxRawFormat::Rgba);
+    let first = ticket(&ingress, 1, 1);
+    assert!(ingress
+        .submit_rows(first, layout(LinuxRawFormat::Rgba), &[23; 16])
+        .unwrap());
+    let empty = ticket(&ingress, 1, 40_000);
+    assert!(ingress.cancel_reserved_buffer(empty).is_ok());
+    let sample = ready(&mut capturer);
+    assert_eq!(sample.frame.timestamp_us, 1);
+    assert_eq!(sample.frame.rgba, [23; 16]);
+    assert_eq!(ingress.shared.state.lock().unwrap().accepted.unwrap().1, 1);
+    pending(&mut capturer);
+}
+
+#[test]
+fn checked_cancel_poison_returns_original_and_does_not_recover_into_success() {
+    let (_capturer, ingress, _) = fixture(LinuxRawFormat::Rgba);
+    let owned = ticket(&ingress, 1, 1);
+    let serial = owned.serial;
+    let shared = ingress.shared.clone();
+    assert!(std::thread::spawn(move || {
+        let _held = shared.state.lock().unwrap();
+        panic!("controlled raw-state poison");
+    })
+    .join()
+    .is_err());
+    let returned = ingress.cancel_reserved_buffer(owned).err().unwrap();
+    assert_eq!(returned.serial, serial);
+    assert_eq!(
+        ingress
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .inflight,
+        Some(serial)
+    );
+    drop(returned); // original fallback Drop policy only during test teardown
+}
+
+#[test]
+fn checked_cancel_original_atomic_authority_revocation_preserves_pending_ticket() {
+    let (authority, _capturer, ingress, _) = authority_fixture();
+    ingress
+        .format_ready(1, size(), LinuxRawFormat::Rgba)
+        .unwrap();
+    let owned = ticket(&ingress, 1, 1);
+    let serial = owned.serial;
+    authority.invalidate();
+    let returned = ingress.cancel_reserved_buffer(owned).err().unwrap();
+    assert_eq!(returned.serial, serial);
+    assert!(!authority.is_current());
+    assert_eq!(ingress.shared.state.lock().unwrap().inflight, Some(serial));
+    assert!(ingress.reserve_buffer(1).is_none());
+    drop(returned); // final custody teardown only; no successful cancellation
+    assert!(ingress.shared.state.lock().unwrap().inflight.is_none());
+}

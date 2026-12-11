@@ -1,5 +1,11 @@
 # 项目现状、后续功能与优化计划
 
+## 当前进展（2026-12-12）：P1 连续后端源码接入，实际资格未完成
+
+在精确源码基线 `77a1d7cfce95479fa580c4d40baa6406252164c9` 上，主控已于隔离工作树集成 P1 原 Session/原票据/同一 owner 的连续后端、真实独立 native helper、LXCTv2/LXFP 及固定配置包装源码。`native-capture-helper` 是 opt-in 构建开关，不是产品开关；Linux 系统屏幕发送仍 disabled，manager/UI 尚未接通。组件与包装使用说明见 [LINUX.md](LINUX.md)，本轮未声称阶段24C或 Linux 客户端完成。
+
+有限推进顺序是：P1 集中完成真实 native 链接、root-owned 包安装和原 Session/provider 正向及必要故障资格；通过后再推进 manager/UI 用户路径；P3 单独取得双端实际桌面、X11/Wayland 和设备验收。P1 正向 runner 三场景源码已接入、尚未运行。现有 helper58、transport11、ABI/header15、policy19 是有交叠的组件证据，不能替代全链路；旧精确 SHA 的 CI 和诊断图案也不为新源码补齐资格。以下旧“当前/最新”段保留为历史。
+
 ## 当前进展（2026-12-12）：1c11838 正常 raw 资格闭合；C8g 接入待新 CI
 
 精确 `1c11838cf21deb69b907cce49b5f6f7e8732e266` 的 [CI 48773007001](https://github.com/YGHFv/LanVox/actions/runs/48773007001) 四 job 全部成功。43 项源码身份、全部旧门槛、vault 十次、source 八场景及 LVSC/LVSB 已独立核验；实际两个完整 BGRx 图案、source/helper wait0、held Close、原 Session 清理和库身份均通过。Debian 0.1.3/amd64 只读审计通过，SHA256 `cbe672c85686ad5ea1b799fb8fb413f358a94e2b9ebb8ee45926bff0392630bd`，未安装或启动。CI 只有精确未跟踪 `scripts/pipewire-qualification/__pycache__/`，原空状态 checker 失败保留并另行严格核查；没有跟踪源码修改。证据在本地 `.packaging/validation/1c11838/AUDIT.md`。

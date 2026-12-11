@@ -1,0 +1,164 @@
+use super::*;
+// Intended include inside original linux_child_escrow, no module registration.
+// Original Slot/Permit/Contents remain the only custody engine.
+use crate::linux_child_lifetime::ChildReceipt;
+use crate::linux_child_lifetime::{
+    DriverAccess, FormatSnapshot, ParentError, ProductionFrameBinding, Reservation,
+};
+use crate::linux_portal_session::child::PortalChildBundle;
+use std::num::NonZeroU64;
+use std::time::Instant;
+
+/// Unique install owner; no Clone and no arbitrary value/take getter.
+pub(crate) struct PortalLiveInstall {
+    slot: Arc<Slot<PortalChildBundle>>,
+}
+/// Only observation capability. Cannot finalize, rollback or return resources.
+pub(crate) struct PortalLiveObservation {
+    slot: Arc<Slot<PortalChildBundle>>,
+}
+pub(crate) type FixedPortalFinalizer = fn(PortalLiveInstall, ChildReceipt) -> Result<(), ()>;
+impl PortalLiveInstall {
+    pub(crate) fn prepare(
+        mut value: PortalChildBundle,
+        authority: CaptureAuthority,
+        access: &DriverAccess,
+    ) -> Result<(Self, PortalLiveObservation), StartFailure<PortalChildBundle>> {
+        if !authority.is_current() || value.production_binding_for_driver(access).is_err() {
+            authority.invalidate();
+            return Err(StartFailure { value });
+        }
+        let Some(permit) = Permit::acquire() else {
+            authority.invalidate();
+            return Err(StartFailure { value });
+        };
+        let slot = Arc::new(Slot {
+            authority,
+            contents: Mutex::new(Contents {
+                held: Some((value, permit)),
+                available: false,
+            }),
+        });
+        Ok((Self { slot: slot.clone() }, PortalLiveObservation { slot }))
+    }
+    pub(crate) fn finish(self, receipt: ChildReceipt) -> Result<(), ()> {
+        if receipt.spawned && !receipt.reaped() {
+            return Err(());
+        }
+        let mut contents = self.slot.contents.lock().map_err(|_| ())?;
+        contents.available = true;
+        Ok(())
+    }
+    /// Only actual failed Owner installation returns this typed failure. Original
+    /// installer returns Err before any child can spawn; no caller no-child flag.
+    pub(crate) fn recover_failed_install(
+        failure: crate::linux_child_lifetime::StartFailure<Self, FixedPortalFinalizer>,
+    ) -> PortalChildBundle {
+        let crate::linux_child_lifetime::StartFailure {
+            keepalive,
+            finalize: _,
+        } = failure;
+        let mut contents = keepalive
+            .slot
+            .contents
+            .lock()
+            .expect("unpublished original slot");
+        assert!(!contents.available, "failed installation never finalized");
+        let (value, permit) = contents.held.take().expect("unique unstarted resource");
+        drop(permit);
+        value
+    }
+}
+impl PortalLiveObservation {
+    pub(crate) fn attach(self, child: Observation) -> CleanupObserver<PortalChildBundle> {
+        CleanupObserver {
+            slot: self.slot,
+            child,
+        }
+    }
+}
+
+impl CleanupObserver<PortalChildBundle> {
+    fn production_current<'a>(
+        &self,
+        contents: &'a mut Contents<PortalChildBundle>,
+        access: &DriverAccess,
+    ) -> Result<&'a mut ProductionFrameBinding, ParentError> {
+        if contents.available
+            || self.child.snapshot() != State::Running
+            || !self.slot.authority.is_current()
+        {
+            return Err(ParentError::Unavailable);
+        }
+        let (bundle, _) = contents.held.as_mut().ok_or(ParentError::Unavailable)?;
+        // Same original Shared->parent/portal/actor probe before each operation.
+        bundle.production_binding_for_driver(access)
+    }
+    /// Terminal-only named operation. Never use production_current here:
+    /// original authority was already revoked, and cannot authorize new work.
+    pub(crate) fn production_stop_once(&self, access: &DriverAccess) {
+        let Ok(mut contents) = self.slot.contents.try_lock() else {
+            return;
+        };
+        if contents.available || self.child.snapshot() != State::Running {
+            return;
+        }
+        let Some((bundle, _)) = contents.held.as_mut() else {
+            return;
+        };
+        // Original Slot still owns this exact bundle. A failed/late send never
+        // retires its ticket or finalizes resources. Caller proceeds to kill/wait.
+        let _ = bundle.production_stop_once(access);
+    }
+    pub(crate) fn production_recheck(&self, access: &DriverAccess) -> Result<(), ParentError> {
+        let mut contents = self.slot.contents.lock().map_err(|_| {
+            self.slot.authority.invalidate();
+            ParentError::Unavailable
+        })?;
+        self.production_current(&mut contents, access).map(|_| ())
+    }
+    pub(crate) fn production_fail(&self, access: &DriverAccess) {
+        self.slot.authority.invalidate();
+        let notice = self.slot.contents.lock().ok().and_then(|mut contents| {
+            contents
+                .held
+                .as_mut()
+                .and_then(|(bundle, _)| bundle.production_fail(access))
+        });
+        // Actual close/observer publication only after Slot guard dies.
+        if let Some(notice) = notice {
+            notice.publish();
+        }
+    }
+}
+
+// Syntax generation only: every expansion is a concrete named operation over
+// original bundle. No callback/accessor is accepted at runtime.
+macro_rules! production_operation {
+    ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty => $binding:ident) => {
+        impl CleanupObserver<PortalChildBundle> {
+            pub(crate) fn $name(&self, access: &DriverAccess, $($arg: $ty),*) -> Result<$result, ParentError> {
+                let mut contents = self.slot.contents.lock().map_err(|_| {
+                    self.slot.authority.invalidate();
+                    ParentError::Unavailable
+                })?;
+                let result = self.production_current(&mut contents, access)
+                    .and_then(|binding| binding.$binding(access, $($arg),*));
+                drop(contents);
+                if result.is_err() { self.production_fail(access); }
+                result
+            }
+        }
+    };
+}
+production_operation!(production_control() -> Option<[u8; 64]> => receive_control);
+production_operation!(production_send(bytes: &[u8; 64]) -> bool => send_control);
+production_operation!(production_format_snapshot(accepted: crate::linux_child_lifetime::Negotiated) -> FormatSnapshot => format_snapshot);
+production_operation!(production_finish_format(snapshot: &FormatSnapshot) -> () => finish_format);
+production_operation!(production_ready(accepted: crate::linux_child_lifetime::Negotiated) -> () => mark_ready);
+production_operation!(production_reservation() -> Reservation => reservation_snapshot);
+production_operation!(production_stage_ticket(reservation: &mut Reservation) -> Instant => stage_ticket);
+production_operation!(production_bind_credit(request: NonZeroU64) -> () => bind_credit);
+production_operation!(production_credit_queued(request: NonZeroU64) -> () => credit_queued);
+production_operation!(production_data() -> Option<NonZeroU64> => poll_data);
+production_operation!(production_no_frame(request: NonZeroU64, generation: NonZeroU64, dequeued: u64, queued: u64, errors: u32) -> () => cancel_no_frame);

@@ -30,7 +30,7 @@ pub(super) struct SessionPermit {
     _private: (),
 }
 impl SessionPermit {
-    fn reserve() -> Result<Self, ParentError> {
+    pub(crate) fn reserve() -> Result<Self, ParentError> {
         SESSION_OUTSTANDING
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < SESSION_LIMIT).then_some(count + 1)
@@ -225,7 +225,6 @@ impl Shared {
 
     // Used only by concrete diagnostic frame transactions under original
     // escrow custody. Rechecked on every scope; this is never a cached token.
-    #[cfg(all(test, feature = "native-frame-fixture"))]
     fn probe_remote_current(&self) -> Result<(), EndReason> {
         let state = self.state.lock().unwrap();
         if let SessionStatus::Ended(reason) = state.status {

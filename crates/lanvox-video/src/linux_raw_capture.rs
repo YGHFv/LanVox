@@ -256,6 +256,33 @@ impl LinuxRawCaptureIngress {
             acquired,
         })
     }
+    /// Retire this ingress's exact current reservation without publishing pixels.
+    /// The concrete adapter must first prove the native credit was disarmed
+    /// before any dequeue or data send. This method proves only raw retirement,
+    /// not that native fact, helper exit, cleanup or continued capture authority.
+    /// On any mismatch, contention or poison, return the same original ticket
+    /// untouched so the adapter can retain it in custody until actual teardown.
+    pub fn cancel_reserved_buffer(
+        &self,
+        mut ticket: LinuxRawBufferTicket,
+    ) -> Result<(), LinuxRawBufferTicket> {
+        if !Weak::ptr_eq(&ticket.shared, &Arc::downgrade(&self.shared)) {
+            return Err(ticket);
+        }
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return Err(ticket);
+        };
+        if !self.ticket_current(&ticket, &state) {
+            return Err(ticket);
+        }
+        state.inflight = None;
+        // Disarm this uniquely owned ticket's Drop while still in the exact
+        // reservation scope; no second raw lock or capability clone is needed.
+        ticket.shared = Weak::new();
+        drop(state);
+        drop(ticket);
+        Ok(())
+    }
     pub fn begin_resize(&self, expected_generation: u64) -> Option<u64> {
         let next = {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());

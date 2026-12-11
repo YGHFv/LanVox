@@ -6,6 +6,8 @@ default-run = "lanvox-desktop"
 license = "MIT OR Apache-2.0"
 
 [features]
+# Build the standalone Linux production helper; does not enable product capture.
+native-capture-helper = ["dep:cc", "dep:pkg-config"]
 owner-lifecycle-fixture = []
 fd-import-fixture = ["owner-lifecycle-fixture"]
 native-init-fixture = ["fd-import-fixture", "dep:cc", "dep:pkg-config"]
@@ -95,5 +97,19 @@ required-features = ["native-source-fixture"]
 test = false
 bench = false
 
+[[bin]]
+name = "lanvox-linux-capture-helper"
+path = "src/bin/lanvox-linux-capture-helper.rs"
+required-features = ["native-capture-helper"]
+test = false
+bench = false
+
 # Keep this excluded Tauri package standalone, including in nested git worktrees.
 [workspace]
+
+[[bin]]
+name = "lanvox-production-source-qualification"
+path = "src/bin/lanvox-production-source-qualification.rs"
+required-features = ["native-source-fixture"]
+test = false
+bench = false
