@@ -32,6 +32,45 @@ def sha(path):
         return digest.hexdigest()
 
 
+def executable_snapshot(source, destination, expected, evidence):
+    """Freeze completed Cargo output as one private, independently owned file.
+
+    Cargo may hard-link its debug entrypoint to deps. The portal runner requires
+    a single-link executable, so never pass that build-cache alias directly.
+    """
+    def signature(value):
+        return (value.st_dev, value.st_ino, value.st_uid, value.st_mode,
+                value.st_nlink, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+    def metadata(value):
+        return {"uid": value.st_uid, "mode": stat.S_IMODE(value.st_mode),
+                "links": value.st_nlink, "size": value.st_size,
+                "device": value.st_dev, "inode": value.st_ino}
+
+    fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as original:
+        before = os.fstat(original.fileno())
+        evidence["source"] = metadata(before)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_mode & 0o7000 or not before.st_mode & 0o100):
+            raise RuntimeError("invalid Cargo executable snapshot source")
+        with destination.open("xb") as copied:
+            shutil.copyfileobj(original, copied, length=1024 * 1024)
+            copied.flush()
+            os.fchmod(copied.fileno(), 0o500)
+        if (signature(os.fstat(original.fileno())) != signature(before)
+                or signature(source.lstat()) != signature(before)):
+            raise RuntimeError("Cargo executable changed during snapshot")
+    copied = destination.lstat()
+    evidence["snapshot"] = metadata(copied)
+    evidence["sha256"] = sha(destination)
+    if (not stat.S_ISREG(copied.st_mode) or copied.st_uid != os.getuid()
+            or copied.st_nlink != 1 or stat.S_IMODE(copied.st_mode) != 0o500
+            or evidence["sha256"] != expected):
+        raise RuntimeError("private executable snapshot identity mismatch")
+    return destination
+
+
 def owned_children():
     # This isolated single-threaded root launches one process at a time and is
     # the exclusive subreaper. These are its direct/adopted owned children, not
@@ -114,6 +153,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     if sys.platform != "linux" or not (root / ".git").exists():
         raise SystemExit("Linux checkout required")
+    # Cargo's new target directories must satisfy the same private executable
+    # ancestry contract as the fixture runner, regardless of the CI host umask.
+    os.umask(0o077)
     packaging = root / ".packaging"
     packaging.mkdir(exist_ok=True)
     packaging_mode = packaging.lstat().st_mode
@@ -314,6 +356,19 @@ def main():
                     raise RuntimeError("actual shared Session admission evidence missing")
                 evidence["armed_parser_passed"] = True
                 evidence["shared_admission_passed"] = True
+                # Finish every Cargo command before freezing these bytes. The
+                # consumer retains its strict path/mode/single-link/hash checks.
+                snapshots = target / "portal-child"
+                snapshots.mkdir(mode=0o700, parents=False, exist_ok=False)
+                evidence["portal_child_snapshots"] = snapshot_evidence = {}
+                snapshot_evidence["test"] = {}
+                frozen_test = executable_snapshot(
+                    test, snapshots / test.name, evidence["executables"][test.name],
+                    snapshot_evidence["test"])
+                snapshot_evidence["helper"] = {}
+                frozen_helper = executable_snapshot(
+                    import_fixture, snapshots / import_fixture.name,
+                    evidence["executables"][import_fixture.name], snapshot_evidence["helper"])
                 expected = {
                     "test": "linux_portal_request::tests::private_x11_parent_portal_child_handoff",
                     "test_sha256": evidence["executables"][test.name],
@@ -323,7 +378,7 @@ def main():
                     "owned_processes_reaped": True, "production_approved": False,
                 }
                 run(["bash", str(root / "scripts/test-linux-portal-request.sh"), "--portal-child",
-                     str(test), expected["test_sha256"], str(import_fixture), expected["helper_sha256"]],
+                     str(frozen_test), expected["test_sha256"], str(frozen_helper), expected["helper_sha256"]],
                     output / "portal-child-matrix.log", 340, commands, env)
                 text = (output / "portal-child-matrix.log").read_text(encoding="utf-8")
                 rows = re.findall(r"^portal-child-runner-receipt:([^\r\n]*)$", text, re.M)
