@@ -243,19 +243,26 @@ struct lvnc_owner *lvnc_create(const struct lvnc_config *config) {
         !daemon || strcmp(daemon, "false") != 0 || !dbus || strcmp(dbus, "false") != 0 ||
         pw_context_for_each_global(o->context, inspect_module, &seen) < 0 || seen != 3u)
         goto error;
-    char operation[21], epoch[21], source[11];
+    pid_t process_id = getpid();
+    if (process_id <= 0)
+        goto error;
+    char operation[21], epoch[21], source[11], process[21];
     int a = snprintf(operation, sizeof(operation), "%llu", (unsigned long long)config->operation);
     int b = snprintf(epoch, sizeof(epoch), "%llu", (unsigned long long)config->epoch);
     int c = snprintf(source, sizeof(source), "%u", config->source_node);
+    int d = snprintf(process, sizeof(process), "%ld", (long)process_id);
     if (a <= 0 || (size_t)a >= sizeof(operation) || b <= 0 || (size_t)b >= sizeof(epoch) ||
-        c <= 0 || (size_t)c >= sizeof(source))
+        c <= 0 || (size_t)c >= sizeof(source) || d <= 0 || (size_t)d >= sizeof(process))
         goto error;
     o->core_props = pw_properties_new(PW_KEY_PROTOCOL, "PipeWire:Protocol:Native", NULL);
     o->node_props = pw_properties_new(PW_KEY_NODE_NAME, "lanvox-capture",
         PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen",
         PW_KEY_NODE_TARGET, source, PW_KEY_NODE_AUTOCONNECT, "true",
         PW_KEY_NODE_DONT_RECONNECT, "true", "lanvox.capture.operation", operation,
-        "lanvox.capture.epoch", epoch, NULL);
+        "lanvox.capture.epoch", epoch,
+        /* Stream node properties do not inherit the core's process metadata.
+         * Real self PID is correlation only, never import/kill/wait authority. */
+        PW_KEY_APP_PROCESS_ID, process, NULL);
     if (!o->core_props || !o->node_props)
         goto error;
     return o;

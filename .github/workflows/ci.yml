@@ -334,6 +334,20 @@ jobs:
             --repo "$GITHUB_WORKSPACE" --qualified "${selected[1]}" --source-identity "${selected[2]}" \
             --test-build-json "$evidence/test-build.log" --source-build-json "$evidence/source-build.jsonl" \
             --output "$evidence/installed-manifest.json"
+          # The real constructor requires the unchanged audited installed profile.
+          # Fork before PipeWire init; child and parent create independent owners.
+          capture_cflags_text="$(pkg-config --cflags libpipewire-0.3)"
+          capture_libs_text="$(pkg-config --libs libpipewire-0.3)"
+          read -r -a capture_cflags <<< "$capture_cflags_text"
+          read -r -a capture_libs <<< "$capture_libs_text"
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG \
+            "${capture_cflags[@]}" \
+            scripts/pipewire-qualification/test-native-capture-process-id.c \
+            -o "$evidence/native-capture-process-id-test" \
+            "${capture_libs[@]}" \
+            2>&1 | tee .packaging/linux-logs/native-capture-process-id-compiler.log
+          timeout 20s "$evidence/native-capture-process-id-test" \
+            2>&1 | tee .packaging/linux-logs/native-capture-process-id.log
           for case in static12s bgrx256x128 rgbx256x128; do
             bash scripts/test-linux-portal-request.sh --production-live \
               "$evidence/installed-manifest.json" "$case" "$evidence/$case" \
