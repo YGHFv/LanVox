@@ -66,4 +66,31 @@ int lanvox_native_stream_quiesce(struct lanvox_native_init *owner,
 int lanvox_native_stream_stop(struct lanvox_native_init *owner,
                              struct lanvox_native_stream_stats *stats);
 
+/* Opt-in C8g credit mode; qualification is tracked separately. This locks
+ * credit-required before a stream/callback can exist. Same exact marker/op and
+ * stream config as create_stream; default constructor/mode remain unchanged.
+ * All functions, including ordinary connect/start/step/take/quiesce/stop/core
+ * teardown, are nonconcurrent and on the creating thread. Credit stream
+ * start/step/take/quiesce/stop and new calls reject a wrong thread with -EPERM;
+ * this is not a synchronization primitive or arbitrary concurrent-use safety.
+ */
+struct lanvox_native_init *lanvox_native_init_create_credit_stream(const char *marker,
+                                                                  uint64_t operation);
+/* Metadata-only:1=actual negotiated fixed format,0=waiting,<0=error. Optional
+ * stats has the existing ABI. No dispatch/dequeue/copy/take/credit consumption. */
+int lanvox_native_stream_credit_format_ready(struct lanvox_native_init *owner,
+                                             struct lanvox_native_stream_stats *stats);
+/* Accept exactly one credit only when format-ready/no armed/no owned slot.
+ * 0=accepted, possibly copied synchronously; not wire acknowledgement, ingress
+ * acceptance or readiness. -EAGAIN=not format-ready;-EBUSY=armed or slot full.
+ * One immediate original input_process attempt handles an already queued input;
+ * otherwise credit stays armed. One successful dequeue consumes the credit;
+ * its unique queue epilogue always runs, and any native failure remains sticky.
+ * Existing take then retrieves the owned frame without acquiring another SPA
+ * buffer. Credit mode quiesce refuses armed/slot-full, rather than discard it.
+ * Stop/error/format-loss revoke credit. No external authority/ticket is accepted
+ * or proven by this C API: caller custody/IPC/wrapper remain separate work.
+ */
+int lanvox_native_stream_arm_credit(struct lanvox_native_init *owner);
+
 #endif

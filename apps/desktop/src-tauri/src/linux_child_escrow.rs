@@ -275,3 +275,215 @@ impl CleanupObserver<super::linux_portal_session::child::PortalChildBundle> {
         bundle.queue_import(ticket, sender)
     }
 }
+
+// No generic accessor/callback: these transactions operate only the original
+// paired PortalChildBundle, behind its actual child-wait custody.
+#[cfg(all(test, feature = "native-frame-fixture"))]
+impl CleanupObserver<super::linux_portal_session::child::PortalChildBundle> {
+    fn frame_current<'a>(
+        &self,
+        contents: &'a mut Contents<super::linux_portal_session::child::PortalChildBundle>,
+    ) -> Result<
+        &'a mut super::linux_portal_session::child::PortalChildBundle,
+        super::linux_portal_session::child::FrameError,
+    > {
+        use super::linux_portal_session::child::FrameError;
+        if contents.available
+            || self.child.snapshot() != State::Running
+            || !self.slot.authority.is_current()
+        {
+            return Err(FrameError::Unavailable);
+        }
+        let (bundle, _) = contents.held.as_mut().ok_or(FrameError::Unavailable)?;
+        // Pure original capability probe: no watch publication under Slot.
+        bundle.frame_eligibility()?;
+        Ok(bundle)
+    }
+
+    fn frame_notice(
+        &self,
+        contents: &mut Contents<super::linux_portal_session::child::PortalChildBundle>,
+        protocol_failed: bool,
+    ) -> Option<super::linux_portal_session::child::FrameFailureNotice> {
+        self.slot.authority.invalidate();
+        contents.held.as_mut().map(|(bundle, _)| {
+            if protocol_failed {
+                bundle.frame_failure_notice()
+            } else {
+                bundle.frame_unavailable_notice()
+            }
+        })
+    }
+
+    // Fixed named commands only; never accepts a closure or caller resource.
+    fn frame_command(
+        &self,
+        command: FrameCommand,
+    ) -> Result<
+        super::linux_portal_session::child::FrameProgress,
+        super::linux_portal_session::child::FrameError,
+    > {
+        use super::linux_portal_session::child::FrameError;
+        let mut contents = self.slot.contents.lock().map_err(|_| {
+            self.slot.authority.invalidate();
+            FrameError::Unavailable
+        })?;
+        let (result, failed) = match self.frame_current(&mut contents) {
+            Ok(bundle) => (
+                match command {
+                    FrameCommand::Connect => bundle.frame_connect_owned(),
+                    FrameCommand::Quiesce => bundle.frame_quiesce_owned(),
+                    FrameCommand::FinishStop => bundle.frame_finish_stop_owned(),
+                },
+                true,
+            ),
+            Err(error) => (Err(error), false),
+        };
+        let notice = result
+            .as_ref()
+            .err()
+            .and_then(|_| self.frame_notice(&mut contents, failed));
+        drop(contents);
+        if let Some(notice) = notice {
+            notice.publish();
+        }
+        result
+    }
+
+    pub(super) fn connect_portal_frame(
+        &self,
+    ) -> Result<
+        super::linux_portal_session::child::FrameProgress,
+        super::linux_portal_session::child::FrameError,
+    > {
+        self.frame_command(FrameCommand::Connect)
+    }
+    pub(super) fn quiesce_portal_frame(
+        &self,
+    ) -> Result<
+        super::linux_portal_session::child::FrameProgress,
+        super::linux_portal_session::child::FrameError,
+    > {
+        self.frame_command(FrameCommand::Quiesce)
+    }
+    pub(super) fn finish_portal_frame_stop(
+        &self,
+    ) -> Result<
+        super::linux_portal_session::child::FrameProgress,
+        super::linux_portal_session::child::FrameError,
+    > {
+        self.frame_command(FrameCommand::FinishStop)
+    }
+
+    pub(super) fn poll_portal_frame(
+        &self,
+    ) -> Result<
+        super::linux_portal_session::child::FrameProgress,
+        super::linux_portal_session::child::FrameError,
+    > {
+        use super::linux_portal_session::child::{FrameError, FramePoll};
+        let mut contents = self.slot.contents.lock().map_err(|_| {
+            self.slot.authority.invalidate();
+            FrameError::Unavailable
+        })?;
+        let (result, failed) = match self.frame_current(&mut contents) {
+            Ok(bundle) => (bundle.frame_poll_owned(), true),
+            Err(error) => (Err(error), false),
+        };
+        let notice = result
+            .as_ref()
+            .err()
+            .and_then(|_| self.frame_notice(&mut contents, failed));
+        drop(contents);
+        if let Some(notice) = notice {
+            notice.publish();
+        }
+        let snapshot = match result? {
+            FramePoll::Progress(progress) => return Ok(progress),
+            FramePoll::Format(snapshot) => snapshot,
+        };
+        // Actual format observer runs without Slot (can call external observer).
+        let formatted = snapshot.apply_original_format();
+        let mut contents = self.slot.contents.lock().map_err(|_| {
+            self.slot.authority.invalidate();
+            FrameError::Unavailable
+        })?;
+        let (result, failed) = match formatted {
+            Err(error) => (Err(error), true),
+            Ok(()) => match self.frame_current(&mut contents) {
+                Ok(bundle) => (bundle.frame_finish_format(&snapshot), true),
+                Err(error) => (Err(error), false),
+            },
+        };
+        let notice = result
+            .as_ref()
+            .err()
+            .and_then(|_| self.frame_notice(&mut contents, failed));
+        drop(contents);
+        // Strong original ingress/identity and callbacks die outside Slot.
+        drop(snapshot);
+        if let Some(notice) = notice {
+            notice.publish();
+        }
+        result
+    }
+
+    pub(super) fn reserve_portal_frame_credit(
+        &self,
+    ) -> Result<
+        super::linux_portal_session::child::FrameProgress,
+        super::linux_portal_session::child::FrameError,
+    > {
+        use super::linux_portal_session::child::{FrameError, FrameProgress};
+        let mut contents = self.slot.contents.lock().map_err(|_| {
+            self.slot.authority.invalidate();
+            FrameError::Unavailable
+        })?;
+        let (result, failed) = match self.frame_current(&mut contents) {
+            Ok(bundle) => (bundle.frame_reservation_snapshot(), true),
+            Err(error) => (Err(error), false),
+        };
+        let notice = result
+            .as_ref()
+            .err()
+            .and_then(|_| self.frame_notice(&mut contents, failed));
+        drop(contents);
+        if let Some(notice) = notice {
+            notice.publish();
+        }
+        let Some(mut candidate) = result? else {
+            return Ok(FrameProgress::Pending);
+        };
+        // Original reserve may publish callbacks/close: always outside Slot.
+        if !candidate.reserve_original_buffer() {
+            return Ok(FrameProgress::Pending);
+        }
+        let mut contents = self.slot.contents.lock().map_err(|_| {
+            self.slot.authority.invalidate();
+            FrameError::Unavailable
+        })?;
+        let (result, failed) = match self.frame_current(&mut contents) {
+            Ok(bundle) => (bundle.frame_install_credit(&mut candidate), true),
+            Err(error) => (Err(error), false),
+        };
+        let notice = result
+            .as_ref()
+            .err()
+            .and_then(|_| self.frame_notice(&mut contents, failed));
+        drop(contents);
+        // Rejected tickets and unused strong ingress never Drop under Slot.
+        // A send error after installation leaves its ticket INSIDE the bundle.
+        drop(candidate);
+        if let Some(notice) = notice {
+            notice.publish();
+        }
+        result
+    }
+}
+
+#[cfg(all(test, feature = "native-frame-fixture"))]
+enum FrameCommand {
+    Connect,
+    Quiesce,
+    FinishStop,
+}

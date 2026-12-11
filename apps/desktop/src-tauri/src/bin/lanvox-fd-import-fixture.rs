@@ -22,6 +22,14 @@ mod linux_native_stream_fixture;
 #[path = "../linux_stream_control.rs"]
 mod linux_stream_control;
 
+#[cfg(all(target_os = "linux", feature = "native-frame-fixture"))]
+#[path = "../linux_frame_control.rs"]
+#[allow(dead_code)] // shared parent/child codec; each uses its own entrypoints
+mod linux_frame_control;
+#[cfg(all(target_os = "linux", feature = "native-frame-fixture"))]
+#[path = "../linux_native_frame_fixture.rs"]
+mod linux_native_frame_fixture;
+
 #[cfg(target_os = "linux")]
 fn execute(started: std::time::Instant) -> std::io::Result<u8> {
     let _ = started; // Original modes retain their existing budgets.
@@ -37,7 +45,9 @@ fn execute(started: std::time::Instant) -> std::io::Result<u8> {
     let arguments: Vec<_> = std::env::args().take(8).collect();
     let stream_mode = cfg!(feature = "native-stream-fixture")
         && arguments.get(1).is_some_and(|mode| mode == "native-stream");
-    if arguments.len() != if stream_mode { 7 } else { 5 } {
+    let frame_mode = cfg!(feature = "native-frame-fixture")
+        && arguments.get(1).is_some_and(|mode| mode == "native-frame");
+    if arguments.len() != if stream_mode || frame_mode { 7 } else { 5 } {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let parent: libc::pid_t = arguments[2]
@@ -54,7 +64,7 @@ fn execute(started: std::time::Instant) -> std::io::Result<u8> {
     }
     let native_init_mode = cfg!(feature = "native-init-fixture")
         && matches!(arguments[1].as_str(), "native-missing" | "native-object");
-    let native_mode = native_init_mode || stream_mode;
+    let native_mode = native_init_mode || stream_mode || frame_mode;
     // SAFETY: scalar prctl in a fresh executable. Owner keeps the actual creator
     // thread alive through wait; getppid by itself does not close that race.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0
@@ -175,7 +185,7 @@ fn execute(started: std::time::Instant) -> std::io::Result<u8> {
         // its distinct fd0 channel; it is never duplicated for native control.
         let control = unsafe { OwnedFd::from_raw_fd(1) };
         #[cfg(feature = "native-stream-fixture")]
-        if stream_mode {
+        if stream_mode || frame_mode {
             let source_node: u32 = arguments[5]
                 .parse()
                 .map_err(|_| std::io::ErrorKind::InvalidInput)?;
@@ -187,6 +197,18 @@ fn execute(started: std::time::Instant) -> std::io::Result<u8> {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
                 return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            #[cfg(feature = "native-frame-fixture")]
+            if frame_mode {
+                return linux_native_frame_fixture::execute(
+                    resource,
+                    control,
+                    operation,
+                    epoch,
+                    source_node,
+                    &arguments[6],
+                    stream_deadline,
+                );
             }
             return linux_native_stream_fixture::execute(
                 resource,

@@ -4044,3 +4044,6 @@ fn private_x11_parent_portal_native_init() {
 
 #[cfg(feature = "native-stream-fixture")]
 include!("linux_portal_raw_stream_test.rs");
+
+#[cfg(all(target_os = "linux", feature = "native-frame-fixture"))]
+include!("linux_portal_owned_frame_test.rs");

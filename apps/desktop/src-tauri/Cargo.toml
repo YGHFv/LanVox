@@ -11,6 +11,7 @@ fd-import-fixture = ["owner-lifecycle-fixture"]
 native-init-fixture = ["fd-import-fixture", "dep:cc", "dep:pkg-config"]
 native-source-fixture = ["native-init-fixture"]
 native-stream-fixture = ["native-source-fixture", "dep:sha2"]
+native-frame-fixture = ["native-stream-fixture"]
 
 [lib]
 name = "lanvox_desktop_lib"

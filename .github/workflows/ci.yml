@@ -215,8 +215,11 @@ jobs:
         id: linux_owner_lifecycle
         # Three Cargo calls are each capped at 20 minutes; leave cleanup margin.
         if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
-        timeout-minutes: 75
-        run: bash scripts/test-linux-owner-lifecycle.sh --fd-import --portal-child --native-init --native-source --native-stream
+        # All enabled inner calls total4985s (includes repeated codec call).
+        # 90m leaves415s for Python/hash/filesystem/cleanup overhead, not a
+        # sum-of-job-maxima guarantee; the independent job cap remains150m.
+        timeout-minutes: 90
+        run: bash scripts/test-linux-owner-lifecycle.sh --fd-import --portal-child --native-init --native-source --native-stream --owned-frames
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.
@@ -250,6 +253,10 @@ jobs:
             .packaging/owner-lifecycle-ci-*/raw-stream-evidence/*.log
             .packaging/owner-lifecycle-ci-*/raw-stream-evidence/source/receipt.json
             .packaging/owner-lifecycle-ci-*/raw-stream-evidence/source/stderr.log
+            .packaging/owner-lifecycle-ci-*/owned-frame-evidence/*.json
+            .packaging/owner-lifecycle-ci-*/owned-frame-evidence/*.log
+            .packaging/owner-lifecycle-ci-*/owned-frame-evidence/source/receipt.json
+            .packaging/owner-lifecycle-ci-*/owned-frame-evidence/source/stderr.log
           if-no-files-found: warn
           retention-days: 14
       - uses: actions/upload-artifact@v4

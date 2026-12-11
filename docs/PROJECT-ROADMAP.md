@@ -1,5 +1,13 @@
 # 项目现状、后续功能与优化计划
 
+## 当前进展（2026-12-12）：1c11838 正常 raw 资格闭合；C8g 接入待新 CI
+
+精确 `1c11838cf21deb69b907cce49b5f6f7e8732e266` 的 [CI 48773007001](https://github.com/YGHFv/LanVox/actions/runs/48773007001) 四 job 全部成功。43 项源码身份、全部旧门槛、vault 十次、source 八场景及 LVSC/LVSB 已独立核验；实际两个完整 BGRx 图案、source/helper wait0、held Close、原 Session 清理和库身份均通过。Debian 0.1.3/amd64 只读审计通过，SHA256 `cbe672c85686ad5ea1b799fb8fb413f358a94e2b9ebb8ee45926bff0392630bd`，未安装或启动。CI 只有精确未跟踪 `scripts/pipewire-qualification/__pycache__/`，原空状态 checker 失败保留并另行严格核查；没有跟踪源码修改。证据在本地 `.packaging/validation/1c11838/AUDIT.md`。
+
+[C8g 原始票据与有界帧 IPC](LINUX-OWNED-FRAMES.md) 已接入 opt-in 源码，新增三个串行进程的 codec7/socket4/probe2 与原 capturer 双 RGBA 帧资格、50 项源码身份、独立收据。新 Linux 编译、严格 lint、C ABI、实际帧门槛及新包仍待新精确 SHA，不继承上述资格。Slot→raw 同步提交/ticket Drop 可阻塞；owner/runtime/ECHILD、撤权/格式/断连负矩阵仍未完成。
+
+下一步先闭合 C8g 新 CI，再补独立 node mismatch 负例及真实故障矩阵，之后推进 Linux manager/UI 与其他客户端计划。Linux 产品系统发送继续禁用；Wayland、设备 D01–D12、长期性能和完整路线图仍未完成。下文旧“当前/最新”段为历史记录。
+
 ## 最新验证（2026-12-11）：88fbf89 三平台成功；raw 本地 buffer 类型修正待新 CI
 
 精确 `88fbf89f6d480353b768d45b0a6c6ffaafe8882f` 的 [CI 48769150684](https://github.com/YGHFv/LanVox/actions/runs/48769150684) 已全部结束：Windows、Android、Docker 成功，Linux 在 opt-in 生命周期诊断的 raw-stream 场景失败。Windows 工作区和 legacy 实际通过；此前单个 QUIC 测试等待实际整帧准入的窄修正已取得本轮回归结果。Linux raw 之前的全部旧门槛、vault 十次、source 八项、LVSC/LVSB及43份精确源码身份均独立核验通过。Debian 构建与上传跳过，没有该 SHA 新包。

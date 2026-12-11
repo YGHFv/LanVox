@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <limits.h>
+#include <sys/syscall.h>
 #include <spa/param/video/format-utils.h>
 
 struct lanvox_native_init {
@@ -30,6 +31,9 @@ struct lanvox_native_init {
     struct spa_hook stream_hook, core_hook;
     bool stream_hook_added, core_hook_added, loop_entered;
     bool format_ok, stopping, slot_full, stream_started, quiesced;
+    /* Immutable credit profile/thread selected before any stream exists. */
+    bool credit_required, credit_armed;
+    long credit_thread;
     int stream_error;
     uint64_t dequeued, queued, queue_errors, copied, full_drops;
     unsigned char pixels[3072];

@@ -42,6 +42,9 @@ mod linux_child_lifetime;
 mod linux_fd_import;
 #[cfg(all(test, target_os = "linux", feature = "native-init-fixture"))]
 mod linux_fixed_control;
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+#[allow(dead_code)] // shared parent/child codec; each uses its own entrypoints
+mod linux_frame_control;
 #[cfg(all(test, target_os = "linux", feature = "native-init-fixture"))]
 mod linux_native_control;
 #[cfg(target_os = "linux")]

@@ -139,6 +139,41 @@ def run(command, path, seconds, receipts, env):
         raise RuntimeError("command left adopted children; cleanup was required")
 
 
+# These are actual compiled feature tests, run in three fresh processes.
+# Socket cases use the original ingress/ticket; they do not qualify child custody.
+OWNED_UNIT_GATES = (
+    ("frame-codec", "linux_frame_control::tests::", (
+        "nine_controls_roundtrip_and_header_identity",
+        "control_unused_bytes_are_canonical",
+        "zero_ids_invalid_nodes_and_format_layout_are_rejected",
+        "summary_mismatches_and_queue_errors_are_rejected",
+        "frame_roundtrip_borrows_original_owned_packet",
+        "frame_header_zero_ids_nodes_and_layout_are_rejected",
+        "every_bgrx_filler_byte_is_validated_on_encode_and_decode",
+    )),
+    ("frame-socket", "linux_portal_session::child::frame_factory::socket_tests::", (
+        "actual_socket_backpressure_retains_original_ticket_after_failed_send",
+        "complete_matching_packet_uses_original_ticket_and_capturer",
+        "rejected_wire_records_keep_original_pending_and_publish_no_capture",
+        "original_authority_revocation_rejects_even_complete_matching_response",
+    )),
+    ("frame-probe", "linux_portal_session::tests::frame_probe_", (
+        "does_not_publish_or_revoke_for_missing_original_capabilities",
+        "refuses_acquisition_and_preserves_original_sticky_reason",
+    )),
+)
+
+
+def validate_owned_unit_log(text, test_filter, names):
+    expected_names = {test_filter + name for name in names}
+    actual_names = re.findall(r"^test ([^\r\n]+) \.\.\. ok\r?$", text, re.M)
+    summaries = re.findall(
+        r"^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;[^\r\n]*\r?$", text, re.M)
+    if (len(actual_names) != len(expected_names)
+            or set(actual_names) != expected_names or summaries != [str(len(expected_names))]):
+        raise RuntimeError("actual owned-frame unit gate evidence mismatch")
+
+
 def main():
     def interrupt(signum, _frame):
         raise InterruptedError(f"received signal {signum}")
@@ -153,6 +188,7 @@ def main():
     parser.add_argument("--native-init", action="store_true")
     parser.add_argument("--native-source", action="store_true")
     parser.add_argument("--native-stream", action="store_true")
+    parser.add_argument("--owned-frames", action="store_true")
     args = parser.parse_args()
     if args.portal_child and not args.fd_import:
         parser.error("--portal-child requires --fd-import")
@@ -162,6 +198,8 @@ def main():
         parser.error("--native-source requires --native-init")
     if args.native_stream and not args.native_source:
         parser.error("--native-stream requires --native-source")
+    if args.owned_frames and not args.native_stream:
+        parser.error("--owned-frames requires --native-stream")
     root = Path(__file__).resolve().parents[1]
     if sys.platform != "linux" or not (root / ".git").exists():
         raise SystemExit("Linux checkout required")
@@ -287,6 +325,16 @@ def main():
                     "scripts/pipewire-qualification/stream-client.conf",
                     "scripts/pipewire-qualification/run-raw-stream.py",
                 ])
+            if args.owned_frames:
+                sources.extend([
+                    "apps/desktop/src-tauri/src/linux_frame_factory.rs",
+                    "apps/desktop/src-tauri/src/linux_frame_control.rs",
+                    "apps/desktop/src-tauri/src/linux_frame_control_tests.rs",
+                    "apps/desktop/src-tauri/src/linux_frame_factory_socket_tests.rs",
+                    "apps/desktop/src-tauri/src/linux_native_frame_fixture.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_owned_frame_test.rs",
+                    "scripts/pipewire-qualification/run-owned-frames.py",
+                ])
             evidence["source_sha256"] = {p: sha(root / p) for p in sources}
             commands = evidence["commands"]
             run(["rustc", "--version"], output / "rustc.log", 15, commands, env)
@@ -296,6 +344,7 @@ def main():
             target = output / "target"
             common = ["--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked",
                       "--target-dir", str(target), "--features",
+                      "native-frame-fixture" if args.owned_frames else
                       "native-stream-fixture" if args.native_stream else
                       "native-source-fixture" if args.native_source else
                       "native-init-fixture" if args.native_init else
@@ -572,6 +621,31 @@ def main():
                     raise RuntimeError("actual raw helper loaded identity receipt missing")
                 evidence["raw_stream"] = raw_expected
                 evidence["raw_stream_matrix_passed"] = True
+            if args.owned_frames:
+                evidence["owned_unit_gates"] = owned_units = {}
+                for basename, test_filter, names in OWNED_UNIT_GATES:
+                    log = output / (basename + ".log")
+                    run([str(frozen_test), test_filter, "--test-threads=1"],
+                        log, 30, commands, env)
+                    validate_owned_unit_log(log.read_text(encoding="utf-8"), test_filter, names)
+                    owned_units[basename] = {"passed": True, "tests": [test_filter + n for n in names]}
+                owned_output = output / "owned-frame-evidence"
+                owned_output.mkdir(mode=0o700, parents=False, exist_ok=False)
+                env["LANVOX_STREAM_EVIDENCE"] = str(owned_output)
+                owned_expected = dict(expected,
+                    test="linux_portal_request::tests::private_x11_parent_portal_owned_frames",
+                    cases=["owned-two-frames"])
+                run(["bash", str(root / "scripts/test-linux-portal-request.sh"), "--owned-frames",
+                     str(frozen_test), expected["test_sha256"], str(frozen_helper), expected["helper_sha256"]],
+                    output / "owned-frame-matrix.log", 100, commands, env)
+                text = (output / "owned-frame-matrix.log").read_text(encoding="utf-8")
+                rows = re.findall(r"^owned-frame-runner-receipt:([^\r\n]*)$", text, re.M)
+                if len(rows) != 1 or json.loads(rows[0]) != owned_expected:
+                    raise RuntimeError("exact owned-frame actual runner receipt mismatch")
+                # The enclosing portal runner validated bounded evidence only
+                # after exact test exit0, then actually reaped all owned groups.
+                evidence["owned_frames"] = owned_expected
+                evidence["owned_frame_matrix_passed"] = True
             evidence["passed"] = True
         except BaseException as error:
             evidence["failure"] = f"{type(error).__name__}: {error}"

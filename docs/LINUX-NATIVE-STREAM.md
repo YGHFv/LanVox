@@ -1,5 +1,11 @@
 # Linux 原 Session 真实流复制资格
 
+## 当前验证（2026-12-12）：1c11838 正常场景通过
+
+精确 `1c11838cf21deb69b907cce49b5f6f7e8732e266` 的 [CI 48773007001](https://github.com/YGHFv/LanVox/actions/runs/48773007001) 四 job 全部成功。43项源码身份、source八项、LVSC/LVSB、真实Link与两个完整BGRx图案、helper/source实际wait0、held Close、原Session清理和库隔离均独立核验。精确Debian只读审计通过，SHA256 `cbe672c85686ad5ea1b799fb8fb413f358a94e2b9ebb8ee45926bff0392630bd`，未安装启动。MemPtr窄修正已取得这轮实际结果；旧失败保留。
+
+后继 [C8g有界帧IPC与原票据](LINUX-OWNED-FRAMES.md) 已接入opt-in源码，尚待新精确CI资格。node mismatch、真实撤权/格式/断连与owner/runtime/ECHILD矩阵仍待实际执行；Linux系统发送继续禁用。下文旧“最新”与“待CI”段为当时历史，不覆盖本段结论。
+
 ## 最新验证（2026-12-11）：88fbf89 三平台成功；raw 本地 buffer 类型修正待新 CI
 
 精确 `88fbf89f6d480353b768d45b0a6c6ffaafe8882f` 的 [CI 48769150684](https://github.com/YGHFv/LanVox/actions/runs/48769150684) 已全部结束：Windows、Android、Docker 成功，Linux 在 opt-in 生命周期诊断的 raw-stream 场景失败。Windows 工作区和 legacy 实际通过；此前单个 QUIC 测试等待实际整帧准入的窄修正已取得本轮回归结果。Linux raw 之前的全部旧门槛、vault 十次、source 八项、LVSC/LVSB及43份精确源码身份均独立核验通过。Debian 构建与上传跳过，没有该 SHA 新包。

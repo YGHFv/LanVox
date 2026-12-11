@@ -1,5 +1,13 @@
 # 客户端与 IPv6 组网实施台账
 
+## 2026-12-12 恢复阶段：C8f2 精确审计闭合，C8g 接入待验证
+
+精确 `1c11838cf21deb69b907cce49b5f6f7e8732e266` 的 [CI 48773007001](https://github.com/YGHFv/LanVox/actions/runs/48773007001) 四 job 和全部步骤成功。独立核验 43 项源码身份、旧门槛/vault十次/source八项/LVSC/LVSB、两个完整 BGRx 图案、source/helper 真实 wait0、held Close、原 Session 异步清理与库身份。Windows core149/legacy138/Tauri119通过6ignored；Linux Tauri176通过8ignored。精确 Debian 13,371,254 字节、21项payload无fixture、GUI17项直接依赖无PipeWire，SHA256 `cbe672c85686ad5ea1b799fb8fb413f358a94e2b9ebb8ee45926bff0392630bd`；未安装启动。本地审计 `.packaging/validation/1c11838/AUDIT.md` 保留原空source-status checker失败，补充严格检查仅接受精确未跟踪pycache行，无跟踪修改。
+
+本阶段将此前本地21文件候选接入 opt-in `native-frame-fixture`，包括固定 LVFP64/3136、原始ticket先行/credit、原custody两作用域能力复核、真实owned像素→原capturer、三个独立进程的codec7/socket4/probe2和独立双帧runner，50项源码身份。完整设计与边界见 [LINUX-OWNED-FRAMES.md](LINUX-OWNED-FRAMES.md)。portal runner 使用 `python3 -B` 防止动态import产生源码目录字节码。新精确SHA的Linux编译/严格lint/C ABI/实际双RGBA与新包仍待CI；此前成功不覆盖新源码。
+
+最多三子代理分别审计、审查及准备独立node mismatch负例；主控统一集成、验证、审查和本地归档，仅普通推送源码。已有根目录未跟踪文件保持，其他项目构建不触碰，重型验证串行/jobs≤2并遵守内存/磁盘门槛。Linux产品系统发送继续禁用；Slot→raw/ticket Drop可能阻塞，真实owner/runtime/ECHILD及撤权/格式/断连矩阵、manager/UI、Wayland、D01–D12和长期性能仍待完成。下文旧“最新”段保留为历史证据。
+
 ## 最新验证（2026-12-11）：88fbf89 三平台成功；raw 本地 buffer 类型修正待新 CI
 
 精确 `88fbf89f6d480353b768d45b0a6c6ffaafe8882f` 的 [CI 48769150684](https://github.com/YGHFv/LanVox/actions/runs/48769150684) 已全部结束：Windows、Android、Docker 成功，Linux 在 opt-in 生命周期诊断的 raw-stream 场景失败。Windows 工作区和 legacy 实际通过；此前单个 QUIC 测试等待实际整帧准入的窄修正已取得本轮回归结果。Linux raw 之前的全部旧门槛、vault 十次、source 八项、LVSC/LVSB及43份精确源码身份均独立核验通过。Debian 构建与上传跳过，没有该 SHA 新包。

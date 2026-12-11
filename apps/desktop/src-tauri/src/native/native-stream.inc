@@ -16,6 +16,8 @@ static void stream_fail_at(struct lanvox_native_init *o, int error, unsigned lin
         (void)fprintf(stderr, "lanvox-input-error line=%u errno=%d\n", line, o->stream_error);
         errno = saved_errno;
     }
+    if (o->credit_required)
+        o->credit_armed = false;
 }
 #define stream_fail(owner, error) stream_fail_at((owner), (error), (unsigned)__LINE__)
 
@@ -62,6 +64,30 @@ fail:
     return NULL;
 }
 
+/* C8g opt-in credit mode. No parallel/cross-thread calls allowed. */
+static bool credit_thread_ok(const struct lanvox_native_init *o)
+{
+    return !o->credit_required || o->credit_thread == syscall(SYS_gettid);
+}
+
+struct lanvox_native_init *lanvox_native_init_create_credit_stream(const char *marker,
+                                                                  uint64_t operation)
+{
+    struct lanvox_native_init *o = lanvox_native_init_create_stream(marker, operation);
+    if (!o)
+        return NULL;
+    long thread = syscall(SYS_gettid);
+    if (thread <= 0) {
+        lanvox_native_init_destroy(o);
+        return NULL;
+    }
+    /* The opaque owner is not exposed until this immutable mode is fixed.
+     * No pw_stream or callbacks exist yet; ordinary create_stream stays default. */
+    o->credit_thread = thread;
+    o->credit_required = true;
+    return o;
+}
+
 static void stream_core_error(void *data, uint32_t id, int seq, int res,
                               const char *message)
 {
@@ -88,6 +114,15 @@ static void input_format(void *data, uint32_t id, const struct spa_pod *param)
     bool had_format = o->format_ok;
     o->format_ok = false;
     o->slot_full = false;
+    if (o->credit_required) {
+        o->credit_armed = false;
+        /* First subset has no resize/replacement. Losing/replacing a negotiated
+         * format is terminal even if a later parameter could look identical. */
+        if (had_format) {
+            stream_fail(o, EPROTO);
+            return;
+        }
+    }
     if (!param) {
         if (had_format)
             stream_fail(o, EPROTO);
@@ -128,9 +163,24 @@ static void input_format(void *data, uint32_t id, const struct spa_pod *param)
 static void input_process(void *data)
 {
     struct lanvox_native_init *o = data;
-    struct pw_buffer *borrowed = pw_stream_dequeue_buffer(o->stream);
-    if (!borrowed)
+    /* Credit gates the actual dequeue, not just publication/take. The same
+     * creating-thread function handles both native callback and explicit arm. */
+    if (o->credit_required && (!o->credit_armed || !o->format_ok ||
+        o->stream_error || o->stopping || o->quiesced))
         return;
+    if (o->credit_required)
+        errno = 0;
+    struct pw_buffer *borrowed = pw_stream_dequeue_buffer(o->stream);
+    if (!borrowed) {
+        /* Frozen 0.3.48 pop_queue sets EPIPE for an EMPTY input ring. This
+         * local dequeue result is not suppression of a core/stream EPIPE.
+         * Every other NULL error is terminal; no buffer was borrowed. */
+        if (o->credit_required && errno != EPIPE)
+            stream_fail(o, errno > 0 ? errno : EIO);
+        return;
+    }
+    if (o->credit_required)
+        o->credit_armed = false;
     ++o->dequeued;
     struct spa_buffer *buffer = borrowed->buffer;
     struct spa_data *d = NULL;
@@ -204,6 +254,8 @@ static const struct pw_stream_events input_events = {
 
 int lanvox_native_stream_start(struct lanvox_native_init *o, uint32_t source_node)
 {
+    if (o && !credit_thread_ok(o))
+        return -EPERM;
     if (!o || !o->stream_profile || !o->core || o->stream_started ||
         !o->stream_node_properties || !source_node || source_node == PW_ID_ANY)
         return -EINVAL;
@@ -242,6 +294,8 @@ int lanvox_native_stream_start(struct lanvox_native_init *o, uint32_t source_nod
 
 int lanvox_native_stream_step(struct lanvox_native_init *o)
 {
+    if (o && !credit_thread_ok(o))
+        return -EPERM;
     if (!o || !o->stream || !o->loop_entered || o->stopping || o->quiesced)
         return -EINVAL;
     if (!o->stream_error && pw_loop_iterate(o->loop, 0) < 0)
@@ -260,9 +314,50 @@ static void stream_stats(struct lanvox_native_init *o,
         .format_ok = o->format_ok,
     };
 }
+/* Metadata only: never dispatches, dequeues, copies, consumes credit or takes
+ * the owned slot. A true negotiated format is distinct from InputStarted. */
+int lanvox_native_stream_credit_format_ready(struct lanvox_native_init *o,
+                                             struct lanvox_native_stream_stats *stats)
+{
+    if (!o || !o->credit_required)
+        return -EINVAL;
+    if (!credit_thread_ok(o))
+        return -EPERM;
+    if (!o->stream || !o->loop_entered || o->stopping || o->quiesced)
+        return -EINVAL;
+    stream_stats(o, stats);
+    if (o->stream_error)
+        return -o->stream_error;
+    return o->format_ok ? 1 : 0;
+}
+
+int lanvox_native_stream_arm_credit(struct lanvox_native_init *o)
+{
+    if (!o || !o->credit_required)
+        return -EINVAL;
+    if (!credit_thread_ok(o))
+        return -EPERM;
+    if (!o->stream || !o->loop_entered || o->stopping || o->quiesced)
+        return -EINVAL;
+    if (o->stream_error)
+        return -o->stream_error;
+    if (!o->format_ok)
+        return -EAGAIN;
+    if (o->credit_armed || o->slot_full)
+        return -EBUSY;
+    o->credit_armed = true;
+    /* 0.3.48 dequeue pops the stream's queued input ring without dispatch.
+     * Consume an already delivered buffer through the SOLE process/queue path.
+     * No buffer means this credit remains armed for a subsequent callback. */
+    input_process(o);
+    return o->stream_error ? -o->stream_error : 0;
+}
+
 int lanvox_native_stream_take(struct lanvox_native_init *o, void *pixels,
                              size_t capacity, struct lanvox_native_stream_stats *stats)
 {
+    if (o && !credit_thread_ok(o))
+        return -EPERM;
     if (!o || !o->stream || o->stopping || o->quiesced || !pixels || capacity < C8F_BYTES)
         return -EINVAL;
     stream_stats(o, stats);
@@ -282,11 +377,15 @@ int lanvox_native_stream_take(struct lanvox_native_init *o, void *pixels,
 int lanvox_native_stream_quiesce(struct lanvox_native_init *o,
                                 struct lanvox_native_stream_stats *stats)
 {
+    if (o && !credit_thread_ok(o))
+        return -EPERM;
     if (!o || !o->stream_profile || !o->stream || !o->loop_entered ||
         o->stopping || o->quiesced)
         return -EINVAL;
     if (o->stream_error)
         return -o->stream_error;
+    if (o->credit_required && (o->credit_armed || o->slot_full))
+        return -EBUSY;
     if (o->dequeued != o->queued + o->queue_errors || o->queue_errors) {
         stream_fail(o, EIO);
         return -o->stream_error;
@@ -303,9 +402,12 @@ int lanvox_native_stream_quiesce(struct lanvox_native_init *o,
 int lanvox_native_stream_stop(struct lanvox_native_init *o,
                              struct lanvox_native_stream_stats *stats)
 {
+    if (o && !credit_thread_ok(o))
+        return -EPERM;
     if (!o || !o->stream_profile || !o->stream_started || o->stopping)
         return -EINVAL;
     o->stopping = true;
+    o->credit_armed = false;
     o->slot_full = false;
     if (o->stream_hook_added) {
         spa_hook_remove(&o->stream_hook);

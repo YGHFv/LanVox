@@ -291,3 +291,74 @@ fn shared_admission_has_one_reservation_and_observer_does_not_keep_it() {
         "observer has no admission ownership"
     );
 }
+
+// Probe scope is notification-free even when original status must end/revoke.
+// These tests invoke actual Shared methods; no portal/GTK success is simulated.
+#[cfg(feature = "native-frame-fixture")]
+#[test]
+fn frame_probe_does_not_publish_or_revoke_for_missing_original_capabilities() {
+    let (authority, _binding) = CaptureAuthority::pair();
+    let shared = Shared {
+        authority: Some(authority.clone()),
+        state: Mutex::new(State {
+            status: SessionStatus::RemoteReady,
+            parent: None,
+            portal: None,
+            actor: None,
+        }),
+        changed: watch::channel(()).0,
+        cancel: watch::channel(false).0,
+    };
+    let changes = shared.changed.subscribe();
+    let cancellations = shared.cancel.subscribe();
+    assert_eq!(
+        shared.probe_remote_current(),
+        Err(EndReason::SupervisorFailed)
+    );
+    assert_eq!(
+        shared.state.lock().unwrap().status,
+        SessionStatus::RemoteReady
+    );
+    assert!(authority.is_current());
+    assert!(!changes.has_changed().unwrap());
+    assert!(!cancellations.has_changed().unwrap());
+    // Original publication is still required and preserves its real behavior.
+    assert_eq!(
+        shared.status(),
+        SessionStatus::Ended(EndReason::SupervisorFailed)
+    );
+    assert!(!authority.is_current());
+    assert!(changes.has_changed().unwrap());
+    assert!(cancellations.has_changed().unwrap());
+}
+
+#[cfg(feature = "native-frame-fixture")]
+#[test]
+fn frame_probe_refuses_acquisition_and_preserves_original_sticky_reason() {
+    let shared = control();
+    let changes = shared.changed.subscribe();
+    let cancellations = shared.cancel.subscribe();
+    assert_eq!(
+        shared.probe_remote_current(),
+        Err(EndReason::SupervisorFailed)
+    );
+    assert_eq!(
+        shared.state.lock().unwrap().status,
+        SessionStatus::AcquiringParent
+    );
+    assert!(!changes.has_changed().unwrap());
+    assert!(!cancellations.has_changed().unwrap());
+    shared.end(EndReason::ConnectionFailed);
+    let changes = shared.changed.subscribe();
+    let cancellations = shared.cancel.subscribe();
+    assert_eq!(
+        shared.probe_remote_current(),
+        Err(EndReason::ConnectionFailed)
+    );
+    assert_eq!(
+        shared.state.lock().unwrap().status,
+        SessionStatus::Ended(EndReason::ConnectionFailed)
+    );
+    assert!(!changes.has_changed().unwrap());
+    assert!(!cancellations.has_changed().unwrap());
+}

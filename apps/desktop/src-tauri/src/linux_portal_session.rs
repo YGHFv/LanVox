@@ -190,16 +190,12 @@ impl Shared {
         reason
     }
 
-    /// Checks the original capabilities directly. Notifications only schedule
-    /// cleanup; a delayed supervisor does not extend authorization.
-    fn status(&self) -> SessionStatus {
-        let mut state = self.state.lock().unwrap();
-        if matches!(state.status, SessionStatus::Ended(_)) {
-            return state.status;
-        }
+    // Read actual original capabilities only. No notification, mutation,
+    // resource transfer or common-authority fallback belongs in this helper.
+    fn original_capability_failure(state: &State) -> Option<EndReason> {
         let incomplete_remote = state.status == SessionStatus::RemoteReady
             && (state.parent.is_none() || state.portal.is_none() || state.actor.is_none());
-        let failure = if incomplete_remote {
+        if incomplete_remote {
             Some(EndReason::SupervisorFailed)
         } else if let Some(reason) = state
             .parent
@@ -224,7 +220,34 @@ impl Shared {
             Some(EndReason::PortalActorTerminated)
         } else {
             None
-        };
+        }
+    }
+
+    // Used only by concrete diagnostic frame transactions under original
+    // escrow custody. Rechecked on every scope; this is never a cached token.
+    #[cfg(all(test, feature = "native-frame-fixture"))]
+    fn probe_remote_current(&self) -> Result<(), EndReason> {
+        let state = self.state.lock().unwrap();
+        if let SessionStatus::Ended(reason) = state.status {
+            return Err(reason);
+        }
+        if let Some(reason) = Self::original_capability_failure(&state) {
+            return Err(reason);
+        }
+        if state.status != SessionStatus::RemoteReady || !authority::current(&self.authority) {
+            return Err(EndReason::SupervisorFailed);
+        }
+        Ok(())
+    }
+
+    /// Checks the original capabilities directly. Notifications only schedule
+    /// cleanup; a delayed supervisor does not extend authorization.
+    fn status(&self) -> SessionStatus {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.status, SessionStatus::Ended(_)) {
+            return state.status;
+        }
+        let failure = Self::original_capability_failure(&state);
         if let Some(reason) = failure {
             authority::invalidate(&self.authority);
             state.status = SessionStatus::Ended(reason);

@@ -9,6 +9,18 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+#[cfg(feature = "native-frame-fixture")]
+#[path = "linux_frame_factory.rs"]
+mod frame_factory;
+// Explicit diagnostic entry points; a real frame-control caller is a later
+// slice. No arbitrary parent/binding/ingress start function is reexported.
+#[cfg(feature = "native-frame-fixture")]
+#[allow(unused_imports)]
+pub(crate) use frame_factory::{
+    prepare_fixture, prepare_window, FrameError, FrameNativeConfig, FrameProgress, FrameStartError,
+    FrameTerminal, PreparationError, PreparedFrame,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Startup {
     NotStarted,
@@ -27,6 +39,9 @@ pub(crate) struct ChildCleanup {
     pub child: Option<ChildState>,
     // None explicitly means local asynchronous cleanup did not start.
     pub cleanup: Option<SessionCleanup>,
+    // Non-authorizing terminal evidence, separate from actual async cleanup.
+    #[cfg(feature = "native-frame-fixture")]
+    pub frame_terminal: Option<FrameTerminal>,
 }
 
 pub(crate) struct DiagnosticSession {
@@ -35,6 +50,8 @@ pub(crate) struct DiagnosticSession {
     custody: CustodyObservation,
     child: watch::Receiver<Option<Observation>>,
     startup: watch::Receiver<Startup>,
+    #[cfg(feature = "native-frame-fixture")]
+    frame: watch::Receiver<Option<CleanupObserver<PortalChildBundle>>>,
 }
 impl DiagnosticSession {
     pub(crate) fn cancel(&self) {
@@ -51,6 +68,33 @@ impl DiagnosticSession {
     }
     pub(crate) fn startup(&self) -> Startup {
         *self.startup.borrow()
+    }
+    // Only named synchronous operations. The real observer never leaves this
+    // facade; no endpoint/ingress/ticket or generic try_take is published.
+    #[cfg(feature = "native-frame-fixture")]
+    fn frame_custody(&self) -> Result<CleanupObserver<PortalChildBundle>, FrameError> {
+        let custody = self.frame.borrow().clone();
+        custody.ok_or(FrameError::Unavailable)
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_poll(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame_custody()?.poll_portal_frame()
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_connect(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame_custody()?.connect_portal_frame()
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn reserve_frame_credit(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame_custody()?.reserve_portal_frame_credit()
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_quiesce(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame_custody()?.quiesce_portal_frame()
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_finish_stop(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame_custody()?.finish_portal_frame_stop()
     }
     pub(crate) async fn stop_and_wait(mut self) -> Result<ChildCleanup, WorkerFailure> {
         self.cancel();
@@ -69,7 +113,53 @@ pub(crate) struct PortalChildBundle {
     resources: SessionResources,
     admission: Arc<SessionPermit>,
     shared: Arc<Shared>,
+    #[cfg(feature = "native-frame-fixture")]
+    frame: Option<frame_factory::FrameBinding>,
 }
+// Opaque concrete wrappers, not generic resource accessors. Factory fields
+// and original ticket/ingress never become visible to sibling escrow/callers.
+#[cfg(feature = "native-frame-fixture")]
+pub(crate) struct FrameFormatSnapshot(frame_factory::FrameSnapshot);
+#[cfg(feature = "native-frame-fixture")]
+impl FrameFormatSnapshot {
+    pub(crate) fn apply_original_format(&self) -> Result<(), FrameError> {
+        self.0.apply_original_format()
+    }
+}
+#[cfg(feature = "native-frame-fixture")]
+pub(crate) struct FrameReservation(frame_factory::FrameReservation);
+#[cfg(feature = "native-frame-fixture")]
+impl FrameReservation {
+    pub(crate) fn reserve_original_buffer(&mut self) -> bool {
+        self.0.reserve_original_buffer()
+    }
+}
+#[cfg(feature = "native-frame-fixture")]
+pub(crate) enum FramePoll {
+    Progress(FrameProgress),
+    Format(FrameFormatSnapshot),
+}
+#[cfg(feature = "native-frame-fixture")]
+pub(crate) struct FrameFailureNotice {
+    shared: Arc<Shared>,
+    close: Option<frame_factory::FrameSnapshot>,
+}
+#[cfg(feature = "native-frame-fixture")]
+impl FrameFailureNotice {
+    // Must only run AFTER the original Slot guard has been destroyed.
+    pub(crate) fn publish(self) {
+        let reason = self
+            .shared
+            .recorded_failure()
+            .unwrap_or(EndReason::SupervisorFailed);
+        self.shared.end(reason);
+        self.shared.cancel.send_replace(true);
+        if let Some(close) = self.close {
+            close.close_original();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum QueueError {
     CustodyUnavailable,
@@ -94,13 +184,107 @@ impl PortalChildBundle {
         }
     }
 
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_eligibility(&self) -> Result<(), FrameError> {
+        self.shared
+            .probe_remote_current()
+            .map_err(|_| FrameError::Unavailable)?;
+        if self.frame.is_none() {
+            return Err(FrameError::Unavailable);
+        }
+        Ok(())
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_unavailable_notice(&self) -> FrameFailureNotice {
+        FrameFailureNotice {
+            shared: self.shared.clone(),
+            close: self
+                .frame
+                .as_ref()
+                .map(frame_factory::FrameBinding::revoked_snapshot),
+        }
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_failure_notice(&mut self) -> FrameFailureNotice {
+        FrameFailureNotice {
+            shared: self.shared.clone(),
+            close: self.frame.as_mut().map(frame_factory::FrameBinding::fail),
+        }
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_poll_owned(&mut self) -> Result<FramePoll, FrameError> {
+        match self.frame.as_mut().ok_or(FrameError::Unavailable)?.poll()? {
+            frame_factory::FramePoll::Progress(progress) => Ok(FramePoll::Progress(progress)),
+            frame_factory::FramePoll::Format(snapshot) => {
+                Ok(FramePoll::Format(FrameFormatSnapshot(snapshot)))
+            }
+        }
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_connect_owned(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame
+            .as_mut()
+            .ok_or(FrameError::Unavailable)?
+            .connect()
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_reservation_snapshot(
+        &self,
+    ) -> Result<Option<FrameReservation>, FrameError> {
+        self.frame
+            .as_ref()
+            .ok_or(FrameError::Unavailable)?
+            .prepare_reservation()
+            .map(|candidate| candidate.map(FrameReservation))
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_install_credit(
+        &mut self,
+        candidate: &mut FrameReservation,
+    ) -> Result<FrameProgress, FrameError> {
+        self.frame
+            .as_mut()
+            .ok_or(FrameError::Unavailable)?
+            .install_credit(&mut candidate.0)
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_finish_format(
+        &mut self,
+        snapshot: &FrameFormatSnapshot,
+    ) -> Result<FrameProgress, FrameError> {
+        self.frame
+            .as_mut()
+            .ok_or(FrameError::Unavailable)?
+            .finish_format(&snapshot.0)
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_quiesce_owned(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame
+            .as_mut()
+            .ok_or(FrameError::Unavailable)?
+            .quiesce()
+    }
+    #[cfg(feature = "native-frame-fixture")]
+    pub(crate) fn frame_finish_stop_owned(&mut self) -> Result<FrameProgress, FrameError> {
+        self.frame
+            .as_mut()
+            .ok_or(FrameError::Unavailable)?
+            .finish_stop()
+    }
+
     async fn cleanup(self, reason: EndReason) -> SessionCleanup {
         let Self {
             resources,
             admission,
             shared,
+            #[cfg(feature = "native-frame-fixture")]
+            frame,
         } = self;
         let result = resources.cleanup(reason, &shared).await;
+        // Keep original ingress/identity/parent endpoint through actual cleanup
+        // awaits. Runtime loss retains this same captured work, not a facade.
+        #[cfg(feature = "native-frame-fixture")]
+        drop(frame);
         drop(admission); // after actual async cleanup, never just after try_take
         result
     }
@@ -144,6 +328,30 @@ enum Launch {
     Native(NativeLaunch),
     #[cfg(feature = "native-stream-fixture")]
     Stream(StreamLaunch),
+    #[cfg(feature = "native-frame-fixture")]
+    Frame(frame_factory::FrameLaunch),
+}
+
+impl Launch {
+    #[cfg(feature = "native-frame-fixture")]
+    fn with_frame_publisher(
+        mut self,
+        publisher: watch::Sender<Option<CleanupObserver<PortalChildBundle>>>,
+    ) -> Self {
+        if let Self::Frame(frame) = &mut self {
+            frame.publisher = Some(publisher);
+        }
+        self
+    }
+    #[cfg(feature = "native-stream-fixture")]
+    fn source_node(&self) -> Option<u32> {
+        match self {
+            Self::Stream(stream) => Some(stream.source_node),
+            #[cfg(feature = "native-frame-fixture")]
+            Self::Frame(frame) => Some(frame.source_node),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(feature = "native-init-fixture")]
@@ -236,6 +444,10 @@ fn begin_configured(
     };
     let (child_tx, child) = watch::channel(None);
     let (startup_tx, startup) = watch::channel(Startup::NotStarted);
+    #[cfg(feature = "native-frame-fixture")]
+    let (frame_tx, frame) = watch::channel(None);
+    #[cfg(feature = "native-frame-fixture")]
+    let launch = launch.with_frame_publisher(frame_tx);
     let (work, custody) = SessionCustody::with_admission(
         work.run_child(
             connect,
@@ -255,6 +467,8 @@ fn begin_configured(
         custody,
         child,
         startup,
+        #[cfg(feature = "native-frame-fixture")]
+        frame,
     }
 }
 
@@ -269,10 +483,14 @@ impl Owner {
         fault: TestFault,
     ) -> ChildCleanup {
         if let Err(reason) = self.acquire_remote(connect).await {
-            return self.child_rollback(reason, Startup::NotStarted).await;
+            let result = self.child_rollback(reason, Startup::NotStarted).await;
+            // Launch owns the original frame binding and both control endpoints
+            // throughout actual rollback awaits, before any child exists.
+            drop(launch);
+            return result;
         }
         #[cfg(feature = "native-stream-fixture")]
-        if let Launch::Stream(stream) = &launch {
+        if let Some(source_node) = launch.source_node() {
             // Inspect the actual acquired original remote before issuing its
             // import ticket or spawning any helper. Node is correlation only;
             // original authority/currentness and escrow remain authoritative.
@@ -282,16 +500,18 @@ impl Owner {
                 .and_then(|r| r.portal.as_ref())
                 .is_some_and(|portal| match portal {
                     PortalOwner::Remote(remote) => {
-                        remote.stream().node == stream.source_node
-                            && stream.source_node != 0
-                            && stream.source_node != u32::MAX
+                        remote.stream().node == source_node
+                            && source_node != 0
+                            && source_node != u32::MAX
                     }
                     _ => false,
                 });
             if !matches {
-                return self
+                let result = self
                     .child_rollback(EndReason::SupervisorFailed, Startup::SetupFailed)
                     .await;
+                drop(launch);
+                return result;
             }
         }
         // Setup is synchronous: original Owner retains all resources until the
@@ -305,11 +525,17 @@ impl Owner {
         let (ticket, sender, receiver) = match (ticket, import_pair()) {
             (Ok(ticket), Ok((sender, receiver))) => (ticket, sender, receiver),
             _ => {
-                return self
+                let result = self
                     .child_rollback(EndReason::SupervisorFailed, Startup::SetupFailed)
-                    .await
+                    .await;
+                drop(launch);
+                return result;
             }
         };
+        #[cfg(feature = "native-frame-fixture")]
+        let mut frame_binding = None;
+        #[cfg(feature = "native-frame-fixture")]
+        let mut frame_publisher = None;
         let (command, deadline, announce_fixture_child) = match launch {
             Launch::Import(executable) => {
                 let mut command = Command::new(executable);
@@ -345,6 +571,16 @@ impl Owner {
                 command.stdin(receiver.fixture_into_stdio());
                 (command, deadline, announce)
             }
+            #[cfg(feature = "native-frame-fixture")]
+            Launch::Frame(launch) => {
+                let extra = [launch.source_node.to_string(), launch.marker];
+                let (mut command, deadline, announce) =
+                    native_command(launch.native, "native-frame", &extra);
+                command.stdin(receiver.fixture_into_stdio());
+                frame_binding = Some(launch.binding);
+                frame_publisher = launch.publisher;
+                (command, deadline, announce)
+            }
         };
         let plan = Plan {
             command,
@@ -356,6 +592,8 @@ impl Owner {
             resources: self.resources.take().expect("actual acquired resources"),
             admission,
             shared: self.shared.clone(),
+            #[cfg(feature = "native-frame-fixture")]
+            frame: frame_binding,
         };
         let authority = self
             .shared
@@ -375,9 +613,15 @@ impl Owner {
                     startup: Startup::AdmissionFailed,
                     child: None,
                     cleanup: Some(cleanup),
+                    #[cfg(feature = "native-frame-fixture")]
+                    frame_terminal: None,
                 };
             }
         };
+        #[cfg(feature = "native-frame-fixture")]
+        if let Some(publisher) = frame_publisher {
+            publisher.send_replace(Some(custody.clone()));
+        }
         let mut child = control.observe_child();
         publish_child.send_replace(Some(child.clone()));
         // Independent revoke lives in the preconstructed outer SessionCustody.
@@ -410,14 +654,30 @@ impl Owner {
         // Actual engine wait, then fixed-finalizer custody, never fabricated proof.
         let child = child.finished().await;
         custody.wait().await;
+        #[cfg(feature = "native-frame-fixture")]
+        let mut frame_terminal = None;
         let cleanup = match custody.try_take() {
-            Ok(bundle) => Some(bundle.cleanup(reason).await),
+            Ok(bundle) => {
+                #[cfg(feature = "native-frame-fixture")]
+                let mut bundle = bundle;
+                #[cfg(feature = "native-frame-fixture")]
+                {
+                    frame_terminal = bundle
+                        .frame
+                        .as_mut()
+                        .map(|frame| frame.terminal_after_wait(child));
+                }
+                // Terminal diagnostic failure never skips the original cleanup.
+                Some(bundle.cleanup(reason).await)
+            }
             Err(_) => None, // ambiguous wait retains actual bundle and admission
         };
         ChildCleanup {
             startup,
             child: Some(child),
             cleanup,
+            #[cfg(feature = "native-frame-fixture")]
+            frame_terminal,
         }
     }
 
@@ -435,6 +695,8 @@ impl Owner {
             startup,
             child: None,
             cleanup: Some(cleanup),
+            #[cfg(feature = "native-frame-fixture")]
+            frame_terminal: None,
         }
     }
 }
