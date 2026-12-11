@@ -16,9 +16,9 @@ use crate::send_fence::poll_fenced;
 use crate::socket::{DatagramIo, UDP_MTU};
 use crate::tls::{self, CertificateFingerprint, QuicIdentity};
 use crate::{
-    decode_nack_feedback, encode_nack_feedback, MediaRecoveryChannel, MediaSendFence,
-    PrioritySendQueue, QueuedMediaPacket, RecoveryTelemetry, MAX_NACK_FEEDBACK_PAYLOAD,
-    RETRANSMIT_HISTORY, VIDEO_STREAM_ID,
+    encode_nack_feedback, MediaRecoveryChannel, MediaSendFence, PrioritySendQueue,
+    QueuedMediaPacket, RecoveryTelemetry, MAX_NACK_FEEDBACK_PAYLOAD, RETRANSMIT_HISTORY,
+    VIDEO_STREAM_ID,
 };
 
 const CONTROL_LIMIT: usize = 64 * 1024;
@@ -917,16 +917,15 @@ fn validate_media(header: &MediaPacketHeader, payload: &[u8]) -> Result<(), Tran
             "invalid media version, payload length or fragment index".into(),
         ));
     }
-    if header.packet_type == MediaPacketType::Feedback {
-        if header.stream_id != VIDEO_STREAM_ID
+    if header.packet_type == MediaPacketType::Feedback
+        && (header.stream_id != VIDEO_STREAM_ID
             || header.frag_index != 0
             || header.frag_count != 1
-            || payload.len() > MAX_NACK_FEEDBACK_PAYLOAD
-        {
-            return Err(TransportError::Protocol(
-                "invalid video feedback stream, fragment or payload size".into(),
-            ));
-        }
+            || payload.len() > MAX_NACK_FEEDBACK_PAYLOAD)
+    {
+        return Err(TransportError::Protocol(
+            "invalid video feedback stream, fragment or payload size".into(),
+        ));
     }
     Ok(())
 }
@@ -979,6 +978,7 @@ async fn read_control(recv: &mut quinn::RecvStream) -> Result<SignalingMessage, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode_nack_feedback;
     use lanvox_proto::{
         media::MEDIA_PROTO_VERSION, MediaFlags, MediaPacketType, NetworkMode, RoomTicket,
     };
