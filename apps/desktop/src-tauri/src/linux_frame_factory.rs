@@ -629,13 +629,13 @@ impl PreparedFrame {
             announce: config.announce,
             stderr: config.stderr,
         };
-        let launch = Launch::Frame(FrameLaunch {
+        let launch = Launch::Frame(Box::new(FrameLaunch {
             native,
             source_node: config.source_node,
             marker: config.marker,
             binding,
             publisher: None,
-        });
+        }));
         // Same dedicated connection future as OwnedPortalSession::begin.
         // No caller connector closure can exchange the original parent/source.
         let session = super::begin_configured(

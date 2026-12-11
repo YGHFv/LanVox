@@ -329,7 +329,7 @@ enum Launch {
     #[cfg(feature = "native-stream-fixture")]
     Stream(StreamLaunch),
     #[cfg(feature = "native-frame-fixture")]
-    Frame(frame_factory::FrameLaunch),
+    Frame(Box<frame_factory::FrameLaunch>),
 }
 
 impl Launch {
@@ -573,6 +573,7 @@ impl Owner {
             }
             #[cfg(feature = "native-frame-fixture")]
             Launch::Frame(launch) => {
+                let launch = *launch;
                 let extra = [launch.source_node.to_string(), launch.marker];
                 let (mut command, deadline, announce) =
                     native_command(launch.native, "native-frame", &extra);
