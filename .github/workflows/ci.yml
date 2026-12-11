@@ -298,8 +298,8 @@ jobs:
           if deb.parent != report.parent or hashlib.sha256(deb.read_bytes()).hexdigest() != data['deb_sha256']:
               raise SystemExit('Audited Debian path or bytes changed')
           binder = runpy.run_path('scripts/prepare-linux-production-qualification.py')
-          test = binder['artifact'](evidence / 'test-build.log', 'lanvox_desktop_lib', True)
-          source = binder['artifact'](evidence / 'source-build.jsonl', 'lanvox-production-source-qualification', False)
+          test = binder['artifact'](evidence / 'test-build.log', 'lanvox_desktop_lib', True, root)
+          source = binder['artifact'](evidence / 'source-build.jsonl', 'lanvox-production-source-qualification', False, root)
           selected = [deb, report, report.parent / 'source-identity.json', test, source,
                       pathlib.Path('/usr/bin/lanvox-linux-capture-helper')]
           if any('\n' in str(path) or '\0' in str(path) for path in selected):

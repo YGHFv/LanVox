@@ -20,7 +20,15 @@ def sha(path):
             value.update(block)
     return value.hexdigest()
 
-def artifact(path, target, test):
+def artifact_record(path, target, test, repo):
+    targets = {
+        ('lanvox_desktop_lib', True): (['staticlib', 'cdylib', 'rlib'], 'src/lib.rs'),
+        ('lanvox-production-source-qualification', False):
+            (['bin'], 'src/bin/lanvox-production-source-qualification.rs'),
+    }
+    require((target, test) in targets, 'known qualification target required')
+    kinds, source = targets[(target, test)]
+    app = repo / 'apps/desktop/src-tauri'
     selected = set()
     for line in path.read_text(encoding='utf-8').splitlines():
         if not line.startswith('{'):
@@ -28,11 +36,17 @@ def artifact(path, target, test):
         row = json.loads(line)  # malformed Cargo JSON is a hard failure
         if row.get('reason') != 'compiler-artifact' or not row.get('executable'):
             continue
-        if row['target']['name'] == target and row['profile']['test'] is test:
-            if not test or 'lib' in row['target']['kind']:
-                selected.add(row['executable'])
+        if (row['target']['name'] == target and row['profile']['test'] is test
+                and row['target']['kind'] == kinds and row['target']['crate_types'] == kinds
+                and row['target']['src_path'] == (app / source).as_posix()
+                and row.get('manifest_path') == (app / 'Cargo.toml').as_posix()
+                and row['executable'] in row.get('filenames', [])):
+            selected.add(row['executable'])
     require(len(selected) == 1, 'one exact compiler-artifact executable required: ' + target)
-    result = Path(selected.pop())
+    return selected.pop()
+
+def artifact(path, target, test, repo):
+    result = Path(artifact_record(path, target, test, repo))
     require(result.is_absolute() and result.resolve(strict=True) == result and result.is_file(), 'artifact canonical file')
     return result
 
@@ -63,8 +77,8 @@ def main():
     # rather than accepting a hand-written success boolean.
     subprocess.run([sys.executable, '-B', str(root / 'scripts/check-linux-capture-installed.py'),
                     str(args.qualified.resolve(strict=True))], check=True)
-    test = artifact(args.test_build_json, 'lanvox_desktop_lib', True)
-    source = artifact(args.source_build_json, 'lanvox-production-source-qualification', False)
+    test = artifact(args.test_build_json, 'lanvox_desktop_lib', True, root)
+    source = artifact(args.source_build_json, 'lanvox-production-source-qualification', False, root)
     helper_sha = qualified['files']['usr/bin/lanvox-linux-capture-helper']['sha256']
     fixed = Path('/usr/lib/lanvox-qualification')
     installed(fixed / 'lanvox-production-tests', sha(test))
