@@ -81,7 +81,7 @@ fn private_x11_parent_portal_production_positive() {
     ));
     // Reuse original confinement checks BEFORE GTK/service/native connections.
     // This creates no substitute parent lease: prepare_window below gets Wry.
-    let _confinement = TestParentOwner::application();
+    TestParentOwner::assert_confinement();
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
     let app = tauri::Builder::<tauri::Wry>::default()

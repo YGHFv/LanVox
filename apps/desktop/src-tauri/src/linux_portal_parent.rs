@@ -708,10 +708,16 @@ pub(super) mod combined_fixture {
     }
 
     impl TestParentOwner {
+        pub(crate) fn assert_confinement() {
+            // No GTK initialization or anonymous application registration here.
+            // Wry qualification owns its own application on the original bus.
+            tests::assert_private_x11_fixture();
+        }
+
         pub(crate) fn application() -> gtk::Application {
             // Validate owned bus, Xvfb, paths, env and process identities before
             // any GTK initialization or connection to native services.
-            tests::assert_private_x11_fixture();
+            Self::assert_confinement();
             gtk::init().expect("Private combined GTK initialization");
             assert!(gtk::is_initialized_main_thread());
             assert!(gtk::gdk::Display::default()
