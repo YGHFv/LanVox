@@ -25,28 +25,32 @@ from xml.sax.saxutils import escape
 
 options = sys.argv[2:]
 portal_child = bool(options and options[0] == "--portal-child")
+native_init = bool(options and options[0] == "--native-init")
+compiled_child = portal_child or native_init
 child_inputs = None
-if portal_child and options != ["--portal-child", "--self-test"]:
+if compiled_child and "--self-test" not in options:
     if len(options) != 5:
-        raise SystemExit("Use --portal-child TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256")
+        raise SystemExit("Use --portal-child | --native-init TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256")
     child_inputs = options[1:]
-    options = ["--portal-child"]
+    options = [options[0]]
 parent_x11 = "--parent-x11" in options
 parent_portal = "--parent-portal" in options
 session_custody = "--session-custody" in options
-with_x11 = parent_x11 or parent_portal or session_custody or portal_child
+with_x11 = parent_x11 or parent_portal or session_custody or compiled_child
 remote_fd = "--remote-fd" in options
 if options not in ([], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"],
                    ["--remote-fd"], ["--remote-fd", "--self-test"],
                    ["--parent-portal"], ["--parent-portal", "--self-test"],
                    ["--session-custody"], ["--session-custody", "--self-test"],
-                   ["--portal-child"], ["--portal-child", "--self-test"]):
-    raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal | --session-custody | --portal-child TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256] [--self-test]")
+                   ["--portal-child"], ["--portal-child", "--self-test"],
+                   ["--native-init"], ["--native-init", "--self-test"]):
+    raise SystemExit("Use [--parent-x11 | --remote-fd | --parent-portal | --session-custody | --portal-child | --native-init TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256] [--self-test]")
 kind = "parent" if with_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
 # Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
-TEST = ("linux_portal_request::tests::private_x11_parent_portal_child_handoff" if portal_child else
+TEST = ("linux_portal_request::tests::private_x11_parent_portal_native_init" if native_init else
+        "linux_portal_request::tests::private_x11_parent_portal_child_handoff" if portal_child else
         "linux_portal_request::tests::private_x11_parent_portal_session_runtime_custody" if session_custody else
         "linux_portal_request::tests::private_x11_parent_portal_session_lifecycle" if parent_portal else
         "linux_portal_parent::tests::private_x11_parent_lifecycle" if parent_x11 else
@@ -107,6 +111,39 @@ def owned_directory(path):
     require(mode.st_mode & 0o077 == 0, f"Directory is not private: {path}")
 
 
+def checked_native_inputs():
+    values = {}
+    for variable, relative in [
+        ("LANVOX_NATIVE_IDENTITY_SCRIPT", "scripts/pipewire-qualification/snapshot-native.py"),
+        ("LANVOX_NATIVE_INIT_CONFIG", "scripts/pipewire-qualification/client-diagnostic.conf"),
+    ]:
+        path = Path(os.environ.get(variable, ""))
+        require(path.is_absolute() and path == repo / relative and
+                path.resolve(strict=True) == path and not path.is_symlink(),
+                "Unexpected native qualification input")
+        mode = path.stat()
+        require(stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid() and
+                mode.st_mode & 0o7022 == 0, "Writable native qualification input")
+        values[variable] = str(path)
+    utility = repo / "scripts/pipewire-qualification/run-diagnostic.py"
+    expected = os.environ.get("LANVOX_NATIVE_IDENTITY_SOURCE_SHA256", "")
+    require(re.fullmatch(r"[0-9a-f]{64}", expected) and
+            hashlib.sha256(utility.read_bytes()).hexdigest() == expected,
+            "Shared native identity utility hash mismatch")
+    values["LANVOX_NATIVE_IDENTITY_SOURCE_SHA256"] = expected
+    evidence = Path(os.environ.get("LANVOX_NATIVE_INIT_EVIDENCE", ""))
+    require(evidence.is_absolute() and evidence.resolve(strict=True) == evidence and
+            evidence.parent.parent == repo / ".packaging" and
+            evidence.parent.name.startswith("owner-lifecycle-ci-") and
+            evidence.name == "native-init-evidence", "Unexpected native evidence directory")
+    owned_directory(evidence.parent)
+    owned_directory(evidence)
+    require(not list(evidence.iterdir()), "Native evidence directory must begin empty")
+    values["LANVOX_NATIVE_INIT_EVIDENCE"] = str(evidence)
+    require(os.environ.get("CI") == "true", "Explicit native CI qualification required")
+    return values
+
+
 def checked_parent(path):
     require(path.resolve() == path, f"Symlink/escaped parent: {path}")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -137,7 +174,8 @@ def assert_fixture(fixture, env):
 
 def fixture_env(fixture):
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("DBUS_", "XDG_", "LANVOX_PORTAL_TEST_", "LANVOX_PARENT_TEST_")) and
+           if not key.startswith(("DBUS_", "XDG_", "LANVOX_PORTAL_TEST_", "LANVOX_PARENT_TEST_",
+                                  "LANVOX_NATIVE_")) and
            key not in ("DISPLAY", "WAYLAND_DISPLAY", "GNOME_KEYRING_CONTROL",
                        "GNOME_KEYRING_PID", "SSH_AUTH_SOCK", "GDK_BACKEND", "XAUTHORITY",
                        "LANVOX_FD_IMPORT_FIXTURE_BIN")}
@@ -289,7 +327,7 @@ def cleanup_child(child, identity):
 
 
 def run():
-    for tool in ("dbus-daemon", "dbus-send") + (() if portal_child else ("cargo",)) + (("Xvfb",) if with_x11 else ()):
+    for tool in ("dbus-daemon", "dbus-send") + (() if compiled_child else ("cargo",)) + (("Xvfb",) if with_x11 else ()) + (("git", "readelf", "dpkg-query") if native_init else ()):
         require(shutil.which(tool), f"Missing preinstalled tool: {tool}")
     # Become subreaper before starting any owned process; nothing is installed.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -299,11 +337,14 @@ def run():
     available = re.search(r"^MemAvailable:\s+(\d+) kB$", mem, re.MULTILINE)
     require(available and int(available[1]) >= 4194304, "Need 4 GiB available RAM")
     require(shutil.disk_usage(repo).free >= 20 * 1024**3, "Need 20 GiB free disk")
-    compiled = checked_child_executables() if portal_child else None
+    compiled = checked_child_executables() if compiled_child else None
+    native_inputs = checked_native_inputs() if native_init else None
     fixture = make_fixture()
     env = fixture_env(fixture)
     if compiled:
         env["LANVOX_FD_IMPORT_FIXTURE_BIN"] = str(compiled[1])
+    if native_inputs:
+        env.update(native_inputs, LANVOX_NATIVE_INIT_FIXTURE_BIN=str(compiled[1]))
     children = []
     pending = fixture / "process-cleanup-pending"
     result = 1
@@ -385,7 +426,7 @@ def run():
                 command = ["cargo", "test", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
                            "--locked", "-p", "lanvox-desktop", test_name, "--", "--ignored", "--exact",
                            "--test-threads=1", "--nocapture"]
-                if portal_child:
+                if compiled_child:
                     checked_child_executables()
                     command = [str(compiled[0]), test_name, "--ignored", "--exact",
                                "--test-threads=1", "--nocapture"]
@@ -408,14 +449,17 @@ def run():
                             "Portal lifecycle Cargo gate failed")
                     require(re.search(rb"test result: ok\. 1 passed; 0 failed;", output),
                             "Exact ignored filter did not run exactly one passing test")
-                    if portal_child:
+                    if compiled_child:
                         require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
                                                output, re.MULTILINE)) == 1,
                                 "Exact portal child matrix summary missing")
-                        cases = re.findall(rb"^portal-child-case-complete:([^\r\n]*)$",
+                        marker = rb"native-init-case-complete:" if native_init else rb"portal-child-case-complete:"
+                        cases = re.findall(rb"^" + marker + rb"([^\r\n]*)$",
                                            output, re.MULTILINE)
-                        require(cases == [b"explicit-stop", b"spawn-rollback", b"runtime-before-take",
-                                          b"runtime-after-take", b"ambiguous-wait"],
+                        expected_cases = ([b"missing-protocol", b"object-disconnect"] if native_init else
+                                          [b"explicit-stop", b"spawn-rollback", b"runtime-before-take",
+                                           b"runtime-after-take", b"ambiguous-wait"])
+                        require(cases == expected_cases,
                                 "Ordered portal child cases missing")
                         checked_child_executables()
                     if session_custody:
@@ -480,11 +524,12 @@ def run():
             print(f"Fixture retained for unconfirmed cleanup: {fixture}", file=sys.stderr)
     require(result == 0, "Private portal lifecycle gate did not pass with confirmed cleanup")
     print(f"Isolated Linux {kind} lifecycle gate passed; owned processes reaped.")
-    if portal_child:
-        print("portal-child-runner-receipt:" + json.dumps({
+    if compiled_child:
+        print(("native-init-runner-receipt:" if native_init else "portal-child-runner-receipt:") + json.dumps({
             "test": TEST, "test_sha256": child_inputs[1], "helper_sha256": child_inputs[3],
-            "cases": ["explicit-stop", "spawn-rollback", "runtime-before-take", "runtime-after-take",
-                      "ambiguous-wait"],
+            "cases": (["missing-protocol", "object-disconnect"] if native_init else
+                      ["explicit-stop", "spawn-rollback", "runtime-before-take", "runtime-after-take",
+                       "ambiguous-wait"]),
             "owned_processes_reaped": True, "production_approved": False,
         }, sort_keys=True), flush=True)
 

@@ -216,7 +216,7 @@ jobs:
         # Three Cargo calls are each capped at 20 minutes; leave cleanup margin.
         if: ${{ !cancelled() && steps.linux_tauri_lint.outcome == 'success' }}
         timeout-minutes: 75
-        run: bash scripts/test-linux-owner-lifecycle.sh --fd-import --portal-child
+        run: bash scripts/test-linux-owner-lifecycle.sh --fd-import --portal-child --native-init
       - name: Build frontend and verify Linux x64 Debian package
         # build-linux.sh invokes Tauri's beforeBuildCommand (pnpm build) once,
         # selects --bundles deb, checks package/ELF/dependencies and writes SHA256.
@@ -241,6 +241,8 @@ jobs:
             .packaging/linux-build/gate-*/*.desktop
             .packaging/owner-lifecycle-ci-*/*.log
             .packaging/owner-lifecycle-ci-*/results.json
+            .packaging/owner-lifecycle-ci-*/native-init-evidence/*.json
+            .packaging/owner-lifecycle-ci-*/native-init-evidence/*.log
           if-no-files-found: warn
           retention-days: 14
       - uses: actions/upload-artifact@v4

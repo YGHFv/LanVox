@@ -1,5 +1,15 @@
 # 项目现状、后续功能与优化计划
 
+## 当前进展（2026-12-11）：c6d975b Linux 全门槛与包通过；Windows legacy 失败
+
+精确 `c6d975b8075fc315d9c17fee9ab006afe752ac76` 的 [CI 48736348414](https://github.com/YGHFv/LanVox/actions/runs/48736348414) 已关闭：Linux、Android、Docker 成功，Windows legacy 失败。Windows relay IPv6 测试在 `relay_tests.rs:197` 的视频发送数大于 0 断言失败，实际 core 137 通过/1 失败；后续 Windows lint、Tauri、前端和安装包步骤 skipped，不能称全平台通过。
+
+Linux 本轮实际完成 root/strict/legacy/Tauri、vault 十次、C2/C3/C4、联合六案例、Session 容量32/四项 runtime、C5、child lifecycle/escrow12/import4/两份 parent-death，以及实际 ARMED3、共享准入1和 portal-child 五案例/精确收据/自有进程回收。精确 Debian 只读审计通过，版本0.1.3、amd64，SHA256 `45c71b43651d56dd3109a3c27cbc5d1d52a32396426d48944c5f393d8a80d03f`；包排除诊断 fixture，未安装或启动。详细证据 `.packaging/validation/c6d975b/AUDIT.md` 与实施台账；旧7c96825预检失败和b89c240成功历史保留。
+
+下一切片 C8e 已本地集成15份源码/config/runner及 `docs/LINUX-NATIVE-INIT.md`，另有Windows relay测试窄修正。本地主控已验证 Windows feature 严格 Clippy、library119通过/6ignored（7.26s）、两workspace格式、release契约、actionlint及WSL guards28项拒绝；relay no-default/default各2项与no-default core严格Clippy通过。这些不证明 C8e 的 Linux feature typecheck、C编译/链接隔离、pure1及实际native2案例；全部仍待新精确SHA CI，不能继承本轮c6结果。
+
+Linux系统屏幕发送继续禁用；生产PipeWire/SPA帧、有界IPC、manager/UI、Wayland、D01–D12和长期性能仍未完成。以下旧“当前”段为历史，以本段精确SHA状态为准。
+
 ## 当前进展（2026-12-11）：7c96825 编译通过；portal-child 启动检查失败
 
 精确 `7c968259ee326f5a4dbb80b63454aa97b54bf483` 的 [CI 48733677867](https://github.com/YGHFv/LanVox/actions/runs/48733677867) 四 job 已结束：Windows、Android 与 Docker 成功，Linux 失败。新增 feature 编译、严格 lint、ARMED 三项与共享准入一项实际通过；vault 十次、C2/C3/C4、联合六案例、Session 容量和四项 runtime、C5、child lifecycle/escrow 12/import 四案例与两份 parent-death 收据均已核验。失败发生在五案例开始前：runner 输出 `Executable owner/mode mismatch`，没有原生案例标记或 portal-child 成功收据。该日志未区分 UID、链接数、权限位或可执行权限，不能断言具体哪一条件失败。Debian 构建 skipped，本 SHA 无新包；证据在 `.packaging/validation/7c96825/`。

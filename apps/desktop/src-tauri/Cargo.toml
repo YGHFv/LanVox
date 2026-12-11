@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 [features]
 owner-lifecycle-fixture = []
 fd-import-fixture = ["owner-lifecycle-fixture"]
+native-init-fixture = ["fd-import-fixture", "dep:cc", "dep:pkg-config"]
 
 [lib]
 name = "lanvox_desktop_lib"
@@ -15,6 +16,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+cc = { version = "=1.13.0", optional = true }
+pkg-config = { version = "=0.3.34", optional = true }
 
 [dependencies]
 lanvox-audio = { path = "../../../crates/lanvox-audio" }

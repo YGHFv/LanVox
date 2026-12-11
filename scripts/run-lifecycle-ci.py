@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Opt-in Linux CI diagnostic. No native PipeWire calls or product packaging."""
+"""Opt-in Linux CI diagnostics, including explicit native-init qualification.
+
+Fresh fixture helpers alone call PipeWire; no production capture or packaging.
+"""
 import argparse
 import ctypes
 import fcntl
@@ -147,9 +150,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fd-import", action="store_true")
     parser.add_argument("--portal-child", action="store_true")
+    parser.add_argument("--native-init", action="store_true")
     args = parser.parse_args()
     if args.portal_child and not args.fd_import:
         parser.error("--portal-child requires --fd-import")
+    if args.native_init and not args.portal_child:
+        parser.error("--native-init requires --portal-child and --fd-import")
     root = Path(__file__).resolve().parents[1]
     if sys.platform != "linux" or not (root / ".git").exists():
         raise SystemExit("Linux checkout required")
@@ -245,6 +251,17 @@ def main():
                     "apps/desktop/src-tauri/src/linux_portal_request_tests.rs",
                     "scripts/test-linux-portal-request.sh",
                 ])
+            if args.native_init:
+                sources.extend([
+                    "apps/desktop/src-tauri/build.rs",
+                    "apps/desktop/src-tauri/src/linux_native_control.rs",
+                    "apps/desktop/src-tauri/src/linux_native_init_fixture.rs",
+                    "apps/desktop/src-tauri/src/native/native-init.c",
+                    "apps/desktop/src-tauri/src/native/native-init.h",
+                    "scripts/pipewire-qualification/run-diagnostic.py",
+                    "scripts/pipewire-qualification/snapshot-native.py",
+                    "scripts/pipewire-qualification/client-diagnostic.conf",
+                ])
             evidence["source_sha256"] = {p: sha(root / p) for p in sources}
             commands = evidence["commands"]
             run(["rustc", "--version"], output / "rustc.log", 15, commands, env)
@@ -254,6 +271,7 @@ def main():
             target = output / "target"
             common = ["--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "--locked",
                       "--target-dir", str(target), "--features",
+                      "native-init-fixture" if args.native_init else
                       "fd-import-fixture" if args.fd_import else "owner-lifecycle-fixture"]
             bins = ["--bin", "lanvox-owner-lifecycle-fixture"]
             if args.fd_import:
@@ -386,6 +404,59 @@ def main():
                     raise RuntimeError("portal child actual runner receipt mismatch")
                 evidence["portal_child"] = expected
                 evidence["portal_child_matrix_passed"] = True
+                if args.native_init:
+                    protocol_test = "linux_native_control::tests::actual_seqpacket_control_matrix"
+                    run([str(test), protocol_test, "--exact", "--test-threads=1"],
+                        output / "native-control.log", 30, commands, env)
+                    text = (output / "native-control.log").read_text(encoding="utf-8")
+                    if (len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", text, re.M)) != 1
+                            or f"test {protocol_test} ... ok" not in text):
+                        raise RuntimeError("actual native control parser matrix evidence missing")
+                    evidence["native_control_passed"] = True
+                    run(["readelf", "-d", str(frozen_helper)], output / "native-helper-dynamic.log", 15, commands, env)
+                    run(["readelf", "-d", str(frozen_test)], output / "native-test-dynamic.log", 15, commands, env)
+                    helper_dynamic = (output / "native-helper-dynamic.log").read_text(encoding="utf-8")
+                    test_dynamic = (output / "native-test-dynamic.log").read_text(encoding="utf-8")
+                    if "Shared library: [libpipewire-0.3.so.0]" not in helper_dynamic or "libpipewire" in test_dynamic:
+                        raise RuntimeError("native shim must link only into the feature helper")
+                    evidence["native_helper_link_only"] = True
+                    native_output = output / "native-init-evidence"
+                    native_output.mkdir(mode=0o700, parents=False, exist_ok=False)
+                    env.update(
+                        LANVOX_NATIVE_IDENTITY_SCRIPT=str(root / "scripts/pipewire-qualification/snapshot-native.py"),
+                        LANVOX_NATIVE_IDENTITY_SOURCE_SHA256=sha(root / "scripts/pipewire-qualification/run-diagnostic.py"),
+                        LANVOX_NATIVE_INIT_CONFIG=str(root / "scripts/pipewire-qualification/client-diagnostic.conf"),
+                        LANVOX_NATIVE_INIT_EVIDENCE=str(native_output),
+                    )
+                    native_expected = dict(expected,
+                        test="linux_portal_request::tests::private_x11_parent_portal_native_init",
+                        cases=["missing-protocol", "object-disconnect"])
+                    run(["bash", str(root / "scripts/test-linux-portal-request.sh"), "--native-init",
+                         str(frozen_test), expected["test_sha256"], str(frozen_helper), expected["helper_sha256"]],
+                        output / "native-init-matrix.log", 100, commands, env)
+                    text = (output / "native-init-matrix.log").read_text(encoding="utf-8")
+                    rows = re.findall(r"^native-init-runner-receipt:([^\r\n]*)$", text, re.M)
+                    if len(rows) != 1 or json.loads(rows[0]) != native_expected:
+                        raise RuntimeError("native init actual runner receipt mismatch")
+                    identities = {}
+                    for name in ("missing-protocol-before", "object-disconnect-before", "object-disconnect-after"):
+                        path = native_output / (name + ".json")
+                        if path.is_symlink() or not path.is_file() or path.stat().st_size > 128 * 1024:
+                            raise RuntimeError("native snapshot evidence missing or oversized")
+                        receipt = json.loads(path.read_text(encoding="utf-8"))
+                        if (receipt.get("source_sha256") != env["LANVOX_NATIVE_IDENTITY_SOURCE_SHA256"]
+                                or receipt.get("process_identity_stable") is not True
+                                or receipt.get("production_approved") is not False
+                                or not receipt.get("libraries")):
+                            raise RuntimeError("native snapshot identity receipt mismatch")
+                        identities[name] = receipt["libraries"]
+                    if identities["object-disconnect-before"] != identities["object-disconnect-after"]:
+                        raise RuntimeError("native libraries changed across connect/disconnect")
+                    for path in native_output.glob("*.log"):
+                        if path.is_symlink() or path.stat().st_size > 32768:
+                            raise RuntimeError("native diagnostic stderr exceeds fixed bound")
+                    evidence["native_init"] = native_expected
+                    evidence["native_init_matrix_passed"] = True
             evidence["passed"] = True
         except BaseException as error:
             evidence["failure"] = f"{type(error).__name__}: {error}"

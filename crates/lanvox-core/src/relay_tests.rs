@@ -194,12 +194,21 @@ async fn relay_roundtrip(address: &str) {
                     == Some(&metadata)
             })
             .await;
-            assert!(
-                source
+            // The sender is best-effort: a contended connection lock or a
+            // full QoS queue can admit zero. Retry only zero within the existing
+            // stage budget; stop on the sole successful atomic frame admission.
+            observe("whole video frame admission", async || {
+                assert!(source.is_local_stream_current(&lease));
+                let admitted = source
                     .send_video_packets_for_stream(&lease, packets.clone())
-                    .await
-                    > 0
-            );
+                    .await;
+                if admitted == 0 {
+                    return false;
+                }
+                assert_eq!(admitted, packets.len(), "one peer admits the whole frame");
+                true
+            })
+            .await;
             observe("decoded frame", async || {
                 sink.remote_video_preview(id).await.is_some()
             })

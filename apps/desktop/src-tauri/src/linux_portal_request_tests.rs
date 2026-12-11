@@ -3520,3 +3520,432 @@ fn private_x11_parent_portal_child_handoff() {
     }
     application.quit();
 }
+
+// C8e uses the actual Session child branch. This gate runs in its own owned
+// privatebus/Xvfb process, separately from the existing native-free matrices.
+#[cfg(feature = "native-init-fixture")]
+mod native_init_support {
+    use super::*;
+    use crate::linux_native_control::{record, try_command, Kind};
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::num::NonZeroU64;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    pub(super) fn checked_path(name: &str, file: bool) -> PathBuf {
+        let path = PathBuf::from(std::env::var_os(name).expect("explicit native fixture path"));
+        assert!(path.is_absolute());
+        assert_eq!(
+            path.canonicalize().unwrap(),
+            path,
+            "canonical trusted fixture path"
+        );
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(metadata.is_file(), file);
+        if !file {
+            assert!(metadata.is_dir());
+        }
+        path
+    }
+
+    pub(super) fn new_file(path: &Path) -> File {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+    }
+
+    pub(super) fn bounded_log(path: &Path) {
+        assert!(
+            std::fs::metadata(path).unwrap().len() <= 32_768,
+            "bounded diagnostic stderr"
+        );
+    }
+
+    fn bytes(kind: Kind) -> [u8; 32] {
+        // Exact correlation from the actual Session diagnostic branch.
+        record(
+            NonZeroU64::new(7).unwrap(),
+            NonZeroU64::new(11).unwrap(),
+            kind,
+        )
+    }
+
+    pub(super) fn send(channel: &OwnedFd, kind: Kind) {
+        crate::linux_native_control::event(channel, &bytes(kind)).unwrap();
+    }
+
+    pub(super) async fn receive(channel: &OwnedFd, kind: Kind) {
+        let expected = bytes(kind);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match try_command(channel, &expected) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => panic!("native control event failed: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("native event absolute deadline");
+    }
+
+    /// Runs under combined_drive: GTK stays on its original thread and keeps
+    /// pumping while the independently owned snapshot subprocess is awaited.
+    pub(super) async fn snapshot(
+        script: &Path,
+        source_sha: &str,
+        evidence: &Path,
+        case: &str,
+        phase: &str,
+        pid: u32,
+        barrier: tokio::time::Instant,
+    ) -> serde_json::Value {
+        let output = evidence.join(format!("{case}-{phase}.json"));
+        let stderr_path = evidence.join(format!("{case}-{phase}-snapshot-stderr.log"));
+        assert!(!output.exists()); // Shared Python utility creates it exclusively.
+        let mut command = tokio::process::Command::new("python3");
+        command
+            .args(["-B"])
+            .arg(script)
+            .arg("--linux-ci-tools-ready")
+            .arg("--pid")
+            .arg(pid.to_string())
+            .arg("--source-sha256")
+            .arg(source_sha)
+            .arg("--output")
+            .arg(&output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(new_file(&stderr_path)))
+            .kill_on_drop(true);
+        let mut child = command.spawn().expect("owned snapshot subprocess");
+        drop(command);
+        let waited =
+            tokio::time::timeout_at(barrier + Duration::from_millis(1_500), child.wait()).await;
+        let status = match waited {
+            Ok(Ok(status)) => status,
+            failure => {
+                // No Call/Exit command is sent on any failure. Try an explicit
+                // kill and actual wait; absence of wait evidence fails the gate.
+                // Outer owned runner is the final descendant/reaping fallback.
+                let killed = child.start_kill();
+                let reaped = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+                bounded_log(&stderr_path);
+                assert!(
+                    matches!(reaped, Ok(Ok(_))),
+                    "snapshot actual wait after failure"
+                );
+                panic!("snapshot failed before command: {failure:?}; kill attempt={killed:?}");
+            }
+        };
+        bounded_log(&stderr_path);
+        assert!(
+            status.success(),
+            "snapshot status must succeed before command"
+        );
+        assert!(
+            tokio::time::Instant::now() < barrier + Duration::from_millis(1_500),
+            "snapshot total budget"
+        );
+        assert_eq!(output.canonicalize().unwrap(), output);
+        let metadata = std::fs::symlink_metadata(&output).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert!(metadata.len() <= 128 * 1024);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        assert_eq!(manifest["source_sha256"].as_str(), Some(source_sha));
+        assert_eq!(manifest["process_identity_stable"], true);
+        assert_eq!(manifest["production_approved"], false);
+        assert!(manifest["libraries"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()));
+        manifest
+    }
+
+    // Native protocol may send bounded initialization bytes to the artificial
+    // peer. Do not misinterpret them as pixels/CAP or require a zero-byte stream.
+    pub(super) fn peer_still_open(peer: &tokio::net::UnixStream, total: &mut usize) {
+        let mut bytes = [0; 4096];
+        loop {
+            match peer.try_read(&mut bytes) {
+                Ok(0) => panic!("parent's original portal FD closed before cleanup"),
+                Ok(count) => {
+                    *total += count;
+                    assert!(*total <= 1024 * 1024);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) => panic!("native peer read failed: {error}"),
+            }
+        }
+    }
+
+    pub(super) async fn peer_eof(mut peer: tokio::net::UnixStream, mut total: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut bytes = [0; 4096];
+            loop {
+                let count = peer.read(&mut bytes).await.unwrap();
+                if count == 0 {
+                    return;
+                }
+                total += count;
+                assert!(
+                    total <= 1024 * 1024,
+                    "native peer initialization byte bound"
+                );
+            }
+        })
+        .await
+        .expect("actual peer EOF after remote cancel and child wait");
+    }
+}
+
+#[cfg(feature = "native-init-fixture")]
+#[test]
+#[ignore = "requires isolated owned Xvfb/bus and exact native-feature helper/test identity"]
+fn private_x11_parent_portal_native_init() {
+    use crate::linux_child_lifetime::{Cause, CleanupReceipt, State as ChildState};
+    use crate::linux_native_control::{validate_socket, Kind};
+    use crate::linux_portal_parent::combined_fixture::TestParentOwner;
+    use crate::linux_portal_session::{child, reserve_test_session, CustodyState, EndReason};
+    use gtk::prelude::ApplicationExt;
+    use native_init_support as native;
+    use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
+    use std::sync::mpsc::{sync_channel, TryRecvError};
+
+    assert_eq!(std::env::var("CI").unwrap(), "true");
+    let executable = native::checked_path("LANVOX_NATIVE_INIT_FIXTURE_BIN", true);
+    let script = native::checked_path("LANVOX_NATIVE_IDENTITY_SCRIPT", true);
+    let config_file = native::checked_path("LANVOX_NATIVE_INIT_CONFIG", true);
+    let evidence = native::checked_path("LANVOX_NATIVE_INIT_EVIDENCE", false);
+    let home = native::checked_path("HOME", false);
+    let runtime_path = native::checked_path("XDG_RUNTIME_DIR", false);
+    let config_home = native::checked_path("XDG_CONFIG_HOME", false);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    assert_eq!(
+        script,
+        root.join("scripts/pipewire-qualification/snapshot-native.py")
+    );
+    assert!(evidence.starts_with(root.join(".packaging")));
+    let source_sha = std::env::var("LANVOX_NATIVE_IDENTITY_SOURCE_SHA256").unwrap();
+    assert_eq!(source_sha.len(), 64);
+    assert!(source_sha.bytes().all(|value| value.is_ascii_hexdigit()));
+    let application = TestParentOwner::application(); // Own isolation guard before GTK.
+    assert_eq!(child::admitted_sessions(), 0);
+
+    for (case, early, expected_code) in [
+        ("missing-protocol", true, 84),
+        ("object-disconnect", false, 0),
+    ] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let permit = reserve_test_session().unwrap(); // BEFORE parent dispatch/connect.
+        let (authority, _binding) = CaptureAuthority::pair();
+        let (mut parent, lease) =
+            TestParentOwner::begin_with_authority(&application, Some(authority.clone()));
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        let fake = runtime.block_on(FakePortal::start_with_parent(
+            &address,
+            Behavior {
+                hold_close: true,
+                ..Default::default()
+            },
+            parent.expected_parent().to_owned(),
+        ));
+        let (control, child_control) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        validate_socket(&control, SocketType::SEQPACKET).unwrap();
+        let (announce, announced) = sync_channel(1);
+        let stderr_path = evidence.join(format!("{case}-stderr.log"));
+        let session = {
+            let _entered = runtime.enter();
+            child::begin_native(
+                lease,
+                async move { Ok(connect(&address).await) },
+                permit,
+                child::NativeLaunch {
+                    executable: executable.clone(),
+                    control: child_control,
+                    home: home.clone(),
+                    runtime: runtime_path.clone(),
+                    config_home: config_home.clone(),
+                    config_file: config_file.clone(),
+                    early,
+                    announce,
+                    stderr: native::new_file(&stderr_path),
+                },
+            )
+        };
+        let custody = session.observe_custody();
+        let mut receipt = session.observe_cleanup();
+        let (pid, observation) = runtime.block_on(combined_drive(&mut parent, async {
+            let pid = loop {
+                match announced.try_recv() {
+                    Ok(pid) => break pid,
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => panic!("actual child announce missing"),
+                }
+                assert!(receipt.snapshot().is_none(), "unexpected startup rollback");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            loop {
+                match session.startup() {
+                    child::Startup::Queued => break,
+                    child::Startup::NotStarted => {}
+                    other => panic!("actual native import failed: {other:?}"),
+                }
+                assert!(receipt.snapshot().is_none());
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (pid, session.child().expect("actual child observation"))
+        }));
+        assert!(pid > 1 && pid != std::process::id());
+        let mut peers = runtime.block_on(async { take_remote_peers(&fake) });
+        assert_eq!(peers.len(), 1);
+        let peer = peers.pop().unwrap();
+        let mut peer_bytes = 0;
+        let before = runtime.block_on(combined_drive(&mut parent, async {
+            native::receive(&control, Kind::ContextReady).await;
+            let barrier = tokio::time::Instant::now();
+            assert_eq!(observation.snapshot(), ChildState::Running);
+            assert!(authority.is_current());
+            assert_eq!(child::admitted_sessions(), 1);
+            assert_eq!(fake.observed.session_closes.load(Ordering::Relaxed), 0);
+            native::peer_still_open(&peer, &mut peer_bytes);
+            native::snapshot(
+                &script,
+                &source_sha,
+                &evidence,
+                case,
+                "before",
+                pid,
+                barrier,
+            )
+            .await
+        }));
+        native::send(&control, Kind::Call); // Snapshot failure cannot reach here.
+        if !early {
+            let after = runtime.block_on(combined_drive(&mut parent, async {
+                native::receive(&control, Kind::Connected).await;
+                assert_eq!(observation.snapshot(), ChildState::Running);
+                assert!(authority.is_current());
+                native::send(&control, Kind::Disconnect);
+                native::receive(&control, Kind::Disconnected).await;
+                let barrier = tokio::time::Instant::now();
+                assert_eq!(observation.snapshot(), ChildState::Running);
+                assert!(authority.is_current());
+                // Native disconnect cannot close the original parent's copy.
+                native::peer_still_open(&peer, &mut peer_bytes);
+                native::snapshot(&script, &source_sha, &evidence, case, "after", pid, barrier).await
+            }));
+            assert_eq!(
+                before["libraries"], after["libraries"],
+                "same actual loaded native identity at both barriers"
+            );
+            native::send(&control, Kind::Exit);
+        }
+        // No cancel/status rescue: helper exits through actual native boundary.
+        runtime.block_on(combined_drive(
+            &mut parent,
+            fake.observed.entered.notified(),
+        ));
+        let ChildState::Finished {
+            child: actual,
+            cleanup: CleanupReceipt::ReturnedOk,
+        } = observation.snapshot()
+        else {
+            panic!(
+                "actual child wait must precede held portal cleanup: {:?}",
+                observation.snapshot()
+            );
+        };
+        assert!(actual.spawned && actual.reaped());
+        assert_eq!(actual.cause, Cause::Exited);
+        assert_eq!(
+            actual.exit.and_then(|status| status.code()),
+            Some(expected_code)
+        );
+        assert_eq!(actual.wait_error, None);
+        assert!(!actual.kill_attempted && !actual.kill_succeeded);
+        assert!(!authority.is_current());
+        assert_eq!(custody.snapshot(), CustodyState::Pending);
+        assert!(receipt.snapshot().is_none());
+        assert!(parent.registered());
+        assert_eq!(parent.release_commands(), 0);
+        assert_eq!(child::admitted_sessions(), 1);
+        assert_eq!(fake.observed.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fake.observed.actual_parent.lock().unwrap().as_deref(),
+            Some(parent.expected_parent())
+        );
+        // Cancel on the actual remote has now dropped original FD, and engine
+        // already reaped native child. Drain bounded protocol bytes to real EOF.
+        runtime.block_on(combined_drive(
+            &mut parent,
+            native::peer_eof(peer, peer_bytes),
+        ));
+        // Writer emits only nonempty fixed records. Require terminal EOF rather
+        // than accepting an arbitrary parser error that could hide extra events.
+        assert_eq!(
+            crate::linux_native_control::try_command(
+                &control,
+                &crate::linux_native_control::record(
+                    std::num::NonZeroU64::new(7).unwrap(),
+                    std::num::NonZeroU64::new(11).unwrap(),
+                    Kind::Connected
+                )
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        fake.observed.release.send_replace(true);
+        let result = runtime
+            .block_on(combined_drive(&mut parent, receipt.wait()))
+            .unwrap();
+        assert_eq!(result.startup, child::Startup::Queued);
+        assert_eq!(
+            result.child,
+            Some(ChildState::Finished {
+                child: actual,
+                cleanup: CleanupReceipt::ReturnedOk
+            })
+        );
+        combined_cleanup(
+            result.cleanup.expect("actual asynchronous cleanup"),
+            EndReason::SupervisorFailed,
+            &fake,
+        );
+        assert_eq!(custody.snapshot(), CustodyState::Completed);
+        assert_eq!(parent.release_commands(), 1);
+        assert!(!parent.registered());
+        assert_eq!(child::admitted_sessions(), 0);
+        native::bounded_log(&stderr_path);
+        runtime.block_on(fake.close());
+        parent.finish();
+        drop(session);
+        drop(runtime);
+        println!("\nnative-init-case-complete:{case}");
+    }
+    application.quit();
+}

@@ -1,10 +1,16 @@
-//! Opt-in native-free fresh-exec import qualification. Never a product helper.
+//! Opt-in fresh-exec FD import and native-init qualification. Never a product helper.
 #[cfg(target_os = "linux")]
 #[path = "../linux_child_lifetime.rs"]
 mod linux_child_lifetime;
 #[cfg(target_os = "linux")]
 #[path = "../linux_fd_import.rs"]
 mod linux_fd_import;
+#[cfg(all(target_os = "linux", feature = "native-init-fixture"))]
+#[path = "../linux_native_control.rs"]
+mod linux_native_control;
+#[cfg(all(target_os = "linux", feature = "native-init-fixture"))]
+#[path = "../linux_native_init_fixture.rs"]
+mod linux_native_init_fixture;
 
 #[cfg(target_os = "linux")]
 fn execute() -> std::io::Result<u8> {
@@ -31,6 +37,8 @@ fn execute() -> std::io::Result<u8> {
     if parent <= 1 {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    let native_mode = cfg!(feature = "native-init-fixture")
+        && matches!(arguments[1].as_str(), "native-missing" | "native-object");
     // SAFETY: scalar prctl in a fresh executable. Owner keeps the actual creator
     // thread alive through wait; getppid by itself does not close that race.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0
@@ -48,7 +56,7 @@ fn execute() -> std::io::Result<u8> {
             return Err(std::io::Error::last_os_error());
         }
         libc::signal(libc::SIGALRM, libc::SIG_DFL);
-        libc::alarm(8);
+        libc::alarm(if native_mode { 9 } else { 8 });
     }
     // SAFETY: explicit fixture launch transfers fd0 exclusively. No stdin() or
     // dup exists in this executable. Wrong descriptor shape fails after owning it.
@@ -93,10 +101,12 @@ fn execute() -> std::io::Result<u8> {
         drop(owner);
         return Ok(0);
     }
-    if !matches!(
-        arguments[1].as_str(),
-        "exchange" | "reject" | "hold-received" | "hold-unread"
-    ) {
+    if !native_mode
+        && !matches!(
+            arguments[1].as_str(),
+            "exchange" | "reject" | "hold-received" | "hold-unread"
+        )
+    {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let receiver = ImportReceiver::fixture_from_stdin(channel)?;
@@ -131,6 +141,31 @@ fn execute() -> std::io::Result<u8> {
         _ => return Err(std::io::ErrorKind::InvalidData.into()),
     };
     let (_, resource) = imported.into_parts();
+    #[cfg(feature = "native-init-fixture")]
+    if native_mode {
+        use std::os::fd::AsRawFd;
+        if resource.as_raw_fd() == 1 {
+            // A malformed launch with closed fd1 may let recvmsg allocate the
+            // imported capability at 1. Never create a second owner for it.
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: F_GETFD reads metadata only and has no variadic argument.
+        if unsafe { libc::fcntl(1, libc::F_GETFD) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the native launch factory transfers its independent private
+        // nonblocking SEQPACKET endpoint exclusively as fd1. No stdout handle
+        // is constructed in these modes. The import parser already consumed
+        // its distinct fd0 channel; it is never duplicated for native control.
+        let control = unsafe { OwnedFd::from_raw_fd(1) };
+        return linux_native_init_fixture::execute(
+            resource,
+            control,
+            operation,
+            epoch,
+            arguments[1] == "native-missing",
+        );
+    }
     let mut capability = UnixStream::from(resource);
     capability.set_read_timeout(Some(Duration::from_secs(2)))?;
     capability.set_write_timeout(Some(Duration::from_secs(2)))?;

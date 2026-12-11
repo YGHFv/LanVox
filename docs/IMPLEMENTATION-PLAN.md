@@ -1,5 +1,19 @@
 # 客户端与 IPv6 组网实施台账
 
+## 当前进展（2026-12-11）：c6d975b Linux 全门槛与精确包通过；Windows legacy 失败
+
+精确 `c6d975b8075fc315d9c17fee9ab006afe752ac76` 的 [CI 48736348414](https://github.com/YGHFv/LanVox/actions/runs/48736348414) 四job已闭合，run结论failure：Linux、Android、Docker success，Windows failure。Windows根测试先通过，legacy `relay_tests::docker_relay_ipv6_real_engines_authenticate_voice_video_and_stream_stop` 在 `crates/lanvox-core/src/relay_tests.rs:197` 的 `send_video_packets_for_stream(...) > 0` 断言失败，实际137passed/1failed/0ignored（40.44s）；后续Windows workspace lint、echo、Tauri测试/lint、前端、安装包和artifact upload均skipped。不能写全平台通过；完整stdout/backtrace已归档。
+
+Linux所有步骤actual success：root tests/strict lint、legacy、echo、普通Tauri176passed/0failed/8ignored、strict app lint、十次独立vault（每次missing-service和private-keyring各1pass/0ignored）、C2/C3/C4各1pass/0ignored且exactprocess/ownedfixtures reaped；combined六个有序完成标记和enclosing1pass/0ignored；Session capacity32与runtime四项分别1pass/0ignored；C5四诊断、实际加载库前后identity/source/package记录齐全且仍production_approved:false。feature严格Clippy/build/testbuild、owner lifecycle、escrow12、import4和两份parent-death收据均实际通过。
+
+新增ARMED parser实际3pass/0ignored、shared admission实际1pass/0ignored；portal-child `explicit-stop`、`spawn-rollback`、`runtime-before-take`、`runtime-after-take`、`ambiguous-wait` 五个有序标记齐全，actual1pass/0fail/0ignored（0.15s），exacttest/ownedfixture回收及完整精确runner receipt齐全。ambiguous-wait验证隔离保留，不等同ECHILD后清理成功。snapshot本轮实测UID1001：test original0700/link1→copy0500/link1，helper original0700/link2→copy0500/link1；原/副本inode不同、size/hash一致。test SHA256 `f82570119b3f437bc91f3d6d9501e0e2057c5f4fb4a56018f7d33a7d347fc396`，helper `e9d629104d394ab95482fa5e9f000eb3ee7c48e6cd2a93081ea72fa793b17d98`。22份source identity均对精确commit字节独立核验。旧7c96825未记录stat，不能由本轮观察倒推其单个失败谓词；历史失败保留。
+
+精确Debian只读审计通过：0.1.3/amd64、依赖libasound2/libwebkit2gtk-4.1-0/libgtk-3-0、x86_64 ELF/desktop/icons；SHA256 `45c71b43651d56dd3109a3c27cbc5d1d52a32396426d48944c5f393d8a80d03f`，artifact校验与source-head精确一致、source-status空、lockfiles检查成功，21项payload无诊断fixture。未安装或启动。最终证据 `.packaging/validation/c6d975b/{AUDIT.md,run-final.json,gate-audit-summary.json}`，包归档 `.packaging/archives/20261211-stage24c8d2d-linux-c6d975b/`；旧b89c240成功保留，不将旧包当本轮包。
+
+下一切片C8e已本地集成15份源码/config/runner及 `docs/LINUX-NATIVE-INIT.md`，另含Windows relay测试窄修正。主控本地证据：Windows feature严格Clippy、library119pass/6ignored（7.26s）、root/app格式、release契约、actionlint、WSL guards28项拒绝通过；relay no-default/default各2pass、no-default core all-target严格Clippy通过。native-init feature的Linux typecheck、C编译、helper/link依赖隔离、pure1与actualnative2仍全待新精确SHA；上述本地证据与本轮C8d2d结果均不构成C8e Linux原生资格。
+
+Linux系统屏幕发送继续禁用。生产PipeWire/SPA帧、有界IPC、manager/UI、Wayland、D01–D12和长期性能仍未完成。下文旧“当前”段保留为历史，以本段为准。
+
 ## 当前进展（2026-12-11）：7c96825 编译通过；portal-child 启动检查失败
 
 精确 `7c968259ee326f5a4dbb80b63454aa97b54bf483` 的 [CI 48733677867](https://github.com/YGHFv/LanVox/actions/runs/48733677867) 四 job 已结束：Windows、Android 与 Docker 成功，Linux 失败。新增 feature 编译、严格 lint、ARMED 三项与共享准入一项实际通过；vault 十次、C2/C3/C4、联合六案例、Session 容量和四项 runtime、C5、child lifecycle/escrow 12/import 四案例与两份 parent-death 收据均已核验。失败发生在五案例开始前：runner 输出 `Executable owner/mode mismatch`，没有原生案例标记或 portal-child 成功收据。该日志未区分 UID、链接数、权限位或可执行权限，不能断言具体哪一条件失败。Debian 构建 skipped，本 SHA 无新包；证据在 `.packaging/validation/7c96825/`。

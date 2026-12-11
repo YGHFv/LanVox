@@ -115,6 +115,51 @@ pub(crate) fn begin(
     executable: PathBuf,
     fault: TestFault,
 ) -> DiagnosticSession {
+    begin_configured(parent, connect, permit, Launch::Import(executable), fault)
+}
+
+#[cfg(feature = "native-init-fixture")]
+pub(crate) struct NativeLaunch {
+    pub executable: PathBuf,
+    pub control: std::os::fd::OwnedFd,
+    pub home: PathBuf,
+    pub runtime: PathBuf,
+    pub config_home: PathBuf,
+    pub config_file: PathBuf,
+    pub early: bool,
+    pub announce: std::sync::mpsc::SyncSender<u32>,
+    pub stderr: std::fs::File,
+}
+
+enum Launch {
+    Import(PathBuf),
+    #[cfg(feature = "native-init-fixture")]
+    Native(NativeLaunch),
+}
+
+#[cfg(feature = "native-init-fixture")]
+pub(crate) fn begin_native(
+    parent: ParentLease,
+    connect: impl Future<Output = zbus::Result<Connection>> + Send + 'static,
+    permit: SessionPermit,
+    launch: NativeLaunch,
+) -> DiagnosticSession {
+    begin_configured(
+        parent,
+        connect,
+        permit,
+        Launch::Native(launch),
+        TestFault::None,
+    )
+}
+
+fn begin_configured(
+    parent: ParentLease,
+    connect: impl Future<Output = zbus::Result<Connection>> + Send + 'static,
+    permit: SessionPermit,
+    launch: Launch,
+    fault: TestFault,
+) -> DiagnosticSession {
     let authority = parent.authority();
     assert!(
         authority.is_some(),
@@ -148,7 +193,7 @@ pub(crate) fn begin(
     let (work, custody) = SessionCustody::with_admission(
         work.run_child(
             connect,
-            executable,
+            launch,
             admission.clone(),
             child_tx,
             startup_tx,
@@ -171,7 +216,7 @@ impl Owner {
     async fn run_child(
         mut self,
         connect: impl Future<Output = zbus::Result<Connection>>,
-        executable: PathBuf,
+        launch: Launch,
         admission: Arc<SessionPermit>,
         publish_child: watch::Sender<Option<Observation>>,
         publish_startup: watch::Sender<Startup>,
@@ -196,22 +241,48 @@ impl Owner {
                     .await
             }
         };
-        let mut command = Command::new(executable);
-        let mode = if matches!(fault, TestFault::StealExactWait) {
-            "exchange"
-        } else {
-            "hold-received"
+        let (command, deadline, announce_fixture_child) = match launch {
+            Launch::Import(executable) => {
+                let mut command = Command::new(executable);
+                let mode = if matches!(fault, TestFault::StealExactWait) {
+                    "exchange"
+                } else {
+                    "hold-received"
+                };
+                command
+                    .args([mode, &std::process::id().to_string(), "7", "11"])
+                    .env_clear()
+                    .stdin(receiver.fixture_into_stdio())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                (command, Duration::from_secs(6), None)
+            }
+            #[cfg(feature = "native-init-fixture")]
+            Launch::Native(launch) => {
+                let mut command = Command::new(launch.executable);
+                let mode = if launch.early {
+                    "native-missing"
+                } else {
+                    "native-object"
+                };
+                command
+                    .args([mode, &std::process::id().to_string(), "7", "11"])
+                    .env_clear()
+                    .env("HOME", launch.home)
+                    .env("XDG_RUNTIME_DIR", launch.runtime)
+                    .env("XDG_CONFIG_HOME", launch.config_home)
+                    .env("PIPEWIRE_CONFIG_NAME", launch.config_file)
+                    .env("PIPEWIRE_DEBUG", "0")
+                    .stdin(receiver.fixture_into_stdio())
+                    .stdout(Stdio::from(launch.control))
+                    .stderr(Stdio::from(launch.stderr));
+                (command, Duration::from_secs(10), Some(launch.announce))
+            }
         };
-        command
-            .args([mode, &std::process::id().to_string(), "7", "11"])
-            .env_clear()
-            .stdin(receiver.fixture_into_stdio())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
         let plan = Plan {
             command,
-            deadline: Duration::from_secs(6),
-            announce_fixture_child: None,
+            deadline,
+            announce_fixture_child,
             fault,
         };
         let bundle = PortalChildBundle {

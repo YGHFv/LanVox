@@ -40,6 +40,8 @@ mod linux_child_import;
 mod linux_child_lifetime;
 #[cfg(target_os = "linux")]
 mod linux_fd_import;
+#[cfg(all(test, target_os = "linux", feature = "native-init-fixture"))]
+mod linux_native_control;
 #[cfg(target_os = "linux")]
 mod linux_portal_parent;
 #[cfg(target_os = "linux")]

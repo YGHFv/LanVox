@@ -3303,6 +3303,7 @@ name = "lanvox-desktop"
 version = "0.1.3"
 dependencies = [
  "async-trait",
+ "cc",
  "gdkx11",
  "gtk",
  "jni 0.21.1",
@@ -3314,6 +3315,7 @@ dependencies = [
  "lanvox-transport",
  "lanvox-video",
  "libc",
+ "pkg-config",
  "rustix 1.1.6",
  "secret-service",
  "serde",
