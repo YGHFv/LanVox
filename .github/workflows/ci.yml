@@ -104,10 +104,12 @@ jobs:
           python3 -B - <<'PY'
           import ast
           from pathlib import Path
-          for name in ('check-linux-capture-package.py', 'check-linux-capture-installed.py'):
+          for name in ('check-linux-capture-package.py', 'check-linux-capture-installed.py',
+                       'prepare-linux-ci-capture-paths.py'):
               ast.parse((Path('scripts') / name).read_text(encoding='utf-8'))
           PY
           python3 -B scripts/test-measure-linux-process.py
+          python3 -B scripts/test-prepare-linux-ci-capture-paths.py
       - name: Check Linux platform UI and credential fallback
         env:
           PLAYWRIGHT_CHANNEL: chromium
@@ -310,6 +312,12 @@ jobs:
           evidence="$GITHUB_WORKSPACE/.packaging/production-qualification-ci"
           mapfile -d '' selected < "$evidence/selection.list"
           test "${#selected[@]}" -eq 6
+          # Trust ancestors must be real root-owned directories. Only remove
+          # writable bits on this disposable runner; preserve the installed gate.
+          sudo -n env CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            RUNNER_ENVIRONMENT="${{ runner.environment }}" \
+            python3 -B scripts/prepare-linux-ci-capture-paths.py \
+            > "$evidence/ancestor-preparation.json"
           sudo dpkg -i "${selected[0]}"
           python3 -B scripts/check-linux-capture-installed.py "${selected[1]}"
           sudo install -d -o root -g root -m 0755 /usr/lib/lanvox-qualification
