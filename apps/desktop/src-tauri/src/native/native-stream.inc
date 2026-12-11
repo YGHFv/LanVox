@@ -166,6 +166,24 @@ static void input_process(void *data)
     } else if (valid) {
         ++o->full_drops;
     } else if (!o->stopping) {
+        if (!o->stream_error) {
+            int saved_errno = errno;
+            (void)fprintf(stderr, "lanvox-input-buffer-reject format=%u error=%d stopping=%u quiesced=%u full=%u "
+                "buffer=%u datas=%u array=%u data=%u mapped=%u chunk=%u type=%u flags=%u maxsize=%u "
+                "chunk_flags=%u stride=%d offset=%u size=%u\n",
+                (unsigned)o->format_ok, o->stream_error, (unsigned)o->stopping,
+                (unsigned)o->quiesced, (unsigned)o->slot_full,
+                (unsigned)(buffer != NULL), buffer ? (unsigned)buffer->n_datas : 0u,
+                (unsigned)(buffer && buffer->datas), (unsigned)(d != NULL),
+                (unsigned)(d && d->data), (unsigned)(d && d->chunk),
+                d ? (unsigned)d->type : 0u, d ? (unsigned)d->flags : 0u,
+                d ? (unsigned)d->maxsize : 0u,
+                d && d->chunk ? (unsigned)d->chunk->flags : 0u,
+                d && d->chunk ? (int)d->chunk->stride : 0,
+                d && d->chunk ? (unsigned)d->chunk->offset : 0u,
+                d && d->chunk ? (unsigned)d->chunk->size : 0u);
+            errno = saved_errno;
+        }
         stream_fail(o, EPROTO);
     }
     /* The sole epilogue after successful dequeue: exactly one queue attempt,

@@ -1979,6 +1979,25 @@ fn queue_with_fence(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn video_fence_real_quic_stop_queued_packets_and_rebuild_preserve_policy() {
+    // Real QUIC video admission is best-effort: a current connection can
+    // return zero while its registry/queue is briefly unavailable. Await actual
+    // whole-frame admission, keeping every fence and decoded-frame assertion.
+    async fn queue_video(voice: &VoiceSession, packets: &[VideoPacket]) {
+        assert!(!packets.is_empty());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let admitted = voice.send_video_packets(packets);
+                if admitted == packets.len() {
+                    break;
+                }
+                assert_eq!(admitted, 0, "one peer admits the complete frame atomically");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("actual whole-frame QUIC queue admission");
+    }
+
     tokio::time::timeout(Duration::from_secs(15), async {
         let aid = QuicIdentity::generate().unwrap();
         let bid = QuicIdentity::generate().unwrap();
@@ -2014,7 +2033,11 @@ async fn video_fence_real_quic_stop_queued_packets_and_rebuild_preserve_policy()
                 }),
             )
             .unwrap();
-        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+        {
+            let _registry_guard = a.connections.lock().unwrap();
+            assert_eq!(a.send_video_packets(&old_packets), 0);
+        }
+        queue_video(&a, &old_packets).await;
         wait_preview(&b, "a", &first).await;
         let old_fence = registry
             .lock()
@@ -2032,7 +2055,7 @@ async fn video_fence_real_quic_stop_queued_packets_and_rebuild_preserve_policy()
         // Recreate packets already queued before stop, with the old stream token
         // and a still-current connection. Connection fencing alone cannot help.
         queue_with_fence(&b, "a", &old_packets, &old_fence, &connection);
-        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+        queue_video(&a, &old_packets).await;
         assert!(registry
             .lock()
             .unwrap()
@@ -2081,7 +2104,7 @@ async fn video_fence_real_quic_stop_queued_packets_and_rebuild_preserve_policy()
             .unwrap()
             .capture_receive_fence("a", &old_packets[0])
             .is_none());
-        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
+        queue_video(&a, &old_packets).await;
 
         let next = capturer.capture_frame().unwrap();
         let next_encoded = encoder.encode(&next, true).unwrap();
@@ -2099,8 +2122,8 @@ async fn video_fence_real_quic_stop_queued_packets_and_rebuild_preserve_policy()
             )
             .unwrap();
         // Even after a new declaration, delayed old datagrams are below its floor.
-        assert_eq!(a.send_video_packets(&old_packets), old_packets.len());
-        assert_eq!(a.send_video_packets(&new_packets), new_packets.len());
+        queue_video(&a, &old_packets).await;
+        queue_video(&a, &new_packets).await;
         wait_preview(&replacement, "a", &next).await;
         assert_eq!(replacement.list_remote_video_peers()[0].frames_decoded, 1);
         b.stop().await;

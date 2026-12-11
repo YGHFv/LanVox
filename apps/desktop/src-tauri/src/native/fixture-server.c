@@ -431,6 +431,18 @@ static void source_process(void *data)
         d->chunk->flags = 0;
         ++s->filled;
     } else {
+        if (!s->error && !s->stopping && !s->teardown) {
+            int saved_errno = errno;
+            (void)fprintf(stderr, "lanvox-source-buffer-reject format=%u error=%d stopping=%u teardown=%u "
+                "buffer=%u datas=%u array=%u data=%u mapped=%u chunk=%u type=%u flags=%u maxsize=%u filled=%llu\n",
+                (unsigned)s->format_ok, s->error, (unsigned)s->stopping, (unsigned)s->teardown,
+                (unsigned)(buffer != NULL), buffer ? (unsigned)buffer->n_datas : 0u,
+                (unsigned)(buffer && buffer->datas), (unsigned)(d != NULL),
+                (unsigned)(d && d->data), (unsigned)(d && d->chunk),
+                d ? (unsigned)d->type : 0u, d ? (unsigned)d->flags : 0u,
+                d ? (unsigned)d->maxsize : 0u, (unsigned long long)s->filled);
+            errno = saved_errno;
+        }
         if (d && d->chunk) { d->chunk->size = 0; d->chunk->flags = SPA_CHUNK_FLAG_CORRUPTED; }
         if (!s->stopping && !s->teardown) fail(s, EPROTO);
     }
