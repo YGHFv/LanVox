@@ -16,7 +16,7 @@ retained owner 顺序执行：关闭联合授权，释放 owned remote FD 并 aw
 
 调用者可先取得可克隆的 SessionCompletion，再消费 stop_and_wait。公开 stop 等待被取消或丢弃时，原 owner 和 worker join 仍由 RetainedTask 持有；通过保留回执重新等待。丢弃公开 session 同步请求取消。runtime/进程终止不保证进程内清理；既有 Shared/Control poisoning 与 Drop panic 仍可能进程致命，本切片不声称任意 panic 恢复。
 
-## C8d2c 运行时销毁时的实际资源保留（6d0dddd 已验证）
+## C8d2c 运行时销毁时的实际资源保留（待新 SHA 验证）
 
 私有 `SessionCustody` 在 spawn 前直接包住实际 `Owner::run(connect)`，持有安全的 `Pin<Box<F>>` 和真实全局 32 个 Session 许可。Pending future 被销毁时，先撤销独立 authority，再将实际 future 与许可一起保留至进程退出，最后向外部观察者发布 `Abandoned`。正常 Ready 则销毁已完成工作、释放许可并发布 `Completed`，原清理输出不变。观察者不占容量；累计 32 次异常保留后拒绝新会话。此上限独立于原 parent 的 32 槽，不能相加，也不代表字节数有界。
 
@@ -26,7 +26,7 @@ Session 直接 await 现有 consuming portal joined 方法，确保原 wrapper �
 
 新增 `--session-custody` 门槛使用两个独立进程：容量矩阵先验证正常完成释放许可，再验证真实 32 次未 poll/Pending 保留与 Busy；实际 GTK/Session 矩阵分别销毁 unpolled、acquisition、remote-ready、held-close 四种状态的 runtime。后者检查原 authority、Abandoned、外层失败回执、原 parent registry、connector Drop 计数及真实 FD 状态，测试最后的显式 GTK 清理不算产品清理成功。容量测试不证明 32 个真实 GTK Session，也未动态覆盖 public Tauri 构造入口的 Busy-before-dispatch；该入口顺序目前由源码审查支撑。
 
-精确 `6d0dddd` 的 CI 已完成 Linux 类型检查、严格 lint、容量矩阵和四案例原生门槛：容量测试输出 `session-custody-capacity-complete:32`；原生矩阵按 `unpolled`、`acquisition`、`remote-ready`、`held-close` 顺序完成，测试进程和私有总线/Xvfb 均已回收。完整证据保存在 `.packaging/validation/6d0dddd/`，但该诊断仍不等于产品批准。本切片没有 child 资源交接、PipeWire/native client、帧 IPC、manager/UI 或系统发送接入。
+精确 `6d0dddd` 仅验证了之前提交的 C8d2b 生命周期、escrow 和 FD import 诊断；本节 C8d2c 源码不在该 SHA 内，不能将其 CI 结果当作本节门槛。当前 C8d2c 已本地提交为 `3a7feff`，普通 HTTPS 推送遇到连接超时，尚未触发新 SHA CI。新 SHA 必须执行 Linux 默认/严格 lint、容量门槛和四案例原生 runtime teardown，核对容量32标记、四个有序案例及进程回收，再更新验证状态。诊断通过也不等于产品批准。本切片没有 child 资源交接、PipeWire/native client、帧 IPC、manager/UI 或系统发送接入。
 
 ## 联合验证设计
 
