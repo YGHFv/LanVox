@@ -4,11 +4,11 @@
 
 ## 当前交付判断
 
-## 当前状态（2026-12-11）：C8d2b 已普通推送；C8d2c Session 保留机制待验证
+## 当前状态（2026-12-11）：C8d2c 原生门槛通过；独立 Tauri 测试失败，无新包
 
-`6d0dddd8544de01c5e35997b2b3dbf2840d46850` 的精确 [CI 48712663555](https://github.com/YGHFv/LanVox/actions/runs/48712663555) 四 job 全部成功。已独立核验 vault 十次、C2/C3/C4/C5、联合六案例、真实生命周期/导入与资源托管 12 案例，15 个源码哈希和实际收据一致。新 Debian 包只读检查通过，SHA256 `a9b65274909f7543b27b1cc2e70f2770fc16a0877108737faad2005ff706b47b`；未安装运行。本地证据已归档，C8d2c 仍须下一精确 SHA 验证。
+`6d0dddd8544de01c5e35997b2b3dbf2840d46850` 的精确 [CI 48712663555](https://github.com/YGHFv/LanVox/actions/runs/48712663555) 四 job 全部成功；vault 十次、C2/C3/C4/C5、联合六案例、C8d1 真实生命周期/导入与 C8d2b 资源托管 12 案例及 Debian 只读审计均已闭合。该 SHA 的 Debian SHA256 为 `a9b65274909f7543b27b1cc2e70f2770fc16a0877108737faad2005ff706b47b`；未安装运行。此历史包和 CI 不覆盖后续 C8d2c。
 
-当前集成 [C8d2c 实际 Session 运行时资源保留](LINUX-PORTAL-SESSION.md)：在父窗口派发前预留真实独立 32 槽，直接保护实际 Owner future，Pending 销毁先撤权再保留原 future/许可；正常返回释放容量，真实 join 与清理结果仍独立。Session 直接等待原 portal joined 方法，避免真实资源被另一个 runtime task 单独销毁。新增独立容量进程及实际 GTK/Session 四状态 runtime 销毁门槛；Linux 编译、严格 lint 和原生执行待下一精确 SHA CI。容量测试不代表 32 个真实 GTK Sessions，public Tauri Busy-before-dispatch 动态覆盖仍缺失。
+当前集成 [C8d2c 实际 Session 运行时资源保留](LINUX-PORTAL-SESSION.md)。精确 SHA `b7c7dfc94df7327c5370806ce6acfa9679b0cd5a` 的 [CI 48718594581](https://github.com/YGHFv/LanVox/actions/runs/48718594581) 中，Linux 编译、严格 Tauri lint、容量门槛 `session-custody-capacity-complete:32` 及 `unpolled`、`acquisition`、`remote-ready`、`held-close` 四个实际 GTK/Session runtime 销毁案例成功，owned runner 确认回收。Tauri 测试为 174 passed / 1 failed / 8 ignored；唯一失败是独立 Android 投影策略测试对非阻塞提交结果的脆弱断言，与 C8d2c Session 门槛无关。Vault 因前置测试失败而 skipped，Debian 构建 skipped，本 SHA 无新包。测试断言现已按 `Ok(false)` 的合法调度结果使用新的一次性票据有界重试；Windows 本机定向十次、Tauri 全量 119 passed / 6 ignored、严格 Clippy、格式与 diff 通过，新 Linux SHA 仍待验证。证据位于 `.packaging/validation/b7c7dfc/`。容量测试不代表 32 个真实 GTK Sessions，public Tauri Busy-before-dispatch 动态覆盖仍缺失。
 
 后续仍须将实际 portal 资源交给 child、在真实 wait 后保护异步 cleanup，再完成 native 初始化、SPA raw buffer、有界帧 IPC、manager/UI。Linux 系统屏幕发送继续禁用；Wayland、D01–D12 和长期性能目标未完成。当前切片未提供这些产品能力，也未获 C5/C8d 生产批准。
 

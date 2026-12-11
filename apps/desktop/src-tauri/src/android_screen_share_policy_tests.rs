@@ -261,9 +261,31 @@ async fn exact_nonce_wrong_generation_consumes_original_and_wrong_nonce_preserve
     // Manager returns failure to the JNI boundary; boundary revocation itself
     // is tested separately by android_projection_jni_tests, not faked here.
     assert!(f.manager.submit(&id, ticket, layout, &[0; 8], 1_000_000).is_err());
-    let valid_nonce = f.manager.reserve(&id, 1).unwrap().unwrap();
-    let valid = f.manager.consume(&id, 1, valid_nonce).unwrap().unwrap();
-    assert!(f.manager.submit(&id, valid, layout, &vec![127; 160 * 90 * 4], 2_000_000).unwrap());
+    // The production ingress deliberately uses a non-blocking state lock from
+    // the JNI callback. A submission may report a dropped frame; production
+    // then closes that Image, and a later callback supplies a new Image and a
+    // fresh single-use ticket. Model those later frames with the same synthetic
+    // pixels here, keeping the policy assertion independent from scheduling
+    // while retaining a bounded wait for an actually accepted frame.
+    let accepted = tokio::time::timeout(Duration::from_secs(3), async {
+        for attempt in 0..128_u64 {
+            let Some(valid_nonce) = f.manager.reserve(&id, 1).unwrap() else {
+                tokio::task::yield_now().await;
+                continue;
+            };
+            let valid = f.manager.consume(&id, 1, valid_nonce).unwrap().unwrap();
+            let timestamp = 2_000_000 + attempt * 100_000_000;
+            match f.manager.submit(&id, valid, layout, &vec![127; 160 * 90 * 4], timestamp) {
+                Ok(true) => return true,
+                Ok(false) => tokio::task::yield_now().await,
+                Err(error) => panic!("valid Android frame rejected: {error:?}"),
+            }
+        }
+        false
+    })
+    .await
+    .expect("valid Android frame submission timed out");
+    assert!(accepted, "valid Android frame was never accepted");
     f.finish(&id).await;
 }
 

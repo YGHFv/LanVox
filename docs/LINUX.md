@@ -1,6 +1,12 @@
 # Linux 桌面构建与原生集成
 
-## 当前状态（2026-12-11）：C8d1 收据字段修复待新 SHA 验证
+## 当前状态（2026-12-11）：b7c7dfc 的 C8d2c 门槛通过；Tauri 存量测试失败
+
+精确 `b7c7dfc94df7327c5370806ce6acfa9679b0cd5a` 的 [CI 48718594581](https://github.com/YGHFv/LanVox/actions/runs/48718594581) 四 job 已结束：Windows、Android 与 Docker 成功；Linux Tauri 测试 **174 passed / 1 failed / 8 ignored**。唯一失败为 `android_screen_share::native::policy_tests::exact_nonce_wrong_generation_consumes_original_and_wrong_nonce_preserves_it`，它把非阻塞提交必须立即成功写成硬断言。Linux 严格 Tauri lint、C8d2c 32 槽容量及四状态 GTK/Session runtime 销毁、C8d1 lifecycle/import、portal/GTK 联合与 C2/C3/C4/C5 诊断均实际成功；vault 因 Tauri 测试前置失败而 skipped，Debian 构建/上传 skipped，本 SHA 没有新包。
+
+测试现在对 `Ok(false)` 使用新的一次性票据做有界重试，且注释明确每次尝试模拟后续新 Image，不重用已消费的 ticket。Windows 本机该测试十次通过，Tauri 全量 **119 passed / 6 ignored**、严格 Clippy、格式与 diff 检查通过。Linux 新 SHA 验证仍待取得。精确 CI 日志和收据在 `.packaging/validation/b7c7dfc/`。Linux 系统屏幕发送继续禁用；Wayland、PipeWire 生产采集、D01–D12 真机验收与长期性能目标仍未完成。
+
+## 历史状态（2026-12-11）：f3736b8 C8d1 收据字段修复待新 SHA 验证
 
 精确 `f3736b8d1c2a7ddf55dc269170c422ff8a95a8f4` 的 [CI 48660174056](https://github.com/YGHFv/LanVox/actions/runs/48660174056) 四 job 已结束：Docker、Android、Windows 成功；Linux 仅在 opt-in C8d1 runner 的 parent-death 收据检查失败。此前 Linux job 的根/legacy/Tauri 测试、严格 lint、十次独立 vault、C2/C3/C4、联合 GTK/portal 与 C5 门槛均成功；C8d1 clippy/build/test-build 及实际生命周期矩阵（1 passed）也成功。helper 收据显示 stage complete、两个进程均已实际 wait/reap，且无清理错误；它实际观察 EOF 后未将 `socket_eof` 写入 JSON，上层收据断言因此失败。Debian 构建/上传 skipped，无本 SHA 新包。
 
