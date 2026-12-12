@@ -1,5 +1,5 @@
-// Included in the original request tests. This is a NEW ignored qualification;
-// no runner invokes it automatically. No synthetic parent/cleanup port is used.
+// Included in the original request tests; --manager-cancel selects this exact
+// ignored qualification. No synthetic parent/cleanup port is used.
 mod original_manager_qualification {
     use super::*;
     use lanvox_net::{
@@ -129,8 +129,10 @@ fn private_x11_original_manager_pending_picker_cancel() {
             let fake = FakePortal::start_with_parent(
                 &address,
                 Behavior {
-                    hold: Some("CreateSession"),
-                    deny: Some(("CreateSession", 1)),
+                    // The ScreenCast picker is presented by Start, after a
+                    // successful CreateSession and SelectSources response.
+                    hold: Some("Start"),
+                    deny: Some(("Start", 1)),
                     ..Default::default()
                 },
                 format!("x11:{xid:x}"),
@@ -152,10 +154,38 @@ fn private_x11_original_manager_pending_picker_cancel() {
             );
             let operation = first.operation_id.as_ref().unwrap();
             let entered = Instant::now() + Duration::from_secs(5);
-            while fake.observed.calls.load(Ordering::SeqCst) == 0 {
-                assert!(Instant::now() < entered, "original CreateSession dispatch");
+            while fake.observed.held_call.lock().unwrap().is_none() {
+                assert!(Instant::now() < entered, "original ScreenCast picker dispatch");
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            let held_call = fake.observed.held_call.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                held_call.header().member().unwrap().as_str(),
+                "Start",
+                "picker is pending only after original ScreenCast Start dispatch"
+            );
+            assert_eq!(
+                fake.observed.calls.load(Ordering::SeqCst),
+                3,
+                "CreateSession and SelectSources succeeded before the held picker request"
+            );
+            let waiting_format = Instant::now() + Duration::from_secs(3);
+            let pending = loop {
+                let status = manager.qualification_snapshot();
+                if status.phase == "waiting_format" {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < waiting_format,
+                    "held picker remains attached to the original manager before format"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            assert_eq!(pending.instance_id, first.instance_id);
+            assert_eq!(pending.operation_id.as_deref(), Some(operation.as_str()));
+            assert_eq!(pending.cleanup, "pending");
+            assert_eq!(pending.publication, "none");
+            assert!(!pending.can_start);
             let stopped = manager.stop(&first.instance_id, operation).unwrap();
             assert_eq!(stopped.phase, "stopping");
             assert_eq!(stopped.cleanup, "pending");
@@ -204,4 +234,5 @@ fn private_x11_original_manager_pending_picker_cancel() {
     }
     worker.join().unwrap();
     drop(app);
+    println!("\nmanager-cancel-case-complete:pending-picker-cancel");
 }

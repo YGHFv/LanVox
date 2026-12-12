@@ -355,6 +355,9 @@ jobs:
             2>&1 | tee .packaging/linux-logs/native-capture-process-id-compiler.log
           timeout 20s "$evidence/native-capture-process-id-test" \
             2>&1 | tee .packaging/linux-logs/native-capture-process-id.log
+          bash scripts/test-linux-portal-request.sh --manager-cancel \
+            "$evidence/installed-manifest.json" pending-picker-cancel "$evidence/manager-cancel" \
+            2>&1 | tee .packaging/linux-logs/manager-cancel.log
           for case in static12s bgrx256x128 rgbx256x128; do
             bash scripts/test-linux-portal-request.sh --production-live \
               "$evidence/installed-manifest.json" "$case" "$evidence/$case" \

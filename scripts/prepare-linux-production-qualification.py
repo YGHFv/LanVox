@@ -64,12 +64,8 @@ def installed(path, expected):
             'installed regular single-link exact0755')
     require(sha(path) == expected, 'installed executable bytes differ')
 
-def main():
-    parser = argparse.ArgumentParser()
-    for field in ('repo', 'qualified', 'source-identity', 'test-build-json', 'source-build-json', 'output'):
-        parser.add_argument('--' + field, type=Path, required=True)
-    parser.add_argument("--noarm-build-json", type=Path)
-    args = parser.parse_args()
+def installed_report(args):
+    """Same actual package/artifact/full-index verifier for bind and replay."""
     require(sys.platform == 'linux' and os.geteuid() != 0, 'actual nonroot Linux post-install verification required')
     root = args.repo.resolve(strict=True)
     require(Path(subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=root, text=True).strip()).resolve() == root,
@@ -145,6 +141,57 @@ def main():
     if noarm is not None:
         report.update(noarm_binary=str(fixed / 'lanvox-production-noarm-qualification'),
                       noarm_sha256=sha(noarm), noarm_build_json_sha256=sha(args.noarm_build_json))
+    return report
+
+
+def verify_installed_manifest(repo, manifest_path):
+    """Replay original install binder for one fixed manager-test invocation."""
+    root = Path(repo).resolve(strict=True)
+    path = Path(manifest_path)
+    evidence = root / '.packaging/production-qualification-ci'
+    require(path == evidence / 'installed-manifest.json'
+            and path.resolve(strict=True) == path and path.is_file(),
+            'fixed canonical installed manifest required')
+    require(not subprocess.check_output(['git', 'diff', 'HEAD', '--name-only'], cwd=root)
+            and not subprocess.check_output(['git', 'ls-files', '--others', '--exclude-standard'], cwd=root),
+            'clean original source checkout required')
+    info = json.loads(path.read_text(encoding='utf-8'))
+    reports = list((root / '.packaging/linux-capture-package').glob('gate-*/QUALIFIED.json'))
+    require(len(reports) == 1, 'one original audited capture payload required')
+    qualified = reports[0]
+    inputs = [qualified, qualified.parent / 'source-identity.json',
+              evidence / 'test-build.log', evidence / 'source-build.jsonl',
+              evidence / 'noarm-build.jsonl']
+    for source in inputs:
+        require(source.resolve(strict=True) == source and source.is_file(),
+                'canonical original binder input required')
+    for source, key in zip(inputs, ['qualified_json_sha256', 'source_identity_sha256',
+                                   'test_build_json_sha256', 'source_build_json_sha256',
+                                   'noarm_build_json_sha256']):
+        require(sha(source) == info[key], 'original binder input bytes changed')
+    args = argparse.Namespace(repo=root, qualified=qualified, source_identity=inputs[1],
+                              test_build_json=inputs[2], source_build_json=inputs[3],
+                              noarm_build_json=inputs[4])
+    replay = installed_report(args)
+    require(info == replay, 'installed manifest differs from original verifier replay')
+    required = ['apps/desktop/src-tauri/src/linux_screen_share_original_test.rs',
+                'apps/desktop/src-tauri/src/linux_screen_share_manager.rs',
+                'apps/desktop/src-tauri/src/linux_screen_share_policy.rs',
+                'apps/desktop/src-tauri/src/linux_screen_share_media.rs',
+                'scripts/test-linux-portal-request.sh',
+                'scripts/prepare-linux-production-qualification.py']
+    require(all(name in replay['source_hashes'] for name in required),
+            'original manager cancellation closure required')
+    return replay
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    for field in ('repo', 'qualified', 'source-identity', 'test-build-json', 'source-build-json', 'output'):
+        parser.add_argument('--' + field, type=Path, required=True)
+    parser.add_argument("--noarm-build-json", type=Path)
+    args = parser.parse_args()
+    report = installed_report(args)
     with args.output.open('x', encoding='utf-8') as stream:
         json.dump(report, stream, indent=2); stream.write('\n')
 

@@ -24,36 +24,46 @@ import time
 from xml.sax.saxutils import escape
 
 options = sys.argv[2:]
+manager_cancel = bool(options and options[0] == "--manager-cancel")
 production_noarm = bool(options and options[0] == "--native-no-arm")
 production_inflight = bool(options and options[0] == "--production-inflight")
 production_fault = bool(options and options[0] == "--production-fault")
 production_live = production_noarm or production_inflight or production_fault or bool(options and options[0] == "--production-live")
+installed_mode = production_live or manager_cancel
 production_manifest = None
-if production_live:
+if installed_mode:
     if len(options) != 4:
-        raise SystemExit("Use --native-no-arm | --production-live | --production-fault | --production-inflight INSTALLED_MANIFEST CASE NEW_EVIDENCE_DIR")
-    production_manifest = Path(options[1]).resolve(strict=True)
+        raise SystemExit("Use --manager-cancel | --native-no-arm | --production-live | --production-fault | --production-inflight INSTALLED_MANIFEST CASE NEW_EVIDENCE_DIR")
+    supplied_manifest = Path(options[1])
+    production_manifest = supplied_manifest.resolve(strict=True)
+    if manager_cancel:
+        if os.geteuid() == 0 or os.environ.get("CI") != "true":
+            raise SystemExit("Explicit nonroot disposable CI required")
+        if supplied_manifest != production_manifest:
+            raise SystemExit("Canonical absolute installed manifest required")
     production_case = options[2]
-    if production_case not in (("native-no-arm3s",) if production_noarm else ("inflight-revoke", "stop-slot-contention") if production_inflight else ("control-disconnect",) if production_fault else ("static12s", "bgrx256x128", "rgbx256x128")):
+    if production_case not in (("pending-picker-cancel",) if manager_cancel else ("native-no-arm3s",) if production_noarm else ("inflight-revoke", "stop-slot-contention") if production_inflight else ("control-disconnect",) if production_fault else ("static12s", "bgrx256x128", "rgbx256x128")):
         raise SystemExit("One exact finite production case required")
     production_output = Path(options[3])
     if not production_output.is_absolute() or production_output.exists():
         raise SystemExit("Exact new absolute evidence directory required")
     production_output.parent.resolve(strict=True)
+    if manager_cancel and production_output.resolve(strict=False) != production_output:
+        raise SystemExit("Canonical absolute new evidence directory required")
     production_output.mkdir(mode=0o700)
     installed = json.loads(production_manifest.read_text(encoding="utf-8"))
 portal_child = bool(options and options[0] == "--portal-child")
 native_init = bool(options and options[0] == "--native-init")
 raw_stream = bool(options and options[0] == "--raw-stream")
 owned_frames = bool(options and options[0] == "--owned-frames")
-compiled_child = production_live or portal_child or native_init or raw_stream or owned_frames
+compiled_child = installed_mode or portal_child or native_init or raw_stream or owned_frames
 child_inputs = None
-if production_live:
+if installed_mode:
     child_inputs = [installed["test_binary"], installed["test_sha256"],
                     "/usr/lib/lanvox-qualification/lanvox-linux-capture-helper", installed["helper_sha256"]]
     if production_noarm:
         child_inputs[2:] = [installed["noarm_binary"], installed["noarm_sha256"]]
-    options = ["--production-live"]
+    options = ["--manager-cancel"] if manager_cancel else ["--production-live"]
 elif compiled_child and "--self-test" not in options:
     if len(options) != 5:
         raise SystemExit("Use --portal-child | --native-init | --raw-stream | --owned-frames TEST_EXE TEST_SHA256 HELPER_EXE HELPER_SHA256")
@@ -64,7 +74,7 @@ parent_portal = "--parent-portal" in options
 session_custody = "--session-custody" in options
 with_x11 = parent_x11 or parent_portal or session_custody or compiled_child
 remote_fd = "--remote-fd" in options
-if options not in (["--production-live"], [], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"],
+if options not in (["--manager-cancel"], ["--production-live"], [], ["--self-test"], ["--parent-x11"], ["--parent-x11", "--self-test"],
                    ["--remote-fd"], ["--remote-fd", "--self-test"],
                    ["--parent-portal"], ["--parent-portal", "--self-test"],
                    ["--session-custody"], ["--session-custody", "--self-test"],
@@ -77,7 +87,8 @@ kind = "parent" if with_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
 # Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
-TEST = ("linux_portal_request::tests::private_x11_parent_portal_native_noarm" if production_noarm else
+TEST = ("linux_portal_request::tests::private_x11_original_manager_pending_picker_cancel" if manager_cancel else
+        "linux_portal_request::tests::private_x11_parent_portal_native_noarm" if production_noarm else
         "linux_portal_request::tests::private_x11_parent_portal_production_stop_contention" if production_inflight and production_case == "stop-slot-contention" else
         "linux_portal_request::tests::private_x11_parent_portal_production_inflight_revoke" if production_inflight else
         "linux_portal_request::tests::private_x11_parent_portal_production_control_disconnect" if production_fault else
@@ -106,7 +117,7 @@ def require(ok, message):
 
 def checked_child_executables():
     require(child_inputs is not None, "Missing compiled child fixture identity")
-    if production_live:
+    if installed_mode:
         def checked_installed(path, digest):
             path = Path(path)
             require(path.parent == Path("/usr/lib/lanvox-qualification") and
@@ -154,6 +165,14 @@ def checked_child_executables():
     require(paths[0] != paths[1] and paths[1].name == "lanvox-fd-import-fixture",
             "Unexpected helper identity")
     return paths
+
+
+def checked_manager_manifest():
+    import runpy
+    binder = runpy.run_path(str(repo / "scripts/prepare-linux-production-qualification.py"))
+    info = binder["verify_installed_manifest"](repo, production_manifest)
+    require(info == installed, "Installed manager provenance changed")
+    return info
 
 
 def owned_directory(path):
@@ -432,7 +451,7 @@ def cleanup_child(child, identity):
 
 
 def run():
-    for tool in ("dbus-daemon", "dbus-send") + (() if compiled_child else ("cargo",)) + (("Xvfb",) if with_x11 else ()) + (("git", "readelf", "dpkg-query") if production_live or native_init or raw_stream or owned_frames else ()):
+    for tool in ("dbus-daemon", "dbus-send") + (() if compiled_child else ("cargo",)) + (("Xvfb",) if with_x11 else ()) + (("git", "readelf", "dpkg-query") if installed_mode or native_init or raw_stream or owned_frames else ()):
         require(shutil.which(tool), f"Missing preinstalled tool: {tool}")
     # Become subreaper before starting any owned process; nothing is installed.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -442,10 +461,17 @@ def run():
     available = re.search(r"^MemAvailable:\s+(\d+) kB$", mem, re.MULTILINE)
     require(available and int(available[1]) >= 4194304, "Need 4 GiB available RAM")
     require(shutil.disk_usage(repo).free >= 20 * 1024**3, "Need 20 GiB free disk")
+    if manager_cancel:
+        checked_manager_manifest()
     compiled = checked_child_executables() if compiled_child else None
     native_inputs = checked_stream_inputs() if raw_stream or owned_frames else checked_native_inputs() if native_init else None
     fixture = make_fixture()
     env = fixture_env(fixture)
+    if manager_cancel:
+        # No provider/coordinator bridge or caller-selected P1 case in this mode.
+        for key in list(env):
+            if key.startswith(("LANVOX_P1_", "LANVOX_STREAM_", "LANVOX_NATIVE_")):
+                del env[key]
     if production_live:
         require(os.environ.get("CI") == "true", "Explicit disposable CI required")
         env["LANVOX_P1_CASE"] = production_case
@@ -536,10 +562,12 @@ def run():
                            "--test-threads=1", "--nocapture"]
                 if compiled_child:
                     checked_child_executables()
+                    if manager_cancel:
+                        checked_manager_manifest()
                     command = [str(compiled[0]), test_name, "--ignored", "--exact",
                                "--test-threads=1", "--nocapture"]
                 print(f"Running one opt-in test on verified private bus PID {bus.pid}: {test_name}", flush=True)
-                log_path = production_output / log_name if production_live else fixture / log_name
+                log_path = production_output / log_name if installed_mode else fixture / log_name
                 with log_path.open("wb") as log:
                     if production_live or raw_stream or owned_frames:
                         def load_module(name, relative):
@@ -584,7 +612,8 @@ def run():
                         require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
                                                output, re.MULTILINE)) == 1,
                                 "Exact portal child matrix summary missing")
-                        marker = (rb"production-noarm-case-complete:" if production_noarm else
+                        marker = (rb"manager-cancel-case-complete:" if manager_cancel else
+                                  rb"production-noarm-case-complete:" if production_noarm else
                                   rb"production-inflight-case-complete:" if production_inflight else
                                   rb"production-fault-case-complete:" if production_fault else
                                   rb"production-positive-case-complete:" if production_live else
@@ -593,7 +622,7 @@ def run():
                                   rb"native-init-case-complete:" if native_init else rb"portal-child-case-complete:")
                         cases = re.findall(rb"^" + marker + rb"([^\r\n]*)$",
                                            output, re.MULTILINE)
-                        expected_cases = ([production_case.encode("ascii")] if production_live else
+                        expected_cases = ([production_case.encode("ascii")] if installed_mode else
                                           [b"owned-two-frames"] if owned_frames else
                                           [b"linked-two-patterns"] if raw_stream else
                                           [b"missing-protocol", b"object-disconnect"] if native_init else
@@ -692,7 +721,18 @@ def run():
             print(f"Fixture retained for unconfirmed cleanup: {fixture}", file=sys.stderr)
     require(result == 0, "Private portal lifecycle gate did not pass with confirmed cleanup")
     print(f"Isolated Linux {kind} lifecycle gate passed; owned processes reaped.")
-    if compiled_child:
+    if manager_cancel:
+        checked_manager_manifest()
+        receipt = {"schema": 1, "test": TEST, "test_sha256": child_inputs[1],
+                   "helper_sha256": child_inputs[3], "cases": [production_case],
+                   "installed_manifest_sha256": hashlib.sha256(production_manifest.read_bytes()).hexdigest(),
+                   "git_head": installed["git_head"], "owned_processes_reaped": True,
+                   "production_approved": False,
+                   "scope": "original manager dispatched picker cancellation; no provider/helper wait or media join claim"}
+        with (production_output / "runner-receipt.json").open("x", encoding="utf-8") as stream:
+            json.dump(receipt, stream, sort_keys=True); stream.write("\n")
+        print("manager-cancel-runner-receipt:" + json.dumps(receipt, sort_keys=True), flush=True)
+    elif compiled_child:
         print(("production-noarm-runner-receipt:" if production_noarm else
                "production-inflight-runner-receipt:" if production_inflight else
                "production-fault-runner-receipt:" if production_fault else
