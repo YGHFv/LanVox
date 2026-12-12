@@ -240,6 +240,5 @@ fn private_x11_original_manager_pending_picker_cancel() {
         std::panic::resume_unwind(error);
     }
     assert_eq!(status, 0);
-    drop(app);
     println!("\nmanager-cancel-case-complete:pending-picker-cancel");
 }
