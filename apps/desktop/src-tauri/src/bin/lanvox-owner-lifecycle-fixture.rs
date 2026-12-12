@@ -1,9 +1,5 @@
 //! Native-free test child only. No SCM_RIGHTS, C8a import or PipeWire claim.
 #[cfg(target_os = "linux")]
-#[path = "../linux_child_lifetime.rs"]
-mod linux_child_lifetime;
-
-#[cfg(target_os = "linux")]
 fn execute() -> std::io::Result<()> {
     use std::io::Write;
     use std::os::fd::FromRawFd;
@@ -44,7 +40,6 @@ fn execute() -> std::io::Result<()> {
     // no stdin handle or descriptor aliases are created by this executable.
     let mut channel = unsafe { UnixStream::from_raw_fd(0) };
     if arguments[1] == "supervise" {
-        use linux_child_lifetime::{Owner, Plan};
         use std::os::fd::OwnedFd;
         use std::process::{Command, Stdio};
         let mut command = Command::new(std::env::current_exe()?);
@@ -54,24 +49,13 @@ fn execute() -> std::io::Result<()> {
             .stdin(Stdio::from(OwnedFd::from(channel)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let (announce, receive) = std::sync::mpsc::sync_channel(1);
         let (authority, _binding) = lanvox_video::CaptureAuthority::pair();
-        let owner = Owner::start(
-            Plan {
-                command,
-                deadline: Duration::from_secs(7),
-                announce_fixture_child: Some(announce),
-                #[cfg(test)]
-                fault: linux_child_lifetime::TestFault::None,
-            },
+        let owner = lanvox_desktop_lib::start_fixture_owner(
+            command,
             authority,
-            (),
-            |(), _| Ok(()),
-        )
-        .map_err(|_| std::io::ErrorKind::Other)?;
-        let child = receive
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| std::io::ErrorKind::TimedOut)?;
+            lanvox_desktop_lib::FixtureFinalizerPolicy::OwnerFinished,
+        )?;
+        let child = owner.announced_child()?;
         // Only a private fixture pipe receives this known-owned identity. It is
         // never authentication and the root excludes it from evidence logs.
         writeln!(std::io::stdout(), "{child}")?;

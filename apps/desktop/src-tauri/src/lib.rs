@@ -38,6 +38,11 @@ mod linux_child_import;
 #[cfg(target_os = "linux")]
 #[path = "linux_child_lifetime.rs"]
 mod linux_child_lifetime;
+// The standalone opt-in fixture executables must run the owner in the real
+// library crate root, not path-compile this app-bound module into their roots.
+#[cfg(all(target_os = "linux", feature = "owner-lifecycle-fixture"))]
+#[doc(hidden)]
+pub use linux_child_lifetime::{start_fixture_owner, FixtureFinalizerPolicy, FixtureOwner};
 #[cfg(target_os = "linux")]
 mod linux_fd_import;
 #[cfg(all(test, target_os = "linux", feature = "native-init-fixture"))]

@@ -1,8 +1,5 @@
 //! Opt-in fresh-exec FD import and native-init qualification. Never a product helper.
 #[cfg(target_os = "linux")]
-#[path = "../linux_child_lifetime.rs"]
-mod linux_child_lifetime;
-#[cfg(target_os = "linux")]
 #[path = "../linux_fd_import.rs"]
 mod linux_fd_import;
 #[cfg(all(target_os = "linux", feature = "native-init-fixture"))]
@@ -88,7 +85,6 @@ fn execute(started: std::time::Instant) -> std::io::Result<u8> {
     // dup exists in this executable. Wrong descriptor shape fails after owning it.
     let channel = unsafe { OwnedFd::from_raw_fd(0) };
     if arguments[1] == "supervise" {
-        use linux_child_lifetime::{Owner, Plan};
         use std::process::{Command, Stdio};
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -102,24 +98,13 @@ fn execute(started: std::time::Instant) -> std::io::Result<u8> {
             .stdin(Stdio::from(channel))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let (announce, receive) = std::sync::mpsc::sync_channel(1);
         let (authority, _binding) = lanvox_video::CaptureAuthority::pair();
-        let owner = Owner::start(
-            Plan {
-                command,
-                deadline: Duration::from_secs(7),
-                announce_fixture_child: Some(announce),
-                #[cfg(test)]
-                fault: linux_child_lifetime::TestFault::None,
-            },
+        let owner = lanvox_desktop_lib::start_fixture_owner(
+            command,
             authority,
-            (),
-            |(), receipt| if receipt.reaped() { Ok(()) } else { Err(()) },
-        )
-        .map_err(|_| std::io::ErrorKind::Other)?;
-        let child = receive
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| std::io::ErrorKind::TimedOut)?;
+            lanvox_desktop_lib::FixtureFinalizerPolicy::ReapedChild,
+        )?;
+        let child = owner.announced_child()?;
         // Private root fixture pipe only; PID is correlation, not authority.
         writeln!(std::io::stdout(), "{child}")?;
         std::io::stdout().flush()?;

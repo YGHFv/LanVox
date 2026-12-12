@@ -442,6 +442,99 @@ impl<T, F> Drop for ChildGuard<'_, T, F> {
     }
 }
 
+/// A fixture-only handle retaining the real app-library child owner while a
+/// standalone diagnostic coordinates its private child process.
+#[cfg(feature = "owner-lifecycle-fixture")]
+#[doc(hidden)]
+pub struct FixtureOwner {
+    _owner: Owner<(), FixtureFinalize>,
+    announced: std::sync::mpsc::Receiver<u32>,
+}
+
+/// The existing fixture-specific finalizer contract. Both run only after the
+/// actual Owner wait; Reaped additionally requires a real reaped child receipt.
+#[cfg(feature = "owner-lifecycle-fixture")]
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum FixtureFinalizerPolicy {
+    OwnerFinished,
+    ReapedChild,
+}
+
+#[cfg(feature = "owner-lifecycle-fixture")]
+type FixtureFinalize = fn((), ChildReceipt) -> Result<(), ()>;
+
+#[cfg(feature = "owner-lifecycle-fixture")]
+fn finalize_fixture_owner(_: (), _: ChildReceipt) -> Result<(), ()> {
+    Ok(())
+}
+
+#[cfg(feature = "owner-lifecycle-fixture")]
+fn finalize_reaped_fixture_child(_: (), receipt: ChildReceipt) -> Result<(), ()> {
+    if receipt.reaped() {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+#[cfg(feature = "owner-lifecycle-fixture")]
+impl FixtureOwner {
+    /// Wait for the exact child created by the retained original owner.
+    #[doc(hidden)]
+    pub fn announced_child(&self) -> std::io::Result<u32> {
+        self.announced
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "fixture child announcement timed out",
+                    )
+                }
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "fixture child announcement channel disconnected",
+                    )
+                }
+            })
+    }
+}
+
+/// Start the actual library-root Owner for a private standalone fixture.
+/// This API exists only when the explicit fixture feature is enabled.
+#[cfg(feature = "owner-lifecycle-fixture")]
+#[doc(hidden)]
+pub fn start_fixture_owner(
+    command: Command,
+    authority: CaptureAuthority,
+    finalizer_policy: FixtureFinalizerPolicy,
+) -> std::io::Result<FixtureOwner> {
+    let (announce, announced) = std::sync::mpsc::sync_channel(1);
+    let finalize: FixtureFinalize = match finalizer_policy {
+        FixtureFinalizerPolicy::OwnerFinished => finalize_fixture_owner,
+        FixtureFinalizerPolicy::ReapedChild => finalize_reaped_fixture_child,
+    };
+    let owner = Owner::start(
+        Plan {
+            command,
+            deadline: Duration::from_secs(7),
+            announce_fixture_child: Some(announce),
+            #[cfg(test)]
+            fault: TestFault::None,
+        },
+        authority,
+        (),
+        finalize,
+    )
+    .map_err(|_| std::io::Error::other("fixture owner start failed"))?;
+    Ok(FixtureOwner {
+        _owner: owner,
+        announced,
+    })
+}
+
 fn run<T, F>(
     shared: &Shared<T, F>,
     sender: &watch::Sender<State>,
