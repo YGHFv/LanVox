@@ -6,12 +6,14 @@ import {
 
 async function installBackend(page: Page, snapshot: RoomSnapshot, os = "windows") {
   await page.addInitScript((fixture) => {
+    const commands: string[] = [];
     const callbacks = new Map<number, (event: unknown) => void>();
     const listeners = new Map<number, { event: string; handler: number }>();
     let next = 1;
     let current = fixture.snapshot;
     Object.assign(window, {
       __pathBackend: {
+        commands,
         publish: (snapshot: RoomSnapshot) => {
           current = snapshot;
           for (const [id, listener] of listeners) {
@@ -29,6 +31,7 @@ async function installBackend(page: Page, snapshot: RoomSnapshot, os = "windows"
         },
         unregisterCallback: (id: number) => callbacks.delete(id),
         invoke: async (command: string, args: Record<string, unknown> = {}) => {
+          commands.push(command);
           if (command === "plugin:event|listen") {
             const id = next++; listeners.set(id, { event: args.event as string, handler: args.handler as number }); return id;
           }
@@ -36,6 +39,11 @@ async function installBackend(page: Page, snapshot: RoomSnapshot, os = "windows"
           if (command === "leave_room") { current = { ...current, connected: false }; return structuredClone(current); }
           if (command === "get_audio_telemetry") return fixture.audio;
           if (command === "get_video_telemetry") return fixture.video;
+          if (command === "get_linux_screen_share_status") return {
+            schema: 1, supported: false, backend: null, instance_id: "linux-share-disabled-v1", sequence: "0",
+            context_id: null, operation_id: null, phase: "unsupported", cleanup: "unknown",
+            publication: "none", reason: "unsupported_platform", can_start: false,
+          };
           if (command === "probe_ipv6_capabilities") return fixture.ipv6;
           if (command === "set_ipv6_assist_enabled") return fixture.assist;
           if (command === "configure_ptt" || command === "get_ptt_status") {
@@ -61,10 +69,25 @@ test("Linux explains unavailable sending while keeping room and viewer controls"
   await installBackend(page, room(), "linux");
   await page.goto("/");
   const stage = page.getByRole("region", { name: "屏幕共享", exact: true });
-  await expect(stage.getByText("此平台暂不支持屏幕发送；可观看队友共享。", { exact: true })).toBeVisible();
-  await expect(stage.getByRole("button", { name: "选择共享窗口 / 屏幕", exact: true })).toBeDisabled();
+  await expect(stage.getByRole("status", { name: "屏幕共享状态", exact: true }))
+    .toHaveText("此系统暂不支持共享屏幕；仍可观看队友共享。");
+  await expect(stage.getByRole("button", { name: "选择窗口或屏幕", exact: true })).toBeDisabled();
+  await expect(stage.getByText("可在此观看队友共享。", { exact: true })).toBeVisible();
+  await expect(stage.getByRole("button", { name: "停止共享", exact: true })).toHaveCount(0);
   await expect(page.getByRole("region", { name: "语音频道成员" })).toBeVisible();
   await expect(stage.getByText("LIVE", { exact: true })).toHaveCount(0);
+  const statusCalls = () => page.evaluate(() =>
+    (window as unknown as { __pathBackend: { commands: string[] } }).__pathBackend.commands
+      .filter(command => command === "get_linux_screen_share_status").length);
+  const beforeRefresh = await statusCalls();
+  expect(beforeRefresh).toBeGreaterThan(0);
+  await stage.getByRole("button", { name: "检查共享状态", exact: true }).click();
+  await expect.poll(statusCalls).toBeGreaterThan(beforeRefresh);
+  await expect(stage.getByRole("button", { name: "选择窗口或屏幕", exact: true })).toBeDisabled();
+  const captureCommands = await page.evaluate(() =>
+    (window as unknown as { __pathBackend: { commands: string[] } }).__pathBackend.commands
+      .filter(command => ["list_capture_sources", "start_screen_share", "start_linux_screen_share"].includes(command)));
+  expect(captureCommands).toEqual([]);
 });
 
 test("legacy recommendation never establishes an actual path in production UI", async ({ page }) => {
