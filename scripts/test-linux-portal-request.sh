@@ -24,14 +24,17 @@ import time
 from xml.sax.saxutils import escape
 
 options = sys.argv[2:]
-production_live = bool(options and options[0] == "--production-live")
+production_noarm = bool(options and options[0] == "--native-no-arm")
+production_inflight = bool(options and options[0] == "--production-inflight")
+production_fault = bool(options and options[0] == "--production-fault")
+production_live = production_noarm or production_inflight or production_fault or bool(options and options[0] == "--production-live")
 production_manifest = None
 if production_live:
     if len(options) != 4:
-        raise SystemExit("Use --production-live INSTALLED_MANIFEST CASE NEW_EVIDENCE_DIR")
+        raise SystemExit("Use --native-no-arm | --production-live | --production-fault | --production-inflight INSTALLED_MANIFEST CASE NEW_EVIDENCE_DIR")
     production_manifest = Path(options[1]).resolve(strict=True)
     production_case = options[2]
-    if production_case not in ("static12s", "bgrx256x128", "rgbx256x128"):
+    if production_case not in (("native-no-arm3s",) if production_noarm else ("inflight-revoke", "stop-slot-contention") if production_inflight else ("control-disconnect",) if production_fault else ("static12s", "bgrx256x128", "rgbx256x128")):
         raise SystemExit("One exact finite production case required")
     production_output = Path(options[3])
     if not production_output.is_absolute() or production_output.exists():
@@ -48,6 +51,8 @@ child_inputs = None
 if production_live:
     child_inputs = [installed["test_binary"], installed["test_sha256"],
                     "/usr/lib/lanvox-qualification/lanvox-linux-capture-helper", installed["helper_sha256"]]
+    if production_noarm:
+        child_inputs[2:] = [installed["noarm_binary"], installed["noarm_sha256"]]
     options = ["--production-live"]
 elif compiled_child and "--self-test" not in options:
     if len(options) != 5:
@@ -72,7 +77,11 @@ kind = "parent" if with_x11 else "portal"
 prefix = f"LANVOX_{kind.upper()}_TEST_"
 MARKER = f"LanVox isolated {kind} test fixture v1\n"
 # Remote FD tests share C2's portal fixture identity and unsolicited-reply policy.
-TEST = ("linux_portal_request::tests::private_x11_parent_portal_production_positive" if production_live else
+TEST = ("linux_portal_request::tests::private_x11_parent_portal_native_noarm" if production_noarm else
+        "linux_portal_request::tests::private_x11_parent_portal_production_stop_contention" if production_inflight and production_case == "stop-slot-contention" else
+        "linux_portal_request::tests::private_x11_parent_portal_production_inflight_revoke" if production_inflight else
+        "linux_portal_request::tests::private_x11_parent_portal_production_control_disconnect" if production_fault else
+        "linux_portal_request::tests::private_x11_parent_portal_production_positive" if production_live else
         "linux_portal_request::tests::private_x11_parent_portal_owned_frames" if owned_frames else
         "linux_portal_request::tests::private_x11_parent_portal_raw_stream" if raw_stream else
         "linux_portal_request::tests::private_x11_parent_portal_native_init" if native_init else
@@ -539,7 +548,7 @@ def run():
                             module = importlib.util.module_from_spec(spec)
                             spec.loader.exec_module(module)
                             return module
-                        coordinator = (load_module("lanvox_production_positive", "scripts/pipewire-qualification/coordinate-positive.py") if production_live else
+                        coordinator = (load_module("lanvox_production_positive", "scripts/pipewire-qualification/coordinate-noarm.py" if production_noarm else "scripts/pipewire-qualification/coordinate-inflight.py" if production_inflight else "scripts/pipewire-qualification/coordinate-fault.py" if production_fault else "scripts/pipewire-qualification/coordinate-positive.py") if production_live else
                                        load_module("lanvox_owned_frames", "scripts/pipewire-qualification/run-owned-frames.py")
                                        if owned_frames else load_module("lanvox_raw_stream", "scripts/pipewire-qualification/run-raw-stream.py"))
                         identity_module = load_module("lanvox_raw_identity", "scripts/pipewire-qualification/run-diagnostic.py")
@@ -575,7 +584,10 @@ def run():
                         require(len(re.findall(rb"^test result: ok\. 1 passed; 0 failed; 0 ignored;",
                                                output, re.MULTILINE)) == 1,
                                 "Exact portal child matrix summary missing")
-                        marker = (rb"production-positive-case-complete:" if production_live else
+                        marker = (rb"production-noarm-case-complete:" if production_noarm else
+                                  rb"production-inflight-case-complete:" if production_inflight else
+                                  rb"production-fault-case-complete:" if production_fault else
+                                  rb"production-positive-case-complete:" if production_live else
                                   rb"owned-frame-case-complete:" if owned_frames else
                                   rb"raw-stream-case-complete:" if raw_stream else
                                   rb"native-init-case-complete:" if native_init else rb"portal-child-case-complete:")
@@ -681,7 +693,10 @@ def run():
     require(result == 0, "Private portal lifecycle gate did not pass with confirmed cleanup")
     print(f"Isolated Linux {kind} lifecycle gate passed; owned processes reaped.")
     if compiled_child:
-        print(("production-positive-runner-receipt:" if production_live else
+        print(("production-noarm-runner-receipt:" if production_noarm else
+               "production-inflight-runner-receipt:" if production_inflight else
+               "production-fault-runner-receipt:" if production_fault else
+               "production-positive-runner-receipt:" if production_live else
                "owned-frame-runner-receipt:" if owned_frames else
                "raw-stream-runner-receipt:" if raw_stream else
                "native-init-runner-receipt:" if native_init else "portal-child-runner-receipt:") + json.dumps({

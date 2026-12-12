@@ -272,12 +272,16 @@ jobs:
           cp "$diagnostic/test-build.log" .packaging/production-qualification-ci/test-build.log
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
             --target-dir "$diagnostic/target" --features native-frame-fixture \
-            --bin lanvox-production-source-qualification -- -D warnings \
+            --bin lanvox-production-source-qualification --bin lanvox-production-noarm-qualification -- -D warnings \
             2>&1 | tee .packaging/linux-logs/production-provider-clippy.log
           cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
             --target-dir "$diagnostic/target" --features native-frame-fixture \
             --bin lanvox-production-source-qualification --message-format=json \
             > .packaging/production-qualification-ci/source-build.jsonl
+          cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --locked \
+            --target-dir "$diagnostic/target" --features native-frame-fixture \
+            --bin lanvox-production-noarm-qualification --message-format=json \
+            > .packaging/production-qualification-ci/noarm-build.jsonl
           git diff --exit-code HEAD --
       - name: Install audited capture files and test the actual continuous path
         # Explicit installation is confined to this disposable GitHub runner.
@@ -308,8 +312,9 @@ jobs:
           binder = runpy.run_path('scripts/prepare-linux-production-qualification.py')
           test = binder['artifact'](evidence / 'test-build.log', 'lanvox_desktop_lib', True, root)
           source = binder['artifact'](evidence / 'source-build.jsonl', 'lanvox-production-source-qualification', False, root)
+          noarm = binder['artifact'](evidence / 'noarm-build.jsonl', 'lanvox-production-noarm-qualification', False, root)
           selected = [deb, report, report.parent / 'source-identity.json', test, source,
-                      pathlib.Path('/usr/bin/lanvox-linux-capture-helper')]
+                      pathlib.Path('/usr/bin/lanvox-linux-capture-helper'), noarm]
           if any('\n' in str(path) or '\0' in str(path) for path in selected):
               raise SystemExit('Unexpected artifact path')
           (evidence / 'selection.list').write_bytes(b'\0'.join(os.fsencode(path) for path in selected) + b'\0')
@@ -317,7 +322,7 @@ jobs:
           PY
           evidence="$GITHUB_WORKSPACE/.packaging/production-qualification-ci"
           mapfile -d '' selected < "$evidence/selection.list"
-          test "${#selected[@]}" -eq 6
+          test "${#selected[@]}" -eq 7
           # Trust ancestors must be real root-owned directories. Only remove
           # writable bits on this disposable runner; preserve the installed gate.
           sudo -n env CI="$CI" GITHUB_ACTIONS="$GITHUB_ACTIONS" \
@@ -330,9 +335,11 @@ jobs:
           sudo install -o root -g root -m 0755 -- "${selected[3]}" /usr/lib/lanvox-qualification/lanvox-production-tests
           sudo install -o root -g root -m 0755 -- "${selected[4]}" /usr/lib/lanvox-qualification/lanvox-production-source-qualification
           sudo install -o root -g root -m 0755 -- "${selected[5]}" /usr/lib/lanvox-qualification/lanvox-linux-capture-helper
+          sudo install -o root -g root -m 0755 -- "${selected[6]}" /usr/lib/lanvox-qualification/lanvox-production-noarm-qualification
           python3 -B scripts/prepare-linux-production-qualification.py \
             --repo "$GITHUB_WORKSPACE" --qualified "${selected[1]}" --source-identity "${selected[2]}" \
             --test-build-json "$evidence/test-build.log" --source-build-json "$evidence/source-build.jsonl" \
+            --noarm-build-json "$evidence/noarm-build.jsonl" \
             --output "$evidence/installed-manifest.json"
           # The real constructor requires the unchanged audited installed profile.
           # Fork before PipeWire init; child and parent create independent owners.
@@ -353,6 +360,18 @@ jobs:
               "$evidence/installed-manifest.json" "$case" "$evidence/$case" \
               2>&1 | tee ".packaging/linux-logs/production-$case.log"
           done
+          bash scripts/test-linux-portal-request.sh --production-fault \
+            "$evidence/installed-manifest.json" control-disconnect "$evidence/control-disconnect" \
+            2>&1 | tee .packaging/linux-logs/production-control-disconnect.log
+          bash scripts/test-linux-portal-request.sh --production-inflight \
+            "$evidence/installed-manifest.json" inflight-revoke "$evidence/inflight-revoke" \
+            2>&1 | tee .packaging/linux-logs/production-inflight-revoke.log
+          bash scripts/test-linux-portal-request.sh --production-inflight \
+            "$evidence/installed-manifest.json" stop-slot-contention "$evidence/stop-slot-contention" \
+            2>&1 | tee .packaging/linux-logs/production-stop-slot-contention.log
+          bash scripts/test-linux-portal-request.sh --native-no-arm \
+            "$evidence/installed-manifest.json" native-no-arm3s "$evidence/native-no-arm3s" \
+            2>&1 | tee .packaging/linux-logs/production-native-no-arm3s.log
           git diff --exit-code HEAD --
       - name: Verify lockfiles stayed unchanged
         if: always()

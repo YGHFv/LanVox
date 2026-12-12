@@ -268,6 +268,106 @@ mod native_ready {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actual_game_commit_lease_retirement_binds_original_engine_and_exact_successor() {
+        fn publication(engine: &crate::LanVoxEngine) -> (lanvox_proto::LocalMemberState, u64) {
+            let state = engine.state.read().unwrap();
+            let value = state.local_member_tx.as_ref().unwrap().borrow().clone();
+            value
+        }
+
+        let (engine, _) = engine_with_room("retirement-game-owner").await;
+        let voice = start_actual_voice(&engine).await;
+        let root = MediaSendAuthority::new();
+        let video = root.child().unwrap().fence();
+        let original = engine.begin_local_stream_guarded(video.clone()).unwrap();
+        let mut encoder = lanvox_video::h264::H264ScreenEncoder::new(&Default::default()).unwrap();
+        let frame = SyntheticCapturer::new(320, 180)
+            .unwrap()
+            .capture_frame()
+            .unwrap();
+        let old_idr = encoder.encode(&frame, true).unwrap();
+        assert!(old_idr.keyframe);
+        assert!(engine.publish_local_stream(&original, game_metadata(false), old_idr.frame_id));
+        let (gate, game) = game_source(&root);
+        let preparation = engine
+            .prepare_game_audio(&original, gate.clone(), game.clone(), &voice)
+            .unwrap();
+        let first = first_pcm(&gate);
+        let idr = encoder.encode(&frame, true).unwrap();
+        assert!(idr.keyframe && idr.frame_id > old_idr.frame_id);
+        let next_video = root.child().unwrap().fence();
+        let (next, game_lease) = engine
+            .replace_stream_with_game_audio_ready(
+                &preparation,
+                Some(next_video.clone()),
+                gate.clone(),
+                game.clone(),
+                game_metadata(true),
+                idr.frame_id,
+                &first,
+            )
+            .unwrap();
+        assert!(!video.is_current());
+        assert!(engine.is_local_stream_current(&next) && game_lease.is_current());
+        assert!(next_video.is_current() && game.is_current() && gate.is_current());
+
+        // The old share's actual absence fact cannot confirm this committed
+        // successor, even though both came from the same original engine.
+        let before = publication(&engine);
+        let old_fact = engine.stop_local_stream_with_retirement(&original).unwrap();
+        assert!(old_fact.confirms(&engine, &original));
+        assert!(!old_fact.confirms(&engine, &next));
+        assert_eq!(publication(&engine), before);
+        assert!(engine.is_local_stream_current(&next) && game_lease.is_current());
+        assert!(next_video.is_current() && game.is_current() && gate.is_current());
+
+        // A real second engine must reject before retiring even the foreign
+        // caller's exact game/video fences. Its own current share also survives.
+        let (foreign, _) = engine_with_room("retirement-game-foreign").await;
+        let foreign_root = MediaSendAuthority::new();
+        let foreign_video = foreign_root.child().unwrap().fence();
+        let foreign_share = foreign
+            .begin_local_stream_guarded(foreign_video.clone())
+            .unwrap();
+        let foreign_before = publication(&foreign);
+        assert!(matches!(
+            foreign.stop_local_stream_with_retirement(&next),
+            Err(crate::LocalStreamRetirementError::ForeignLease)
+        ));
+        assert_eq!(publication(&engine), before);
+        assert_eq!(publication(&foreign), foreign_before);
+        assert!(engine.is_local_stream_current(&next) && game_lease.is_current());
+        assert!(next_video.is_current() && game.is_current() && gate.is_current());
+        assert!(foreign_video.is_current() && foreign.is_local_stream_current(&foreign_share));
+
+        // This exercises the second production factory's actual owner field.
+        // Exact original stop clears its real game-enabled local publication.
+        let fact = engine.stop_local_stream_with_retirement(&next).unwrap();
+        assert!(fact.confirms(&engine, &next));
+        assert!(fact.confirms(&engine, &next.clone()));
+        assert!(!fact.confirms(&engine, &original));
+        assert!(!fact.confirms(&foreign, &next));
+        assert!(!fact.confirms(&foreign, &foreign_share));
+        assert!(!engine.is_local_stream_current(&next));
+        assert!(!next_video.is_current() && !game.is_current() && !gate.is_current());
+        assert!(!game_lease.is_current());
+        assert!(engine
+            .snapshot()
+            .room_state
+            .members
+            .values()
+            .all(|member| member.active_stream.is_none()));
+        assert!(!engine.stop_local_stream_fail_closed(&next));
+        assert!(engine
+            .stop_local_stream_with_retirement(&next)
+            .unwrap()
+            .confirms(&engine, &next));
+        assert!(foreign_video.is_current() && foreign.is_local_stream_current(&foreign_share));
+        engine.leave_room().await.unwrap();
+        foreign.leave_room().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_first_pcm_and_fresh_h264_idr_commit_metadata_and_exact_share_together() {
         let (engine, _) = engine_with_room("game-owner").await;
         let root = MediaSendAuthority::new();

@@ -24,6 +24,16 @@ use super::linux_capture_authority::{self as authority, AuthorityFuture, Authori
 use super::linux_retained_task::RetainedTask;
 use lanvox_video::CaptureAuthority;
 
+#[path = "linux_portal_cleanup_evidence.rs"]
+mod cleanup_evidence;
+#[path = "linux_portal_cleanup_proof.rs"]
+mod cleanup_proof;
+use cleanup_evidence::{
+    CleanupEvidence, CloseAttempt, CloseStatus, MethodEvidence, ResponseEvidence, SessionEvidence,
+};
+use cleanup_proof::CallKey;
+pub(crate) use cleanup_proof::CleanupProof;
+
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
@@ -71,6 +81,9 @@ pub(super) struct CleanupOutcome {
     pub client_disconnected: bool,
     /// Local dispatched method future completed; not proof of remote closure.
     pub method_settled: bool,
+    /// Original Owner observations only. None is unknown, not no resources.
+    /// Compact projection only; original sealed proof is required to classify.
+    pub evidence: Option<CleanupEvidence>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,6 +116,7 @@ pub(super) struct OwnedScreenCast {
     cancel: watch::Sender<bool>,
     task: Option<JoinHandle<CleanupOutcome>>,
     completion: ActorCompletion,
+    cleanup_proof: CleanupProof,
 }
 
 impl OwnedScreenCast {
@@ -165,6 +179,8 @@ impl OwnedScreenCast {
         let (cancel, receiver) = watch::channel(false);
         let state = shared.clone();
         let actor_authority = authority.clone();
+        let cleanup_proof = CleanupProof::new(id);
+        let actor_proof = cleanup_proof.clone();
         let (task, completion) = spawn_observed_actor_with_authority(
             async move {
                 let mut owner = Owner::new_with_authority(
@@ -175,6 +191,7 @@ impl OwnedScreenCast {
                     acquisition,
                     actor_authority,
                 );
+                owner.cleanup_proof = actor_proof;
                 let result = owner.run(parent).await;
                 if let Err(reason) = result {
                     owner.revoke(reason);
@@ -192,7 +209,12 @@ impl OwnedScreenCast {
             cancel,
             task: Some(task),
             completion,
+            cleanup_proof,
         })
+    }
+
+    pub(super) fn cleanup_proof(&self) -> CleanupProof {
+        self.cleanup_proof.clone()
     }
 
     pub fn observe_completion(&self) -> ActorCompletion {
@@ -418,6 +440,12 @@ pub(super) struct RemoteImportTicket {
     correlation: super::linux_fd_import::ImportIdentity,
 }
 impl OwnedPortalRemote {
+    pub(super) fn cleanup_proof(&self) -> CleanupProof {
+        self.lease
+            .as_ref()
+            .expect("original remote lease")
+            .cleanup_proof()
+    }
     pub(super) fn issue_import_ticket(
         &mut self,
         correlation: super::linux_fd_import::ImportIdentity,
@@ -548,6 +576,11 @@ struct Owner {
     owner_setup_changed: bool,
     reason: Option<PortalError>,
     version: u32,
+    evidence: CleanupEvidence,
+    cleanup_proof: CleanupProof,
+    request_stage: Option<usize>,
+    method_stage: Option<usize>,
+    response_evidence_envelope: bool,
 }
 
 impl Drop for Owner {
@@ -594,9 +627,26 @@ impl Owner {
             owner_setup_changed: false,
             reason: None,
             version: 0,
+            evidence: CleanupEvidence::initial(id),
+            cleanup_proof: CleanupProof::new(id),
+            request_stage: None,
+            method_stage: None,
+            response_evidence_envelope: false,
         }
     }
+    fn record_method_join(
+        &mut self,
+        stage: usize,
+        result: &Result<Result<Message, PortalError>, tokio::task::JoinError>,
+    ) {
+        self.evidence.methods[stage] = match result {
+            Ok(Ok(_)) => MethodEvidence::JoinedReturn,
+            Ok(Err(_)) => MethodEvidence::JoinedFailure,
+            Err(_) => MethodEvidence::JoinFailed,
+        };
+    }
     fn revoke(&mut self, reason: PortalError) {
+        self.evidence.protocol_conflict |= reason == PortalError::Protocol;
         authority::invalidate(&self.authority);
         self.reason.get_or_insert(reason);
         let mut state = self.shared.lock().unwrap();
@@ -702,6 +752,7 @@ impl Owner {
         if session_result(&results)? != *self.session.as_ref().unwrap() {
             return Err(PortalError::Protocol);
         }
+        self.evidence.session = SessionEvidence::Granted;
         let session = self.session.as_ref().unwrap().clone();
         let token = format!("lvx_{}_select", self.id);
         let mut options = HashMap::from([
@@ -779,20 +830,27 @@ impl Owner {
         let options: HashMap<String, OwnedVariant> = HashMap::new();
         // Ordinary method: no handle_token/Response or new Request path. Keep
         // Start's response_seen/request so duplicates still revoke the lease.
+        self.evidence.methods[3] = MethodEvidence::InFlight;
+        self.method_stage = Some(3);
+        let trace = Some((self.cleanup_proof.clone(), CallKey::Method(3)));
         self.method = Some(tokio::spawn(async move {
-            raw_call(
+            raw_call_tracked(
                 &connection,
                 &owner,
                 DESKTOP,
                 SCREENCAST,
                 "OpenPipeWireRemote",
                 &(session, options),
+                trace,
             )
             .await
         }));
         let mut task = self.method.take().unwrap();
         let reply = match self.drive(&mut task, METHOD_TIMEOUT, true).await {
-            Ok(reply) => reply.map_err(|_| PortalError::Disconnected)??,
+            Ok(reply) => {
+                self.record_method_join(3, &reply);
+                reply.map_err(|_| PortalError::Disconnected)??
+            }
             Err(error) => {
                 // Cancellation cannot discard an uncertain Open dispatch. The
                 // existing cleanup waits for and drops any late reply/FD.
@@ -804,7 +862,11 @@ impl Owner {
             self.revoke(error);
             return Err(error);
         }
-        remote_fd_with_authority(reply, self.authority.clone())
+        let result = remote_fd_with_authority(reply, self.authority.clone());
+        if result.is_ok() {
+            self.evidence.methods[3] = MethodEvidence::ValidatedReturn;
+        }
+        result
     }
 
     async fn resolve_owner(&mut self) -> Result<String, PortalError> {
@@ -892,6 +954,12 @@ impl Owner {
         if self.cancelled() {
             return Err(PortalError::Cancelled);
         }
+        let stage = match member {
+            "CreateSession" => 0,
+            "SelectSources" => 1,
+            "Start" => 2,
+            _ => return Err(PortalError::Protocol),
+        };
         self.request = Some(owned_path(
             self.connection.unique_name().unwrap().as_str(),
             "request",
@@ -899,15 +967,42 @@ impl Owner {
         )?);
         self.response = None;
         self.response_seen = false;
+        self.response_evidence_envelope = false;
+        self.request_stage = Some(stage);
+        self.method_stage = Some(stage);
+        // Before spawn: a task not yet polled is still possibly dispatched.
+        self.evidence.requests[stage].dispatched = true;
+        self.evidence.methods[stage] = MethodEvidence::InFlight;
+        if stage == 0 {
+            self.evidence.session = SessionEvidence::MayExist;
+        }
+        self.cleanup_proof.register(
+            stage,
+            self.request.as_ref().unwrap().as_str(),
+            self.session.as_ref().unwrap().as_str(),
+        );
+        let trace = Some((self.cleanup_proof.clone(), CallKey::Method(stage)));
         let connection = self.connection.clone();
         let owner = self.unique_owner.clone().unwrap();
         self.method = Some(tokio::spawn(async move {
-            raw_call(&connection, &owner, DESKTOP, SCREENCAST, member, &body).await
+            raw_call_tracked(
+                &connection,
+                &owner,
+                DESKTOP,
+                SCREENCAST,
+                member,
+                &body,
+                trace,
+            )
+            .await
         }));
         let mut task = self.method.take().unwrap();
         let result = self.drive(&mut task, METHOD_TIMEOUT, true).await;
         let reply = match result {
-            Ok(reply) => reply.map_err(|_| PortalError::Disconnected)??,
+            Ok(reply) => {
+                self.record_method_join(stage, &reply);
+                reply.map_err(|_| PortalError::Disconnected)??
+            }
             Err(error) => {
                 self.method = Some(task);
                 return Err(error);
@@ -921,6 +1016,7 @@ impl Owner {
         if Some(&path) != self.request.as_ref() {
             return Err(PortalError::Protocol);
         }
+        self.evidence.methods[stage] = MethodEvidence::ValidatedReturn;
         while self.response.is_none() {
             // drive returns on a matching Response as well as the supplied future.
             self.wait_response().await?;
@@ -930,6 +1026,25 @@ impl Owner {
             return Err(PortalError::Cancelled);
         }
         let (code, results) = self.response.take().unwrap();
+        self.evidence.protocol_conflict |= !self.response_evidence_envelope;
+        self.evidence.requests[stage].response = match (self.response_evidence_envelope, code) {
+            (true, 0) => ResponseEvidence::Success,
+            (true, 1) => ResponseEvidence::Cancelled,
+            (true, 2) => ResponseEvidence::EndedOtherwise,
+            _ => ResponseEvidence::Invalid,
+        };
+        if stage == 0 && self.response_evidence_envelope && matches!(code, 1 | 2) {
+            if results.contains_key("session_handle") {
+                // Even malformed disclosed resources prohibit no-grant evidence.
+                self.evidence.protocol_conflict = true;
+            } else {
+                self.evidence.session = if code == 1 {
+                    SessionEvidence::ProtocolNoGrantCancelled
+                } else {
+                    SessionEvidence::ProtocolNoGrantEndedOtherwise
+                };
+            }
+        }
         match code {
             0 => Ok(results),
             1 => Err(PortalError::Cancelled),
@@ -1054,6 +1169,28 @@ impl Owner {
             return Ok(());
         }
         let path = header.path().map(|p| p.as_str());
+        if header.interface().map(|i| i.as_str()) == Some(REQUEST)
+            && header.member().map(|m| m.as_str()) == Some("Response")
+        {
+            if let Some(stage) = path.and_then(|path| self.cleanup_proof.request_stage(path)) {
+                let result = self.cleanup_proof.response(
+                    stage,
+                    &message,
+                    self.connection
+                        .unique_name()
+                        .ok_or(PortalError::Protocol)?
+                        .as_str(),
+                    self.unique_owner.as_deref().ok_or(PortalError::Protocol)?,
+                );
+                if path != self.request.as_ref().map(|p| p.as_str()) {
+                    // Historical original paths remain live protocol evidence.
+                    // A second Response must not disappear when current changes.
+                    return result;
+                }
+                // Preserve legacy current-path behavior; malformed strict proof
+                // still latches conflict and cannot authorize the classifier.
+            }
+        }
         if path == self.session.as_ref().map(|p| p.as_str())
             && header.interface().map(|i| i.as_str()) == Some(SESSION)
             && header.member().map(|m| m.as_str()) == Some("Closed")
@@ -1067,6 +1204,11 @@ impl Owner {
                 .map_err(|_| PortalError::Protocol)?;
             validate_results(&details)?;
             self.session_closed = true;
+            self.evidence.session_closed_signal |=
+                self.connection.unique_name().is_some_and(|client| {
+                    header.destination().map(|name| name.as_str()) == Some(client.as_str())
+                }) && message.data().fds().is_empty()
+                    && message.body().validate().is_ok();
             self.revoke(PortalError::SessionClosed);
             if cancellable {
                 return Err(PortalError::SessionClosed);
@@ -1086,6 +1228,10 @@ impl Owner {
             if self.response_seen {
                 return Err(PortalError::Protocol);
             }
+            self.response_evidence_envelope = self.connection.unique_name().is_some_and(|client| {
+                header.destination().map(|name| name.as_str()) == Some(client.as_str())
+            }) && message.data().fds().is_empty()
+                && message.body().validate().is_ok();
             self.response_seen = true;
             self.response = Some(response);
         }
@@ -1093,25 +1239,71 @@ impl Owner {
     }
 
     async fn close_object(&mut self, path: OwnedObjectPath, interface: &'static str) -> bool {
-        let Some(owner) = self.unique_owner.clone() else {
-            return false;
+        let after_local_join = self.evidence.all_dispatched_locally_joined();
+        let key = if interface == REQUEST {
+            self.cleanup_proof
+                .request_stage(path.as_str())
+                .map(CallKey::RequestClose)
+        } else if interface == SESSION {
+            Some(CallKey::SessionClose)
+        } else {
+            None
         };
-        let connection = self.connection.clone();
-        match self
-            .drive(
+        let trace = key.map(|key| (self.cleanup_proof.clone(), key));
+        let result = if let Some(owner) = self.unique_owner.clone() {
+            let connection = self.connection.clone();
+            self.drive(
                 async move {
-                    raw_call(&connection, &owner, path.as_str(), interface, "Close", &()).await
+                    raw_call_tracked(
+                        &connection,
+                        &owner,
+                        path.as_str(),
+                        interface,
+                        "Close",
+                        &(),
+                        trace,
+                    )
+                    .await
                 },
                 METHOD_TIMEOUT,
                 false,
             )
             .await
-        {
+        } else {
+            Err(PortalError::Unavailable)
+        };
+        let (legacy_ack, strict_ack) = match result {
             Ok(Ok(reply)) => {
-                self.check_reply(&reply).is_ok() && reply.body().deserialize::<()>().is_ok()
+                // Legacy meaning and calculation retained independently.
+                let legacy =
+                    self.check_reply(&reply).is_ok() && reply.body().deserialize::<()>().is_ok();
+                let strict = legacy
+                    && reply.header().message_type() == zbus::message::Type::MethodReturn
+                    && reply.body().is_empty()
+                    && reply.body().signature() == &zbus::Signature::Unit
+                    && reply.body().validate().is_ok()
+                    && reply.header().unix_fds().unwrap_or(0) == 0
+                    && reply.data().fds().is_empty();
+                (legacy, strict)
             }
-            _ => false,
+            _ => (false, false),
+        };
+        let attempt = CloseAttempt {
+            status: if strict_ack {
+                CloseStatus::Acknowledged
+            } else {
+                CloseStatus::Unconfirmed
+            },
+            after_local_join,
+        };
+        if interface == REQUEST {
+            if let Some(stage) = self.request_stage {
+                self.evidence.requests[stage].close.record(attempt);
+            }
+        } else if interface == SESSION {
+            self.evidence.session_close.record(attempt);
         }
+        legacy_ack
     }
 
     async fn cleanup(&mut self) -> CleanupOutcome {
@@ -1128,7 +1320,14 @@ impl Owner {
         if let Some(mut method) = self.method.take() {
             // Preserve the dispatched call through cancellation, drain signals
             // while waiting, then repeat Close after late object registration.
-            outcome.method_settled = self.drive(&mut method, METHOD_TIMEOUT, false).await.is_ok();
+            let joined = self.drive(&mut method, METHOD_TIMEOUT, false).await;
+            outcome.method_settled = joined.is_ok(); // original diagnostic meaning
+            if let Some(stage) = self.method_stage {
+                match &joined {
+                    Ok(result) => self.record_method_join(stage, result),
+                    Err(_) => self.evidence.methods[stage] = MethodEvidence::Unconfirmed,
+                }
+            }
             if !outcome.method_settled {
                 method.abort();
                 let _ = tokio::time::timeout(METHOD_TIMEOUT, method).await;
@@ -1162,6 +1361,8 @@ impl Owner {
         if let Some(stream) = self.changes.take() {
             let _ = tokio::time::timeout(METHOD_TIMEOUT, zbus::AsyncDrop::async_drop(stream)).await;
         }
+        outcome.evidence = Some(self.evidence);
+        self.cleanup_proof.finish(outcome);
         outcome
     }
 }
@@ -1213,6 +1414,41 @@ async fn raw_call<B>(
 where
     B: serde::Serialize + zbus::DynamicType + Sync,
 {
+    raw_call_tracked(
+        connection,
+        expected_sender,
+        path,
+        interface,
+        member,
+        body,
+        None,
+    )
+    .await
+}
+
+fn finish_exchange(
+    trace: Option<&(CleanupProof, CallKey)>,
+    result: Result<Message, PortalError>,
+) -> Result<Message, PortalError> {
+    if let (Some((proof, key)), Ok(reply)) = (trace, &result) {
+        proof.returned(*key, reply);
+    }
+    result
+}
+
+// Same original raw engine; trace is private metadata, never a second receiver.
+async fn raw_call_tracked<B>(
+    connection: &Connection,
+    expected_sender: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    body: &B,
+    trace: Option<(CleanupProof, CallKey)>,
+) -> Result<Message, PortalError>
+where
+    B: serde::Serialize + zbus::DynamicType + Sync,
+{
     let destination = connection.unique_name().ok_or(PortalError::Unavailable)?;
     let call = Message::method_call(path, member)
         .sender(destination)
@@ -1220,6 +1456,9 @@ where
         .interface(interface)
         .build(body)
         .map_err(|_| PortalError::Protocol)?;
+    if let Some((proof, key)) = &trace {
+        proof.call_started(*key, &call, expected_sender, destination.as_str());
+    }
     // This synchronous subscription precedes send. It uses zbus's bounded
     // unfiltered broadcast receiver, not AddMatch or pending_method_calls.
     // A rule-free stream drops locally without enqueueing RemoveMatch tasks.
@@ -1242,7 +1481,7 @@ where
                 result.map_err(|_| PortalError::Unavailable)?;
                 sent = true;
                 if let Some(reply) = reply.take() {
-                    return reply;
+                    return finish_exchange(trace.as_ref(), reply);
                 }
                 // Match call_method: the configured timeout starts after send,
                 // so it cannot interrupt a partial write. Owner.drive still
@@ -1260,7 +1499,7 @@ where
                     // Finish the in-flight send even if a reply arrived before
                     // send completed; never cancel a writer upon an early reply.
                     if sent {
-                        return result.map(|()| message);
+                        return finish_exchange(trace.as_ref(), result.map(|()| message));
                     }
                     if reply.is_none() {
                         reply = Some(result.map(|()| message));

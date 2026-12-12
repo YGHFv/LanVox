@@ -180,7 +180,9 @@ fn failed(error: impl std::fmt::Display) -> VideoError {
 impl Desktop {
     fn for_source(source: &CaptureSource) -> Result<Self, VideoError> {
         match source {
-            CaptureSource::AndroidProjection { .. } => Err(VideoError::UnsupportedPlatform),
+            CaptureSource::AndroidProjection { .. } | CaptureSource::LinuxPortal { .. } => {
+                Err(VideoError::UnsupportedPlatform)
+            }
             CaptureSource::Monitor {
                 adapter_index,
                 output_index,
@@ -271,7 +273,9 @@ impl Desktop {
         timestamp: u64,
     ) -> Result<CaptureSample, VideoError> {
         let region = match source {
-            CaptureSource::AndroidProjection { .. } => return Err(VideoError::UnsupportedPlatform),
+            CaptureSource::AndroidProjection { .. } | CaptureSource::LinuxPortal { .. } => {
+                return Err(VideoError::UnsupportedPlatform)
+            }
             CaptureSource::Window { hwnd, .. } => {
                 contained_region(self.bounds, window_bounds(*hwnd)?)
                     .ok_or_else(|| failed("window moved outside duplicated output"))?

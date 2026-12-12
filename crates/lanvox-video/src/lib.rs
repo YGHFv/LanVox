@@ -124,6 +124,8 @@ pub enum HardwareEncoderBackend {
 pub enum CaptureSource {
     /// Opaque operation telemetry, never a persisted source or MediaProjection grant.
     AndroidProjection { operation_id: String },
+    /// Opaque operation telemetry; never a discovery ID or portal permission.
+    LinuxPortal { operation_id: String },
     /// Native HWND. Strict production window sharing uses WGC without desktop fallback.
     Window { hwnd: u64, title: String },
     /// DXGI adapter/output identity; desktop duplication with GDI fallback.

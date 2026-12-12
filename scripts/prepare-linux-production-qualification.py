@@ -26,6 +26,7 @@ def artifact_record(path, target, test, repo):
         ('lanvox-production-source-qualification', False):
             (['bin'], 'src/bin/lanvox-production-source-qualification.rs'),
     }
+    targets[('lanvox-production-noarm-qualification', False)] = (['bin'], 'src/bin/lanvox-production-noarm-qualification.rs')
     require((target, test) in targets, 'known qualification target required')
     kinds, source = targets[(target, test)]
     app = repo / 'apps/desktop/src-tauri'
@@ -67,6 +68,7 @@ def main():
     parser = argparse.ArgumentParser()
     for field in ('repo', 'qualified', 'source-identity', 'test-build-json', 'source-build-json', 'output'):
         parser.add_argument('--' + field, type=Path, required=True)
+    parser.add_argument("--noarm-build-json", type=Path)
     args = parser.parse_args()
     require(sys.platform == 'linux' and os.geteuid() != 0, 'actual nonroot Linux post-install verification required')
     root = args.repo.resolve(strict=True)
@@ -79,12 +81,15 @@ def main():
                     str(args.qualified.resolve(strict=True))], check=True)
     test = artifact(args.test_build_json, 'lanvox_desktop_lib', True, root)
     source = artifact(args.source_build_json, 'lanvox-production-source-qualification', False, root)
+    noarm = artifact(args.noarm_build_json, 'lanvox-production-noarm-qualification', False, root) if args.noarm_build_json else None
     helper_sha = qualified['files']['usr/bin/lanvox-linux-capture-helper']['sha256']
     fixed = Path('/usr/lib/lanvox-qualification')
     installed(fixed / 'lanvox-production-tests', sha(test))
     installed(fixed / 'lanvox-production-source-qualification', sha(source))
     installed(fixed / 'lanvox-linux-capture-helper', helper_sha)
     installed(Path('/usr/bin/lanvox-linux-capture-helper'), helper_sha)
+    if noarm is not None:
+        installed(fixed / 'lanvox-production-noarm-qualification', sha(noarm))
     tracked = subprocess.check_output(['git', 'ls-files', '--stage', '-z'], cwd=root)
     sources = {}; index = {}
     for row in tracked.split(b'\0'):
@@ -104,6 +109,12 @@ def main():
                 'apps/desktop/src-tauri/src/production_helper.rs',
                 'apps/desktop/src-tauri/src/production_parent_driver.rs',
                 'crates/lanvox-video/src/linux_raw_capture.rs']
+    if noarm is not None:
+        required += ['apps/desktop/src-tauri/src/bin/lanvox-production-noarm-qualification.rs',
+                     'apps/desktop/src-tauri/src/production_noarm_parent.rs',
+                     'apps/desktop/src-tauri/src/production_noarm_wire.rs',
+                     'apps/desktop/src-tauri/src/production_noarm_qualification_test.rs',
+                     'scripts/pipewire-qualification/coordinate-noarm.py']
     require(all(name in sources for name in required), 'qualification closure must be tracked/indexed in isolated source')
     require(args.source_identity.is_file(), 'main package full source-identity.json required')
     package_sources = json.loads(args.source_identity.read_text(encoding='utf-8'))
@@ -131,6 +142,9 @@ def main():
               'test_build_json_sha256': sha(args.test_build_json), 'source_build_json_sha256': sha(args.source_build_json),
               'git_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip(),
               'source_hashes': sources, 'source_index': index}
+    if noarm is not None:
+        report.update(noarm_binary=str(fixed / 'lanvox-production-noarm-qualification'),
+                      noarm_sha256=sha(noarm), noarm_build_json_sha256=sha(args.noarm_build_json))
     with args.output.open('x', encoding='utf-8') as stream:
         json.dump(report, stream, indent=2); stream.write('\n')
 

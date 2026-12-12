@@ -293,6 +293,8 @@ def main():
                     "apps/desktop/src-tauri/src/linux_portal_parent.rs",
                     "apps/desktop/src-tauri/src/linux_portal_request.rs",
                     "apps/desktop/src-tauri/src/linux_portal_request_tests.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_cleanup_evidence.rs",
+                    "apps/desktop/src-tauri/src/linux_portal_cleanup_proof.rs",
                     "scripts/test-linux-portal-request.sh",
                 ])
             if args.native_init:

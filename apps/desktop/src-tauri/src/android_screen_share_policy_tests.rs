@@ -55,7 +55,9 @@ impl Fixture {
         let java = Arc::new(JavaScheduling::default());
         // Omit setup's repeating timer; drive actual supervise at exact barriers.
         assert!(manager.native.set(java.clone()).is_ok());
-        assert!(manager.status().can_start);
+        // The real voice task can briefly hold the core write lock. Status uses
+        // try_read and conservatively reports unavailable until it is released.
+        progress(|| manager.status().can_start).await;
         Self { manager, engine, java }
     }
     fn config(&self) -> AndroidScreenShareConfig {

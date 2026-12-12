@@ -2,6 +2,8 @@ mod game_audio;
 pub use game_audio::{GameAudioPreparation, GameAudioReceiverStatus, LocalGameAudioLease};
 mod hud_projection;
 pub use hud_projection::{DesktopHudBinding, DesktopHudProjection};
+mod local_stream_retirement;
+pub use local_stream_retirement::{LocalStreamRetirement, LocalStreamRetirementError};
 mod member_bridge;
 mod member_sync;
 mod native_screen_share;
@@ -59,6 +61,8 @@ const MAX_LOG_ENTRIES: usize = 100;
 /// create it; callbacks retain a clone rather than reconstructing identifiers.
 #[derive(Debug, Clone)]
 pub struct LocalStreamLease {
+    // Original state identity only; not a new owner or source authority.
+    owner: std::sync::Weak<RwLock<EngineState>>,
     room_generation: [u8; 16],
     stream_generation: u64,
     frame_timeline: lanvox_video::FrameTimeline,
@@ -1548,6 +1552,7 @@ impl LanVoxEngine {
         };
         state.local_stream_generation = stream_generation;
         let lease = LocalStreamLease {
+            owner: Arc::downgrade(&self.state),
             room_generation,
             stream_generation,
             frame_timeline: state.local_frame_timeline.clone(),
@@ -1625,19 +1630,7 @@ impl LanVoxEngine {
         let Some(mut state) = self.stream_authority_state() else {
             return false;
         };
-        if !state.stream_lease_is_current(lease) {
-            return false;
-        }
-        state.local_stream_lease = None;
-        match state.set_local_stream(None) {
-            Some(changed) => {
-                if changed {
-                    state.publish(&self.snapshots_tx);
-                }
-                true
-            }
-            None => false,
-        }
+        self.stop_local_stream_in_state(&mut state, lease)
     }
 
     /// Resize keeps the old room/current identity pending, so a new keyframe

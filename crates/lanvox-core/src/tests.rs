@@ -7,6 +7,8 @@ use tokio::time::timeout;
 
 #[path = "hud_projection_tests.rs"]
 mod desktop_hud_projection_tests;
+#[path = "local_stream_retirement_tests.rs"]
+mod local_stream_retirement_tests;
 #[path = "native_screen_share_tests.rs"]
 mod native_screen_share_tests;
 

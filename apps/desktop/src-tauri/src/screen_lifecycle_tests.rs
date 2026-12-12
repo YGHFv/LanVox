@@ -36,7 +36,7 @@ impl NetworkAdapter for LocalRoomAdapter {
     }
 }
 
-async fn joined_state() -> AppState {
+pub(super) async fn joined_state() -> AppState {
     let engine = Arc::new(LanVoxEngine::new(
         Arc::new(LocalRoomAdapter(tokio::sync::broadcast::channel(8).0)),
         Default::default(),
@@ -269,7 +269,7 @@ async fn saturated_forward_queue_skips_before_capture_and_resumes_with_a_keyfram
         sender,
         keyframe_requested: Arc::new(AtomicBool::new(false)),
         publication: None,
-        worker: tokio::spawn(std::future::pending()),
+        worker: Some(tokio::spawn(std::future::pending())),
     };
     let packetizer = ScreenShareManager::default()
         .forwarding_packetizer()
@@ -302,7 +302,7 @@ async fn screen_share_restart_keeps_the_forwarding_packet_sequence() {
             sender,
             keyframe_requested: Arc::new(AtomicBool::new(false)),
             publication: None,
-            worker: tokio::spawn(std::future::pending()),
+            worker: Some(tokio::spawn(std::future::pending())),
         };
         manager
             .start_with_capturer(
@@ -736,3 +736,7 @@ fn strict_preview_never_treats_missing_or_retired_stamp_as_legacy() {
     snapshot.stamp = None;
     assert!(!snapshot.is_current());
 }
+
+include!("media_retirement_tests.rs");
+
+include!("media_caller_tests.rs");

@@ -27,7 +27,7 @@ static SESSION_OUTSTANDING: AtomicUsize = AtomicUsize::new(0);
 
 // Independent from parent admission: also bounds incomplete cleanup futures.
 pub(super) struct SessionPermit {
-    _private: (),
+    receipt_identity: Arc<()>,
 }
 impl SessionPermit {
     pub(crate) fn reserve() -> Result<Self, ParentError> {
@@ -36,7 +36,9 @@ impl SessionPermit {
                 (count < SESSION_LIMIT).then_some(count + 1)
             })
             .map_err(|_| ParentError::Busy)?;
-        Ok(Self { _private: () })
+        Ok(Self {
+            receipt_identity: Arc::new(()),
+        })
     }
 }
 impl Drop for SessionPermit {
@@ -166,7 +168,68 @@ struct State {
     actor: Option<ActorCompletion>,
 }
 
+/// Does not include media join or any future manager settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OriginalCleanupStatus {
+    Pending,
+    OriginalLifecycleComplete,
+    Unconfirmed,
+}
+
+// Only original reservation/owner paths construct or write this ledger. It is
+// bound by Arc identity, not numeric portal/operation correlation or receipt text.
+struct SessionProof {
+    identity: Arc<()>,
+    connection_acquired: Option<bool>,
+    portal: Option<super::linux_portal_request::CleanupProof>,
+    final_cleanup: Option<SessionCleanup>,
+    final_child: Option<(child::ChildCleanup, ChildDisposition)>,
+}
+impl SessionProof {
+    fn new(identity: Arc<()>) -> Self {
+        Self {
+            identity,
+            connection_acquired: Some(false),
+            portal: None,
+            final_cleanup: None,
+            final_child: None,
+        }
+    }
+    fn confirms(&self, identity: &Arc<()>, cleanup: &SessionCleanup) -> bool {
+        if !Arc::ptr_eq(identity, &self.identity)
+            || self.final_cleanup.as_ref() != Some(cleanup)
+            || !matches!(
+                cleanup.parent,
+                ReleaseOutcome::Released | ReleaseOutcome::WindowGone
+            )
+        {
+            return false;
+        }
+        let connection = match self.connection_acquired {
+            Some(false) => cleanup.connection_closed.is_none() && self.portal.is_none(),
+            Some(true) => cleanup.connection_closed == Some(true),
+            None => false,
+        };
+        connection
+            && match (&self.portal, cleanup.portal) {
+                (None, None) => true, // true original never-started phase
+                (Some(proof), Some(Ok(PortalJoinOutcome::Joined(outcome)))) => {
+                    proof.confirms(&outcome)
+                }
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChildDisposition {
+    NotLaunched,
+    OriginalOwnerReturned,
+}
+
 struct Shared {
+    receipt_identity: Arc<()>,
+    cleanup_proof: Mutex<SessionProof>,
     authority: Option<CaptureAuthority>,
     state: Mutex<State>,
     changed: watch::Sender<()>,
@@ -174,6 +237,25 @@ struct Shared {
 }
 
 impl Shared {
+    fn cleanup_confirmed(&self, cleanup: &SessionCleanup) -> bool {
+        self.cleanup_proof
+            .lock()
+            .unwrap()
+            .confirms(&self.receipt_identity, cleanup)
+    }
+    fn record_child(
+        &self,
+        cleanup: child::ChildCleanup,
+        disposition: ChildDisposition,
+    ) -> child::ChildCleanup {
+        let mut proof = self.cleanup_proof.lock().unwrap();
+        assert!(
+            proof.final_child.is_none(),
+            "original child completed twice"
+        );
+        proof.final_child = Some((cleanup, disposition));
+        cleanup
+    }
     fn end(&self, reason: EndReason) -> EndReason {
         authority::invalidate(&self.authority);
         let reason = {
@@ -325,10 +407,24 @@ pub(super) struct OwnedPortalSession {
 /// retried. Cloning this capability cannot cancel, release, or abort the owner.
 #[derive(Clone)]
 pub(super) struct SessionCompletion {
+    shared: Arc<Shared>,
+    custody: CustodyObservation,
     owner: RetainedTask<SessionCleanup>,
 }
 
 impl SessionCompletion {
+    pub fn original_cleanup_status(&self) -> OriginalCleanupStatus {
+        match self.owner.snapshot() {
+            None => OriginalCleanupStatus::Pending,
+            Some(Ok(cleanup))
+                if self.custody.snapshot() == CustodyState::Completed
+                    && self.shared.cleanup_confirmed(&cleanup) =>
+            {
+                OriginalCleanupStatus::OriginalLifecycleComplete
+            }
+            Some(_) => OriginalCleanupStatus::Unconfirmed,
+        }
+    }
     pub fn snapshot(&self) -> Option<Result<SessionCleanup, WorkerFailure>> {
         self.owner.snapshot()
     }
@@ -345,6 +441,8 @@ impl OwnedPortalSession {
 
     pub fn observe_cleanup(&self) -> SessionCompletion {
         SessionCompletion {
+            shared: self.shared.clone(),
+            custody: self.custody.clone(),
             owner: self.owner.clone(),
         }
     }
@@ -381,7 +479,10 @@ impl OwnedPortalSession {
     ) -> Self {
         let authority = parent.authority();
         let (cancel, cancellation) = watch::channel(false);
+        let receipt_identity = permit.receipt_identity.clone();
         let shared = Arc::new(Shared {
+            cleanup_proof: Mutex::new(SessionProof::new(receipt_identity.clone())),
+            receipt_identity,
             authority: authority.clone(),
             state: Mutex::new(State {
                 status: SessionStatus::AcquiringParent,
@@ -505,12 +606,18 @@ impl SessionResources {
             state.portal = None;
             state.actor = None;
         }
-        SessionCleanup {
+        let cleanup = SessionCleanup {
             reason,
             portal,
             connection_closed,
             parent,
-        }
+        };
+        let mut proof = shared.cleanup_proof.lock().unwrap();
+        assert!(
+            proof.final_cleanup.replace(cleanup).is_none(),
+            "original Session completed twice"
+        );
+        cleanup
     }
 }
 
@@ -576,6 +683,11 @@ impl Owner {
             .as_mut()
             .expect("owned acquisition resources")
             .connection = Some(connection.clone());
+        self.shared
+            .cleanup_proof
+            .lock()
+            .unwrap()
+            .connection_acquired = Some(true);
         if let Some(reason) = self.shared.recorded_failure() {
             return Err(reason);
         }
@@ -587,6 +699,7 @@ impl Owner {
             Ok(operation) => operation,
             Err(error) => return Err(EndReason::Portal(error)),
         };
+        self.shared.cleanup_proof.lock().unwrap().portal = Some(operation.cleanup_proof());
         let mut observation = operation.observe();
         let mut completion = operation.observe_completion();
         {
@@ -712,6 +825,5 @@ pub(super) fn reserve_test_session() -> Result<SessionPermit, ParentError> {
 #[path = "linux_portal_session_tests.rs"]
 mod tests;
 
-#[cfg(all(test, feature = "fd-import-fixture"))]
 #[path = "linux_portal_session_child.rs"]
 pub(super) mod child;

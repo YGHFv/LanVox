@@ -396,6 +396,7 @@ impl LanVoxEngine {
                 .take();
             preparation.share.retire();
             let share = LocalStreamLease {
+                owner: Arc::downgrade(&self.state),
                 room_generation: preparation.share.room_generation,
                 stream_generation,
                 frame_timeline: state.local_frame_timeline.clone(),

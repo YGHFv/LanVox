@@ -11,6 +11,8 @@ pub enum CaptureSourceKind {
     Monitor,
     /// Only instantiated for a native, consented Android projection operation.
     AndroidProjection,
+    /// Only instantiated by the original Linux portal operation coordinator.
+    LinuxPortal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

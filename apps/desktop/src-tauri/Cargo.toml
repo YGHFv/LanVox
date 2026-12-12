@@ -113,3 +113,10 @@ path = "src/bin/lanvox-production-source-qualification.rs"
 required-features = ["native-source-fixture"]
 test = false
 bench = false
+
+[[bin]]
+name = "lanvox-production-noarm-qualification"
+path = "src/bin/lanvox-production-noarm-qualification.rs"
+required-features = ["native-source-fixture"]
+test = false
+bench = false

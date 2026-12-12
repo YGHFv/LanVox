@@ -1,4 +1,5 @@
-//! Diagnostic-gated child-safe custody; not portal or async cleanup completion.
+//! Original child-safe custody shared by production and finite diagnostics.
+//! Child custody alone is not portal or async cleanup completion.
 #![allow(dead_code)]
 
 use super::linux_child_lifetime::{CleanupReceipt, Observation, Owner, Plan, State};
@@ -245,8 +246,7 @@ pub(super) fn start<T: Send + 'static>(
 #[path = "linux_child_escrow_tests.rs"]
 mod tests;
 
-// Concrete diagnostic operation, never a callback or generic mutable accessor.
-#[cfg(all(test, feature = "fd-import-fixture"))]
+// Concrete original import operation; no callback or generic mutable accessor.
 impl CleanupObserver<super::linux_portal_session::child::PortalChildBundle> {
     pub(super) fn queue_portal_import(
         &self,
@@ -488,8 +488,6 @@ enum FrameCommand {
     FinishStop,
 }
 
-#[cfg(all(test, feature = "fd-import-fixture"))]
 #[path = "production_parent_escrow.rs"]
 mod production;
-#[cfg(all(test, feature = "fd-import-fixture"))]
 pub(crate) use production::{FixedPortalFinalizer, PortalLiveInstall};

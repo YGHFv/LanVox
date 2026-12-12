@@ -1,6 +1,122 @@
 # 项目现状、后续功能与优化计划
 
-## 当前进展（2026-12-12）：P1 连续后端源码接入，实际资格未完成
+## 当前补正（2026-12-12）：M2 新增测试计数与下一验收范围
+
+M2 候选合同所列新增14项是测试函数总数：10项Linux专属应用测试、2项跨平台应用测试、2项video crate测试。下方历史段的“M2新增14项Linux app测试”范围不准确，应按此口径阅读。普通Linux应用中相关manager3、policy9、media6、caller Linux1共19项，包含9项旧测试；不能把19项或14项当作新同一测试组的运行结果。当前Windows134项成功仅覆盖其中可在Windows注册的应用用例，不能证明10项Linux专属测试或video crate用例已在本轮执行。
+
+真实manager取消资格 `linux_portal_request::tests::private_x11_original_manager_pending_picker_cancel` 已注册为ignored，并需要native-frame-fixture、root-owned安装来源绑定及私有bus/Xvfb；现有runner/workflow尚未选择它。后续先取得本66路径精确提交的hosted Linux默认测试、严格lint和既有installed捕获矩阵，再以单独有限切片接入该manager取消资格。成功选择后的首帧前停止、首IDR后停止，仍需通过原manager取得portal cleanup与媒体退休两个独立收据；真实已认证peer接收及实际command/controller用户路径另待验收。已有媒体组件和绕过manager的P1正例不能合计为该链成功。
+
+本补正只新增两份文档当前说明，其余64份源码与已审查、已归档的3a基线功能组合字节相同，保留原验证与历史内容。精确基线CI48909270662在记录时Windows、Android、Docker成功，Linux已通过应用/严格lint/生命周期/普通Debian/helper显式链接测试，opt-in捕获包审计仍进行中，installed正例尚未确认。这些基线结果不为尚未推送的功能组合授予资格。`PRODUCT_ENABLED=false`、`can_start=false`，P1–P4仍未完成。
+
+
+## 当前组合（2026-12-12）：修正 Android 正向预留等待，保留 M2/Stop/noarm 功能组合
+
+当前隔离组合基于已普通推送并经 GitHub 分支 API 核实的 `3a38953ba67fcf57633a92fe054ef3a2c9437958`。该窄提交只修改 Android resize policy 测试：两次正向预留复用原 3 秒异步 progress/yield 边界，逐次核对原 operation 仍为 current、gate 未终结、generation 相同，并要求真实 Some nonce；错误、状态变化或超时仍失败。原过期 generation、旧 ticket、旧像素和 Drop 断言保持，并补充新旧 nonce 不同。它没有修改生产锁、pacing、authority、JNI 或 nonce 逻辑。
+
+此前精确 `87662f4` 的 [CI 48906033201](https://github.com/YGHFv/LanVox/actions/runs/48906033201) 已完整审计结束：Windows、Android、Docker 成功，Linux step18 的 resize policy 测试第 309 行对 fresh reserve 的 None 解包，175 passed / 1 failed / 8 ignored，7.12 秒。该运行未记录 None 的具体内部返回分支，不能据此断言确定的锁竞争根因。源码检查确认真实 reserve 为非阻塞接口，状态锁忙可返回 None，因此测试原单次正向成功假设不成立。Linux 独立生命周期诊断通过，但 vault、打包、安装 binder、constructor 及三个 live 正例均跳过，启动次数为零；876 清理后 raw Closed 通知修复仍未获得实际安装路径资格。该失败原日志和完整审计已本地归档，不改写为成功。
+
+新窄提交的 [CI 48909270662](https://github.com/YGHFv/LanVox/actions/runs/48909270662) 在本段记录时运行中，由唯一审计监控跟踪；不包含本地 M2/Stop/noarm 组合。窄提交本地真实 Windows app119/0/6、严格全目标 Clippy14.09秒、fmt/diff 和独立源码、28记录归档、452项索引审查通过。当前新组合正常应用旧组合65份原字节文件，并以876为共同祖先对Android测试文件完成无冲突三方合并，保留新resize修正与旧Fixture状态等待。旧工作树、原66路径归档和其原始历史快照保持不变。
+
+当前新组合实际 Windows 应用测试134通过、0失败、6忽略（8.72秒），包括合并后的真实Android manager与媒体退休用例；严格 native-frame-fixture 全目标 lint、fmt/diff 的最终结果另行绑定主控验证记录。首次以旧版PowerShell启动时，正常Cargo stderr被当成脚本异常而提前停止，没有完成测试；原错误记录保留，确认无遗留编译后由PowerShell7执行同一脚本。Linux GTK、Session异步接线、M2专属manager、Stop/noarm和安装helper未因此获得编译或运行资格。
+
+除了新Android测试合并和本段文档外，其余源字节与已审查旧66组合相同。旧43组件测试/严格Clippy、核心160项、前端25组、Linux video145项等证据仅覆盖原各自子集，不合计为新的端到端成功。M2真实manager、三个commands、精确媒体lease/H264/forwarder接线、故障/inflight和Stop/noarm资格工具保留；portal cleanup与媒体退休仍须分别取证。Stop须真实观察Slot WouldBlock、撤权而child Running、原ChildFinished先于holder释放及正常join；noarm须真实STREAMING、零native dequeue/queue/copy/error、独立source filled与原wait/cleanup，不代表完整parent NoCredit/Ping。
+
+`PRODUCT_ENABLED=false`、`can_start=false`，P1–P4 未完成。完整 Linux GTK/manager编译、M2 Linux测试、三个连续正例、完整故障矩阵、媒体双清理与真实peer、P3 X11双端、P4 Wayland/resize、设备和性能验收继续pending。新精确CI完整审计闭合前不推送后续组合；主控遵守资源窗口串行验证，独立审查、本地源码归档后仅普通推送源码。以下为原历史快照，按各自记录时点阅读，不替代本段当前事实。
+
+
+## 当前组合（2026-12-12）：保留清理后的原关闭通知，M2/Stop/noarm 继续验证
+
+当前隔离组合以已普通推送的 `87662f4db212172cc3c3a33443308964d3ca667c` 为基线。该窄提交在原异步资源清理返回后、原 binding/admission 释放前，按实际结束原因发表固定的 raw `Closed` 通知；保留原 authority 撤权、首个关闭原因、事件只发一次、原 ticket custody 与锁外回调。它覆盖存在 production binding 的路径；`production_frame: None` 的早期失败不在该通知保证范围内。旧 66 路径工作树和归档保持原样，本轮正常应用 64 份原字节文件，并对两个重叠文件作以 f2 为共同祖先的三方合并，保留新通知和两项回归以及原 M2、fault/inflight、Stop/noarm 逻辑。
+
+此前精确 f2 的 [CI 48901182232](https://github.com/YGHFv/LanVox/actions/runs/48901182232) 已结束：Windows、Android、Docker 成功，Linux step32 在 `production_live_qualification_test.rs:236` 的 raw `Closed` 观察计数断言失败。实际父子 native constructor 编译、链接、运行检查通过，static 已跨过严格 Linked、静态观察及失败断言之前的原 helper reaped、Session/custody 清理检查；没有完成整个 static 正例，BGRx/RGBx 未启动，source 正常 stop/wait0 未执行并由 rescue 收尾。该计数不等于 portal Session.Close，既有失败不改写为成功。
+
+新窄提交的 [CI 48906033201](https://github.com/YGHFv/LanVox/actions/runs/48906033201) 在本段记录时正在运行，由唯一审计监控跟踪；尚无完整运行结论，且不包含本地 M2/Stop/noarm 组合。窄修复本地 43 项真实 binding/control/pixel/transport 测试、严格 Clippy、fmt 与独立源码及归档审查已通过。本次合并后相同组件又通过 43 项测试（0 失败、0 ignored，0.29 秒）和全目标严格 Clippy（6.52 秒）、app fmt；45 份原源码副本与 86 项 registry 依赖身份均核对实际 app lock。隔离验证配置遗漏原 feature 名声明所导致的首次 lint 失败原日志保留，补齐声明后通过，未修改生产源码。这些组件结果不编译或执行 Session 异步接线、GTK、完整 custody Slot 或 native fixture 故障路径。
+
+其余 Rust/前端源字节保持原组合；已有 Windows app134/0/6、core160/0/0、前端25组与独立 Linux video145/0/0 等结果仅覆盖各自原源码子集。本轮不把这些历史组件结果合计为新的端到端成功。M2 实际 manager 与三个 commands、精确媒体 lease/H264/forwarder 接线保留；原 portal cleanup 与媒体退休仍须分别取得证据。Stop 必须实际观察 Slot WouldBlock、撤权而 child Running、原 ChildFinished 先于 holder 释放及正常 join；noarm 必须取得真实 STREAMING、零 native dequeue/queue/copy/error、独立 source filled 与原 wait/cleanup，仍不代表完整 parent NoCredit/Ping。
+
+`PRODUCT_ENABLED=false`、`can_start=false`，P1–P4 未完成。完整 Linux GTK/manager 编译、M2 Linux 专属测试、三个连续正例、完整故障矩阵、媒体双清理与真实 peer、P3 X11 双端、P4 Wayland/resize、设备和性能验收继续 pending。新精确 CI 全部审计闭合前不再推送；主控按资源门槛串行验证，独立审查和本地归档后仅普通推送源码。以下各段为原历史快照，其当时的“当前”及 CI 待定描述不替代本段事实。
+
+
+## 当前集成（2026-12-12）：M2、Stop 与 noarm 接到已推送 PID 修复基线
+
+当前隔离组合以 `f2b11e2c431cc1cab0b17452723b0162395166cc` 为基线，保留已普通推送的真实 native constructor `app.process.id` 修复及父/子进程实际构造回归。此前以 390 为基线的 66 路径组合已完成本地源码归档和独立完整性审查；本轮将其 65 个非 workflow 路径正常应用到新基线，再单独合并 workflow，保留构造回归在严格安装检查、binder 之后和三个连续正例之前执行。旧归档与下文历史时点记录保持原样。
+
+精确 f2b 的 [CI 48901182232](https://github.com/YGHFv/LanVox/actions/runs/48901182232) 在本段记录时仍在运行，结论尚未取得。该 CI 只验证已推送的窄修复基线，不包含本地 M2/Stop/noarm 组合。此前 390 的 Linux 失败仍保留：实际 registry 缺少 `app.process.id`，其余五个严格条件匹配。新 PID 属性只用于来源关联，不能授予 wait、kill 或 FD import 权限；provider 原六条件、EPROTO、固定安装 profile 和来源绑定不变。构造函数局部成功也不能替代服务 registry 接受、三个连续正例及原正常 wait/cleanup。
+
+本组合的 Rust/前端源码与已审查的 66 路径归档保持相同，仅 workflow 与这两份当前说明更新；Windows app134/0/6、native-frame 全目标严格 Clippy、core160/0/0、前端25组及独立 Linux video145/0/0 的已有结果只覆盖各自原精确源码子集，不合计为新的端到端结果。窄 PID 修复已通过真实固定头文件的严格 C syntax 与 shell 失败传播检查；本地没有 PipeWire 链接/运行环境。完整 Linux GTK/manager 编译、M2 的 Linux 专属测试、control/inflight/Stop/noarm 实际运行及同一精确提交的全部 CI 仍须取得。
+
+M2 保留实际 manager 三 commands、原 Session/authority/唯一 Owner、精确 lease、H264 worker 与 forwarder/QUIC permit。Stop 资格要求实际 Slot WouldBlock、撤权且 child Running、原 ChildFinished 先于 holder 释放及正常 join；noarm 要求至少三秒真实 STREAMING、零 native dequeue/queue/copy/error、独立 source filled 和原 wait/cleanup。原 portal 清理与媒体退休是两个独立门槛；noarm 仍不能覆盖完整 parent NoCredit/Ping。`PRODUCT_ENABLED=false`、`can_start=false`，P1 故障矩阵、M2 双清理与真实 peer、P3 X11 双端、P4 Wayland/resize 及设备和性能验收均未完成。主控按资源窗口串行验证、独立审查、本地归档；前一精确 CI 审计闭合后才评估下一次普通源码推送，不上传产物或绕过失败。
+
+## 当前进展（2026-12-12）：66 路径本地组合验证已收集，Linux 实际资格仍待完成
+
+截至本段记录时（2026-12-12），当前隔离源码组合以 `39055359f6e030f6e6495ff0ce1bdf8522c30203` 为基线，已正常应用原 64 路径组合与 Stop Slot contention 的 9 路径补丁，并集为 66 个变更路径。相对原 64 路径新增的两个变更路径是 `production_parent_escrow.rs` 和新 Stop 资格测试；其余为已有路径上的增量。候选与实际组合已分别独立只读审查，主控只对 escrow/inflight 两文件做格式化排版修正，未改冻结候选逻辑。该 66 路径组合本地验证已收集，等待本地归档，尚未 commit 或 push；原 64 路径归档保留当时 CI 待定的历史快照。
+
+M2 已接入实际 manager 媒体消费者及 `get_linux_screen_share_status`、`start_linux_screen_share`、`stop_linux_screen_share` 三个 commands。它继续使用原 Wry parent/Session/authority/唯一 Owner/retained cleanup、同 context 的精确 lease、原 H264 worker 与 forwarder/QUIC permit；同 Arc Key 的 reservation、严格 DTO、NotStarted 未 dispatch 事实及 ReservationUnconfirmed 的保守持有边界保留。原 portal 生命周期确认与实际媒体退休/join 是分别验收的门槛，不能从缺少 lease 或本地 bookkeeping 推断资源已清理。`PRODUCT_ENABLED=false`、`can_start=false`，Linux 捕获发现为空，固定 15fps 与远端 viewer 保留；源码接线不代表 Linux 发送已可用。
+
+Stop Slot contention 新增资格使用原 partial-frame 屏障后的独立 OS holder 持有同一原 Slot。它必须经原 `ProductionOperation.cancel` 唤醒 Session，实际一次 Stop 的 `try_lock` 返回 WouldBlock，并在该分支同时观察原 child 仍 Running、authority 已撤销；原 ChildFinished 的真实 wait 收据必须先于显式释放 holder，正常 join 且未触发 rescue，随后原 finalizer、held Session.Close、异步 cleanup 和同 operation 分类均须完成。测试不改原 credit/Ping/health/hardstop 截止，不借 Drop 构造成功；真实 Running 调度竞态尚未验证。workflow 保持三个正例→control-disconnect→inflight-revoke→Stop Slot contention→noarm 最后串行执行，七项 selection artifact、严格安装与完整 Git 来源绑定不变。noarm 要求至少三秒真实 native STREAMING、零 dequeue/queue/copy/error、独立 provider filled 大于零及原 wait/cleanup；它仍不是完整生产 parent 的 NoCredit/Ping 资格。这些都是已实现、尚待真实 Linux 执行的验收条件。
+
+主控对本次精确 66 路径组合的 Windows session 94902 已收集 exit0：app `native-frame-fixture` 全目标严格 Clippy 通过，Cargo 用时 17.82 秒（命令 elapsed 18.16 秒）；完整 app 测试 134 通过、0 失败、6 ignored，测试 3.24 秒、构建 30.86 秒。fmt 初次仅报告 escrow/inflight 两处排版，主控格式化后其余 64 项 raw 字节保持初始组合。静态检查通过 Python 五文件、两个内嵌 Python、actionlint（关闭 shellcheck）、三段实际 bash 语法及 diff 检查；native/provider/header/共享 C 判定回归源码仍与精确 390 相同。这些是 Windows 组件或静态结果，不是新 native C 执行，也没有编译或运行本组合 Linux 专属 manager/Stop/noarm 路径。此前 Windows core 160/0/0 的原源码子集保持不变，本轮没有重跑 core，不累加为新的端到端覆盖。
+
+精确 390 的 [CI 48894205917](https://github.com/YGHFv/LanVox/actions/runs/48894205917) 已由独立审计闭合：Windows、Android、Docker 成功，Linux 在 step32 失败。实际 source stderr 为 `mismatch_mask=16 missing_mask=16 invalid_pid=0`，随后 `production-provider.c:596` 以 EPROTO（errno71）拒绝。共享判定表证明该次原过滤节点缺少 `app.process.id` 属性，其他五个条件匹配；不是已存在但非法的 PID。该证据只定位了实际失败属性，不能据此推断成功的 Linked/live 阶段或正常等待、清理。
+
+该次 CI 的严格安装检查、451 个完整 Git blob 的 package/binder 来源身份、source 七库/helper 五库及实际 helper executable 身份检查通过；static12s 启动一次、成功为零，BGRx/RGBx 两例均未启动，没有取得连续正例的正常 helper/provider wait 和原 Session cleanup 资格。source_wait=false、source_rescue_kill=true 仍按失败保留。原共享 C predicate 与 maps14 回归通过不把该次正例改成成功。这个 CI 只绑定远端精确 390，不包含本地 66 路径组合。
+
+针对缺失属性的 `p1-app-process-id-candidate` 三路径窄修复已另行准备，但在本段记录时不在当前 66 路径组合内，也未推送。不能写成缺失属性已修复、registry 已实际导出该属性或新运行资格已通过；后续须独立审查/集成并保持 provider 原六条件和 EPROTO 拒绝，重新取得原真实路径证据。
+
+当前 66 路径组合的完整 Linux GTK/helper/manager 编译、M2 新增 14 项 Linux app 测试、三个连续正例、control/inflight/Stop/noarm 实际执行及完整 P1 必要故障矩阵均未完成；真实 portal cleanup 与媒体退休双门槛、QUIC peer 接收、P3 X11 双端/真实包、P4 原生 Wayland/resize、设备与长期性能继续 pending。P1–P4 均未完成，产品保持关闭。下文“64 路径组合”及更早前缀均为历史时点记录，其 CI 待定或候选归属描述不替代本段的当前事实。
+
+## 历史组合（390 + M2/noarm 64 路径，2026-12-12）：当时本地验证与 CI 待定快照
+
+当前待归档组合以 `39055359f6e030f6e6495ff0ce1bdf8522c30203` 为基线，已正常合并 M2 与 noarm，输入工作树有 64 个变更路径；相对历史 `8a896c2` 的完整并集为 68 个路径。390 中并集之外的 provider 身份诊断、私有判定 header、C 回归及 voice 前置修复四个路径已跟踪提交；390 的普通源码推送成功，远端 API 已确认精确提交。[CI 48894205917](https://github.com/YGHFv/LanVox/actions/runs/48894205917) 四 job 正在运行，当前结果未知，不能记为通过；该 CI 也不代表尚未提交的 64 路径组合资格。
+
+M2 已接通实际 manager 媒体消费者及三个已注册 commands：`get_linux_screen_share_status`、`start_linux_screen_share`、`stop_linux_screen_share`。它复用原 Wry parent/Session/authority/唯一 Owner/retained cleanup，原 raw CPU 捕获经同 context 的精确 lease、H264 worker 和原 forwarder/QUIC permit 进入真实媒体路径；主窗口授权、房间/用户/context 与严格 u64 DTO 保留。产品门禁仍为 `PRODUCT_ENABLED=false`、`can_start=false`，Linux 捕获发现为空；实现接线不能写成 Linux 发送已可用。
+
+同 Arc Key 与 operation 的 reservation 清理保持原 state→screen 锁序。`NotStarted` 只投影同 instance/op/context、未发生原 Session dispatch 的合法准备失败或取消，保持 stopped/not_started、publication none、can_start false；客户端严格限制 preparing/stopping 转移，已观察 dispatch 后不得以该终态解除锁定。它不等于 portal 远端确认或媒体 join。`ReservationUnconfirmed` 对可能已发生内部副作用而未取得精确 lease 的原 raw 资源继续保守持有，不能从 `Option<LocalStreamLease>::None` 推断 NeverReserved 或许可重启。
+
+native-noarm 已通过 12 路径最小残余补丁纳入本次组合，原 M2 production/finite 骨架保持，新增 app fixture 状态仅在 `all(test, native-frame-fixture)` 下接线，普通 Linux 产品不依赖该测试路径。资格仍要求同原 Session/remote/source、固定 native C/profile、至少三秒真实 STREAMING step 的零 dequeue/queue/copy/error counters、独立 provider filled 大于零，以及唯一原 Owner 的真实 wait、held Close 与异步 cleanup。workflow 保留 390 C 回归与 maps14，复用原 target/testbin，校验七项 selection artifact，并按三正例→control-disconnect→inflight-revoke→noarm 最后串行运行。这些是已实现但待实际执行的验收条件，不是完整生产 parent 的 NoCredit/Ping 资格。
+
+新 M2-on390 原 core 已取得主控实际测试 160 通过、0 失败、0 ignored（44.35 秒），全目标严格 Clippy 通过（13.87 秒），包含精确 390 voice 前置修复；这属于 Windows core 组件结果。当前 64 路径组合的主控 session 47459 已正常结束并收集 exit0：workspace/app fmt 通过且无源码变更，Windows app native-frame 全目标严格 Clippy 通过（17.96 秒），完整 app 测试 134 通过、0 失败、6 交互 ignored（7.80 秒）。这些是本次精确组合的本地 Windows 验证结果，仍不覆盖 Linux GTK/manager/noarm 实际运行。
+
+此前对应精确源码字节的组件结果继续保留：Windows Tauri 134/0/6、视频 161/0/3 及两项 compile-fail 文档测试；Linux 独立视频/proto 145/0/0、两项 compile-fail 文档测试及全目标严格 Clippy；前端 25 组 awaited controller 回归、完整严格 TypeScript 与 Vite 构建。它们分别只覆盖原记录中的源码身份和执行范围，不覆盖本次完整 Linux GTK app/manager 或全链路；viewer 与固定 15fps 保留。
+
+旧 `8a896c2` 的 CI 48886901618 仍是 Android/Docker 成功、Windows 初始 PCM 前置失败、Linux 原 `production-provider.c:599` 节点身份六条件合取拒绝。390 只加入同语义固定 bitmask 诊断与原共享判定回归，未放宽任何匹配；APP_PROCESS_ID 仍只是静态候选，不是已经证明的实际失败位。旧 maps14、安装/binder449、source七库/helper五库检查通过及 static12s 零成功的边界不改变，旧失败不回填成功。
+
+完整 Linux GTK/manager 编译、M2 新增 14 项 Linux app 测试、live 三正例、native-noarm 实际执行、P1 撤权与 Stop 争用/runtime/wait-loss/ECHILD/data fault/fullparent NoCredit 必要矩阵，以及 P2 原 portal cleanup 与媒体退休双门槛和真实 peer 接收资格仍未完成。P3 X11 双端与真实包验收、P4 原生 Wayland/resize、设备和长期性能继续 pending。P1–P4 均未完成，产品保持关闭。下文原 M2 与更早组合均标为历史，其当时的路径归属和状态不替代本段当前事实。
+
+## 历史组合（8a896c2 + M2 56 路径，2026-12-12）：客户端与媒体接线验证
+
+当前待集成组合以 `8a896c2ba5342d636761474c3896e6673cd8b73d` 为基线，输入工作树包含 56 个变更路径。M2 已接入实际 manager 媒体消费者与三个已注册的 Linux 屏幕共享 commands（`get_linux_screen_share_status`、`start_linux_screen_share`、`stop_linux_screen_share`），保留主窗口授权、真实房间/用户/context 约束和严格十进制 u64 DTO。产品门禁仍为 `PRODUCT_ENABLED=false`、`can_start=false`，Linux 捕获发现为空；源码接线与组件检查不能表述为 Linux 发送已可用。
+
+实际消费者复用原 Wry parent、Session、authority、唯一 Owner 和 retained cleanup：原 raw CPU 捕获经原 context 的精确 lease 进入 H264 worker，再交给原 forwarder/QUIC 的精确 permit。manager 在原 state→screen 锁域内核对同一 Arc Key 与 operation，避免旧 coordinator 清除 successor reservation。`NotStarted` 仅表示同 instance/op/context 的准备在 Session dispatch 之前失败或被取消；其投影为 stopped/not_started、publication none、can_start false，原因保留 unavailable 或 user_stopped，不等于 portal 远端确认或媒体 join。`ReservationUnconfirmed` 保守持有可能已发生内部副作用的原 raw 资源；core 返回 `Option<LocalStreamLease>::None` 不能证明 NeverReserved，也不能据此放行重启。
+
+客户端已组合严格 DTO、有序 controller、跨 successor 的最高 operation 下界及 observed-dispatch latch。not_started 只接受已知同操作的合法 preparing/stopping 终态，旧操作迟到、未知/null 操作、已进入实际 dispatch 阶段后退回 not_started 均不能解除锁定。主控已实际通过原 14 组加新增 11 组、合计 25 组 awaited controller 回归，以及完整严格 TypeScript 编译和 Vite 构建；原 viewer 与固定 15fps 参数保留。这些结果不替代媒体双 join 或远端收流资格。
+
+本地 Windows Tauri 测试为 134 通过、0 失败、6 交互 ignored（8.22 秒），视频测试为 161 通过、0 失败、3 ignored（2.32 秒），另两项 compile-fail 文档测试通过（0.37 秒）。Linux 独立视频/proto 全源码检查已最终归档：34 个源码文件、82 个 registry 包版本与 checksum 对齐实际 app lock，145 项测试通过（3.90 秒）、两项 compile-fail 文档测试通过（2.51 秒），全目标严格 Clippy 通过（188 秒）。该 Linux 结果不覆盖 GTK app、manager 编译或运行；M2 的 14 项新增 Linux app 测试仍待完整环境执行。
+
+精确旧提交 `8a896c2` 的 [CI 48886901618](https://github.com/YGHFv/LanVox/actions/runs/48886901618) 四 job 已结束：Android/Docker 成功，Windows 因 stop/rebind 之前的初始 PCM 前置断言失败，Linux 在 `production-provider.c:599` 节点身份六条件合取处以 EPROTO 拒绝，并出现预期 phase 不匹配。日志未区分六个失败位；APP_PROCESS_ID 仅是静态候选，不能确定为实际失败条件。该次 14 项映射回归、一次 dpkg 安装、两次严格安装检查、binder 的 449 个完整 tracked 源码身份及 source 七库/helper 五库身份检查已过，但 static12s 只启动一次、成功为零，BGRx/RGBx 未启动，没有取得正例正常 helper/provider wait 与 cleanup 资格。历史失败不回填成功。
+
+native-noarm 的 44 路径组合属于另一候选，不在本次 56 路径组合内；其三秒真实 native step、零 dequeue/queue/copy counters、独立 provider filled 与原 Session/Owner wait 契约不能记为完整生产 parent 的 NoCredit 资格。voice 单文件前置修复也属另一候选，主控本地 core 149 项通过（44.50 秒），不改变旧精确 CI 的失败结论，不归入本次组合的验证身份。
+
+P1–P4 均未完成。下一步须取得完整 Linux GTK/M2 编译和新增 14 项 app 测试、P1 实际正例与在途撤权/NoCredit/Stop 争用/runtime/wait-loss/ECHILD/data fault 必要矩阵，再完成 P2 原 portal cleanup 与媒体退休双门槛及真实 QUIC peer 接收资格。P3 X11 双端与真实包验收、P4 原生 Wayland/resize、设备和长期性能继续 pending。下文旧组合与历次“当前”段保留为历史记录，不能替代本段的当前验收边界。
+
+## 历史组合（46bf34e，2026-12-12）：连续后端撤权资格与媒体退役候选
+
+本轮基于 `46bf34e` 组合已审查的原清理证明、媒体退役凭据和独立 inflight-revoke 资格。前轮 `4bcbe98` 三平台成功，Linux 在安装校验通过后因 GTK 重复匿名 Application 注册而预热失败，provider 未启动；窄修复的新 CI 另行审计。原失败不回填成功，所有新组合 Linux 编译及安装后执行仍待精确提交验证。
+
+inflight-revoke 用同一原 assembly 的已验证 partial frame、退出 Slot 后的有限屏障及原 CaptureGate.cancel，要求实际 ingress 接受提交为零和原清理链完成。它不覆盖 full-frame 最终提交竞态、native NoCredit 零 dequeue、Stop 争用或 runtime/ECHILD。媒体候选本地 core160/Tauri130及严格 lint 通过；app 消费入口仍限测试，实际 manager/commands/15fps 客户端接线继续推进。
+
+本片在 `2b1802dc74f96c99525cb4ebaed85d629105e497` 上接入实际 control-disconnect 资格和 P2b 原生命周期清理证明。故障测试要求同一真实 helper、原 control receive 的 EOF、原 Owner wait/finalizer、Session 清理和 custody 回收；不通过手动取消制造故障结果。清理分类只读取原 operation 内保留的调用、资源阶段和身份，不能凭调用方传入的成功布尔值确认。详见 [原生命周期清理证明](LINUX-CLEANUP-PROOF.md)。
+
+| 里程碑 | 本片实现 | 验收边界与下一步 |
+| --- | --- | --- |
+| P1 连续捕获 | 原 helper/有界像素通道已有；增加实际 control-disconnect 用例并保留三个正例 | 新组合源码的完整 Linux 编译、安装和运行仍待精确 CI；NoCredit、在途撤权、data 断连及运行时/等待争用矩阵仍待完成 |
+| P2 清理与客户端 | 原 Request/Session/Child 的阶段、身份及有界因果 journal；原 operation 自读 Pending/OriginalLifecycleComplete/Unconfirmed | 原生命周期完成不等于媒体编码线程与发送任务已 join，也不等于当前 track 已退休；manager/backend commands 尚未接通 |
+| P2 前端候选 | 本地已审查严格 DTO、串行控制器、系统选择入口与远端观看复用；十三组控制器用例和完整前端构建通过 | 候选尚未接入本片，三个 Linux commands 仍未实现/注册，不计为可用 Linux 发送客户端 |
+| P3/P4 客户端验收 | 保留 X11 双端与实际包验收、原生 Wayland 和 resize 的实施顺序 | 真实桌面、长期性能与设备验证仍待执行；当前规划完成前不扩展 GitHub 参考项目研究 |
+
+精确 `43d19c8` 的 CI 三个平台成功，Linux 在安装前的 Cargo 产物选择失败；安装和三个正例均未执行。`2b1802d` 已按真实 `staticlib/cdylib/rlib` 类型修复选择并保留路径、源码和安装字节检查，其后继 CI 结果需独立记录。主控本地通过组合源码 Windows 严格 Clippy；七个原模块的 Linux 库检查不覆盖 GTK/Session/Child 或测试目标。Linux 产品系统屏幕发送继续 disabled，P1–P4 均未据此宣告完成。以下各段为历史记录。
+
+## 历史：P1 连续后端源码接入，实际资格未完成
 
 在精确源码基线 `77a1d7cfce95479fa580c4d40baa6406252164c9` 上，主控已于隔离工作树集成 P1 原 Session/原票据/同一 owner 的连续后端、真实独立 native helper、LXCTv2/LXFP 及固定配置包装源码。`native-capture-helper` 是 opt-in 构建开关，不是产品开关；Linux 系统屏幕发送仍 disabled，manager/UI 尚未接通。组件与包装使用说明见 [LINUX.md](LINUX.md)，本轮未声称阶段24C或 Linux 客户端完成。
 

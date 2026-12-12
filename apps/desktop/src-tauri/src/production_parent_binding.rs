@@ -205,9 +205,22 @@ impl ProductionFrameBinding {
         access: &DriverAccess,
     ) -> Result<Option<[u8; 64]>, ParentError> {
         self.assert_driver(access)?;
-        self.channels
-            .receive_control()
-            .map_err(ParentError::Transport)
+        #[cfg(all(test, feature = "native-frame-fixture"))]
+        if super::fault::take_control_disconnect() {
+            self.channels
+                .qualification_disconnect_control()
+                .map_err(ParentError::Transport)?;
+            super::fault::actual_shutdown_succeeded();
+        }
+        let result = self.channels.receive_control();
+        #[cfg(all(test, feature = "native-frame-fixture"))]
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::UnexpectedEof)
+        {
+            super::fault::original_control_eof();
+        }
+        result.map_err(ParentError::Transport)
     }
     pub(crate) fn send_control(
         &self,
@@ -374,6 +387,7 @@ impl ProductionFrameBinding {
         }
         // Set before validation; even malformed/partial data forbids NoFrame.
         pending.any_chunk = true;
+        #[cfg(test)]
         super::qualification::actual_chunk();
         let Some(frame) = pending
             .assembly
@@ -382,6 +396,10 @@ impl ProductionFrameBinding {
             .push(record)
             .map_err(|_| ParentError::Protocol)?
         else {
+            // push succeeded: exact credit/layout/order and payload validated.
+            // Ticket and partial assembly remain in this original bundle.
+            #[cfg(all(test, feature = "native-frame-fixture"))]
+            super::inflight::validated_partial(credit.request(), credit.generation());
             return Ok(None);
         };
         let ticket = pending.ticket.take().ok_or(ParentError::Protocol)?;
@@ -407,6 +425,9 @@ impl ProductionFrameBinding {
         if !accepted {
             return Err(ParentError::Raw);
         }
+        // Count real ingress acceptance before any driver/policy late failure.
+        #[cfg(all(test, feature = "native-frame-fixture"))]
+        super::inflight::raw_accepted();
         self.submitted = self.submitted.checked_add(1).ok_or(ParentError::Protocol)?;
         let request = NonZeroU64::new(credit.request()).ok_or(ParentError::Protocol)?;
         self.retired = request.get();

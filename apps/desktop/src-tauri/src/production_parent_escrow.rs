@@ -101,8 +101,21 @@ impl CleanupObserver<PortalChildBundle> {
     /// Terminal-only named operation. Never use production_current here:
     /// original authority was already revoked, and cannot authorize new work.
     pub(crate) fn production_stop_once(&self, access: &DriverAccess) {
-        let Ok(mut contents) = self.slot.contents.try_lock() else {
-            return;
+        let mut contents = match self.slot.contents.try_lock() {
+            Ok(contents) => contents,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                #[cfg(all(test, feature = "native-frame-fixture"))]
+                crate::linux_child_lifetime::stop_slot_busy(
+                    self.child.snapshot() == State::Running,
+                    !self.slot.authority.is_current(),
+                );
+                return;
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                #[cfg(all(test, feature = "native-frame-fixture"))]
+                crate::linux_child_lifetime::stop_slot_poisoned();
+                return;
+            }
         };
         if contents.available || self.child.snapshot() != State::Running {
             return;
@@ -112,7 +125,65 @@ impl CleanupObserver<PortalChildBundle> {
         };
         // Original Slot still owns this exact bundle. A failed/late send never
         // retires its ticket or finalizes resources. Caller proceeds to kill/wait.
+        #[cfg(all(test, feature = "native-frame-fixture"))]
+        crate::linux_child_lifetime::stop_binding_entered();
         let _ = bundle.production_stop_once(access);
+    }
+    /// Fixed test holder of this original Slot; no FD/binding/ticket escapes.
+    #[cfg(all(test, feature = "native-frame-fixture"))]
+    pub(crate) fn qualification_hold_stop_slot(&self) -> Result<(), ()> {
+        let state = crate::linux_child_lifetime::stop_holder_state().ok_or(())?;
+        if !state.begin() {
+            return Err(());
+        }
+        let original = self.clone();
+        let shared = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("lanvox-stop-slot-holder".into())
+            .spawn(move || {
+                let until = Instant::now() + std::time::Duration::from_secs(3);
+                // The OS holder alone contends for this lock. Runtime never blocks.
+                let contents = loop {
+                    if shared.release_requested() || Instant::now() >= until {
+                        shared.rescue();
+                        return;
+                    }
+                    match original.slot.contents.try_lock() {
+                        Ok(contents) => break contents,
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
+                            shared.rescue();
+                            return;
+                        }
+                    }
+                };
+                if contents.available
+                    || contents.held.is_none()
+                    || !original.slot.authority.is_current()
+                    || original.child.snapshot() != State::Running
+                {
+                    shared.rescue();
+                    return;
+                }
+                shared.acquired();
+                while !shared.release_requested() {
+                    if Instant::now() >= until {
+                        shared.rescue();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                drop(contents);
+                shared.released();
+            })
+            .map_err(|_| {
+                state.rescue();
+            })?;
+        // Unique handle retained independently of the cancellable drive borrow.
+        state.install_thread(thread);
+        Ok(())
     }
     pub(crate) fn production_recheck(&self, access: &DriverAccess) -> Result<(), ParentError> {
         let mut contents = self.slot.contents.lock().map_err(|_| {

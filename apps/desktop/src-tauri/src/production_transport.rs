@@ -265,6 +265,15 @@ fn receive_control(channel: &Channel) -> io::Result<Option<[u8; CONTROL_BYTES]>>
 }
 
 impl ParentChannels {
+    /// Actual original owned endpoint, one syscall; never imports or exposes fds.
+    #[cfg(all(test, feature = "native-frame-fixture"))]
+    pub(super) fn qualification_disconnect_control(&self) -> io::Result<()> {
+        // SAFETY: exclusively owned live factory socket; shutdown retains fd custody.
+        if unsafe { libc::shutdown(self.control.0.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
     pub fn send_control(&self, bytes: &[u8; CONTROL_BYTES]) -> io::Result<()> {
         send(&self.control, bytes, &[])
     }

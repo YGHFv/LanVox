@@ -31,11 +31,11 @@ mod game_publication_tests;
 mod global_ptt;
 #[cfg(target_os = "linux")]
 mod linux_capture_authority;
-#[cfg(all(target_os = "linux", feature = "owner-lifecycle-fixture"))]
+#[cfg(target_os = "linux")]
 mod linux_child_escrow;
 #[cfg(all(target_os = "linux", feature = "fd-import-fixture"))]
 mod linux_child_import;
-#[cfg(all(target_os = "linux", feature = "owner-lifecycle-fixture"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_child_lifetime.rs"]
 mod linux_child_lifetime;
 #[cfg(target_os = "linux")]
@@ -55,10 +55,13 @@ mod linux_portal_request;
 mod linux_portal_session;
 #[cfg(target_os = "linux")]
 mod linux_retained_task;
+mod linux_screen_share_contract;
 #[cfg(all(test, target_os = "linux", feature = "native-stream-fixture"))]
 mod linux_stream_bridge;
 #[cfg(all(test, target_os = "linux", feature = "native-stream-fixture"))]
 mod linux_stream_control;
+#[cfg(any(target_os = "linux", test))]
+mod media_retirement;
 #[cfg(any(target_os = "android", test))]
 mod mobile_voice;
 mod native_overlay;
@@ -821,9 +824,17 @@ impl StreamPublication {
                 return None;
             }
             let child = source.child().ok()?;
-            let next = self
+            let Some(next) = self
                 .engine
-                .replace_local_stream_guarded(&lease, child.fence())?;
+                .replace_local_stream_guarded(&lease, child.fence())
+            else {
+                child.revoke();
+                source.revoke();
+                self.engine.stop_local_stream_fail_closed(&lease);
+                state.terminal = true;
+                state.metadata = None;
+                return None;
+            };
             *lease = next;
             if !self.engine.publish_local_stream(
                 &lease,
@@ -831,8 +842,10 @@ impl StreamPublication {
                 frame.first_frame_id,
             ) {
                 child.revoke();
+                source.revoke();
                 self.engine.stop_local_stream_fail_closed(&lease);
                 state.terminal = true;
+                state.metadata = None;
                 return None;
             }
             state.epoch = Some(stamp.clone());
@@ -843,6 +856,24 @@ impl StreamPublication {
         }
         // This exact lease goes through the async wait. Never re-read current lease at dequeue/send.
         Some(lease.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn strict_commit_observation(&self) -> bool {
+        self.source_authority
+            .as_ref()
+            .is_some_and(|root| root.fence().is_current())
+            && self.strict.lock().ok().is_some_and(|state| {
+                state.as_ref().is_some_and(|state| {
+                    !state.terminal
+                        && state.epoch.as_ref().is_some_and(CaptureStamp::is_current)
+                        && state
+                            .child
+                            .as_ref()
+                            .is_some_and(|child| child.fence().is_current())
+                        && state.metadata.is_some()
+                })
+            })
     }
 
     fn is_current(&self) -> bool {
@@ -950,7 +981,7 @@ struct VideoPacketForwarder {
     sender: tokio::sync::mpsc::Sender<OutboundVideoFrame>,
     keyframe_requested: Arc<AtomicBool>,
     publication: Option<Arc<StreamPublication>>,
-    worker: tokio::task::JoinHandle<()>,
+    worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl VideoPacketForwarder {
@@ -1038,18 +1069,26 @@ impl VideoPacketForwarder {
             sender,
             keyframe_requested,
             publication,
-            worker,
+            worker: Some(worker),
         })
+    }
+}
+
+impl VideoPacketForwarder {
+    fn request_stop(&self) {
+        if let Some(publication) = &self.publication {
+            publication.stop();
+        }
+        // Abort is a request. Only a later await can establish task settlement.
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
     }
 }
 
 impl Drop for VideoPacketForwarder {
     fn drop(&mut self) {
-        if let Some(publication) = &self.publication {
-            publication.stop();
-        }
-        // Cancel queued/in-flight sends even if the engine's session lock is busy.
-        self.worker.abort();
+        self.request_stop();
     }
 }
 
@@ -1131,10 +1170,28 @@ impl PreviewSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncoderWorkerTerminal {
+    Returned,
+    CaughtPanic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EncoderPresence {
+    NotSpawned,
+    Spawned,
+}
+
+struct ScreenShareStartFailure {
+    error: String,
+    session: Box<ScreenShareSession>,
+}
+
 struct ScreenShareSession {
     shared: Arc<Mutex<ScreenShareWorkerState>>,
     stop_flag: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<EncoderWorkerTerminal>>,
+    encoder_presence: EncoderPresence,
     forwarder: Option<VideoPacketForwarder>,
 }
 
@@ -1144,17 +1201,21 @@ impl ScreenShareSession {
         forwarder: Option<VideoPacketForwarder>,
         packetizer: Arc<Mutex<VideoPacketizer>>,
     ) -> Result<(Self, VideoTelemetry), String> {
-        let initial_telemetry = pipeline.telemetry();
-        let publication = forwarder
-            .as_ref()
-            .and_then(|forwarder| forwarder.publication.clone());
-        let outbound = forwarder.as_ref().map(|forwarder| {
-            (
-                forwarder.sender.clone(),
-                Arc::clone(&forwarder.keyframe_requested),
-            )
-        });
-        let mut session = Self {
+        Self::prepare_media_session(pipeline, forwarder)
+            .spawn_preserving(packetizer)
+            .map_err(|failure| {
+                let ScreenShareStartFailure { error, session } = *failure;
+                // Legacy synchronous wrapper retains its historical Drop stop.
+                drop(session);
+                error
+            })
+    }
+
+    fn prepare_media_session(
+        pipeline: ScreenSharePipeline,
+        forwarder: Option<VideoPacketForwarder>,
+    ) -> Self {
+        Self {
             shared: Arc::new(Mutex::new(ScreenShareWorkerState {
                 pipeline,
                 preview: None,
@@ -1162,119 +1223,158 @@ impl ScreenShareSession {
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: None,
+            encoder_presence: EncoderPresence::NotSpawned,
             forwarder,
-        };
-        let shared = Arc::clone(&session.shared);
-        let stop_flag = Arc::clone(&session.stop_flag);
-        session.worker = Some(
+        }
+    }
+
+    fn spawn_preserving(
+        self,
+        packetizer: Arc<Mutex<VideoPacketizer>>,
+    ) -> Result<(Self, VideoTelemetry), Box<ScreenShareStartFailure>> {
+        self.spawn_with(packetizer, |worker| {
             thread::Builder::new()
                 .name("lanvox-screen-share".into())
-                .spawn(move || {
-                    let _stop = StopStreamOnDrop(publication.clone());
-                    let mut failed_since = None::<Instant>;
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        while !stop_flag.load(Ordering::Relaxed) {
-                            if publication
-                                .as_ref()
-                                .is_some_and(|publication| !publication.is_current())
-                            {
-                                break;
+                .spawn(worker)
+        })
+    }
+
+    // The production caller uses the real Builder above. The internal seam
+    // tests an actual spawn Err while retaining the exact original forwarder.
+    fn spawn_with(
+        mut self,
+        packetizer: Arc<Mutex<VideoPacketizer>>,
+        spawn: impl FnOnce(
+            Box<dyn FnOnce() -> EncoderWorkerTerminal + Send>,
+        ) -> std::io::Result<JoinHandle<EncoderWorkerTerminal>>,
+    ) -> Result<(Self, VideoTelemetry), Box<ScreenShareStartFailure>> {
+        if self.encoder_presence != EncoderPresence::NotSpawned || self.worker.is_some() {
+            return Err(Box::new(ScreenShareStartFailure {
+                error: "original encoder was already spawned".into(),
+                session: Box::new(self),
+            }));
+        }
+        let initial_telemetry = self.telemetry();
+        let publication = self.forwarder.as_ref().and_then(|f| f.publication.clone());
+        let outbound = self
+            .forwarder
+            .as_ref()
+            .map(|f| (f.sender.clone(), Arc::clone(&f.keyframe_requested)));
+        let shared = Arc::clone(&self.shared);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let spawned = spawn(Box::new(move || {
+            let _stop = StopStreamOnDrop(publication.clone());
+            let mut failed_since = None::<Instant>;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if publication
+                        .as_ref()
+                        .is_some_and(|publication| !publication.is_current())
+                    {
+                        break;
+                    }
+                    let delay = {
+                        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let now = Instant::now();
+                        if let Err(error) = shared.pipeline.check_capture_terminal() {
+                            shared.terminal_error = Some(error.to_string());
+                            break;
+                        }
+                        if let Some(publication) = &publication {
+                            publication.apply_feedback(&mut shared.pipeline, now);
+                        }
+                        if outbound
+                            .as_ref()
+                            .is_some_and(|(_, request)| request.swap(false, Ordering::Relaxed))
+                        {
+                            shared.pipeline.request_keyframe();
+                        }
+                        let next = if outbound
+                            .as_ref()
+                            .is_some_and(|(sender, _)| sender.capacity() == 0)
+                        {
+                            // Advance pacing before expensive capture/encode when the
+                            // bounded forwarding queue cannot accept a complete frame.
+                            shared.pipeline.skip_outbound_frame_at(now);
+                            Ok(None)
+                        } else {
+                            shared.pipeline.poll_outbound_at(now)
+                        };
+                        match next {
+                            Ok(Some(packets)) => {
+                                failed_since = None;
+                                shared.preview = shared
+                                    .pipeline
+                                    .latest_preview_frame()
+                                    .and_then(|frame| resize_rgba_to_fit(frame, 640, 360).ok())
+                                    .map(|frame| PreviewSnapshot {
+                                        frame: Arc::new(frame),
+                                        stamp: shared.pipeline.latest_preview_capture_stamp(),
+                                        fence: publication
+                                            .as_ref()
+                                            .and_then(|p| p.source_authority.as_ref())
+                                            .map(|source| source.fence()),
+                                    });
+                                if let Some((sender, _)) = &outbound {
+                                    // No runtime calls or transport waits on this OS thread.
+                                    let mut packetizer =
+                                        packetizer.lock().unwrap_or_else(|e| e.into_inner());
+                                    queue_video_frame(
+                                        &mut shared.pipeline,
+                                        packets,
+                                        &mut packetizer,
+                                        sender,
+                                    );
+                                }
                             }
-                            let delay = {
-                                let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                let now = Instant::now();
-                                if let Err(error) = shared.pipeline.check_capture_terminal() {
+                            Ok(None) => {}
+                            Err(error) => {
+                                if matches!(error, VideoError::CaptureTerminated(_)) {
                                     shared.terminal_error = Some(error.to_string());
                                     break;
                                 }
-                                if let Some(publication) = &publication {
-                                    publication.apply_feedback(&mut shared.pipeline, now);
+                                let first_failure = failed_since.get_or_insert_with(Instant::now);
+                                if first_failure.elapsed() >= CAPTURE_ERROR_GRACE {
+                                    shared.terminal_error = Some(error.to_string());
+                                    break;
                                 }
-                                if outbound.as_ref().is_some_and(|(_, request)| {
-                                    request.swap(false, Ordering::Relaxed)
-                                }) {
-                                    shared.pipeline.request_keyframe();
-                                }
-                                let next = if outbound
-                                    .as_ref()
-                                    .is_some_and(|(sender, _)| sender.capacity() == 0)
-                                {
-                                    // Advance pacing before expensive capture/encode when the
-                                    // bounded forwarding queue cannot accept a complete frame.
-                                    shared.pipeline.skip_outbound_frame_at(now);
-                                    Ok(None)
-                                } else {
-                                    shared.pipeline.poll_outbound_at(now)
-                                };
-                                match next {
-                                    Ok(Some(packets)) => {
-                                        failed_since = None;
-                                        shared.preview = shared
-                                            .pipeline
-                                            .latest_preview_frame()
-                                            .and_then(|frame| {
-                                                resize_rgba_to_fit(frame, 640, 360).ok()
-                                            })
-                                            .map(|frame| PreviewSnapshot {
-                                                frame: Arc::new(frame),
-                                                stamp: shared
-                                                    .pipeline
-                                                    .latest_preview_capture_stamp(),
-                                                fence: publication
-                                                    .as_ref()
-                                                    .and_then(|p| p.source_authority.as_ref())
-                                                    .map(|source| source.fence()),
-                                            });
-                                        if let Some((sender, _)) = &outbound {
-                                            // No runtime calls or transport waits on this OS thread.
-                                            let mut packetizer = packetizer
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            queue_video_frame(
-                                                &mut shared.pipeline,
-                                                packets,
-                                                &mut packetizer,
-                                                sender,
-                                            );
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        if matches!(error, VideoError::CaptureTerminated(_)) {
-                                            shared.terminal_error = Some(error.to_string());
-                                            break;
-                                        }
-                                        let first_failure =
-                                            failed_since.get_or_insert_with(Instant::now);
-                                        if first_failure.elapsed() >= CAPTURE_ERROR_GRACE {
-                                            shared.terminal_error = Some(error.to_string());
-                                            break;
-                                        }
-                                    }
-                                };
-                                shared
-                                    .pipeline
-                                    .time_until_next_frame(Instant::now())
-                                    .min(Duration::from_millis(50))
-                            };
-                            // Never hold a mutex while waiting. Unpark makes stop
-                            // immediate even at 1 FPS; the cap also bounds idle waits.
-                            thread::park_timeout(delay);
-                        }
-                    }));
-                    if let Some(publication) = &publication {
-                        publication.stop();
-                    }
-                    let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if result.is_err() {
-                        shared.terminal_error = Some("screen-share worker panicked".into());
-                    }
-                    shared.pipeline.stop();
-                    shared.preview = None;
-                })
-                .map_err(|e| e.to_string())?,
-        );
-        Ok((session, initial_telemetry))
+                            }
+                        };
+                        shared
+                            .pipeline
+                            .time_until_next_frame(Instant::now())
+                            .min(Duration::from_millis(50))
+                    };
+                    // Never hold a mutex while waiting. Unpark makes stop
+                    // immediate even at 1 FPS; the cap also bounds idle waits.
+                    thread::park_timeout(delay);
+                }
+            }));
+            if let Some(publication) = &publication {
+                publication.stop();
+            }
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let terminal = if result.is_err() {
+                shared.terminal_error = Some("screen-share worker panicked".into());
+                EncoderWorkerTerminal::CaughtPanic
+            } else {
+                EncoderWorkerTerminal::Returned
+            };
+            shared.pipeline.stop();
+            shared.preview = None;
+            terminal
+        }));
+        match spawned {
+            Ok(worker) => {
+                self.worker = Some(worker);
+                self.encoder_presence = EncoderPresence::Spawned;
+                Ok((self, initial_telemetry))
+            }
+            Err(error) => Err(Box::new(ScreenShareStartFailure {
+                error: error.to_string(),
+                session: Box::new(self),
+            })),
+        }
     }
 
     fn telemetry(&self) -> VideoTelemetry {
@@ -1305,13 +1405,25 @@ impl ScreenShareSession {
         snapshot.is_current().then_some(snapshot)
     }
 
-    fn stop(&mut self) -> VideoTelemetry {
+    fn request_stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(forwarder) = &self.forwarder {
+            forwarder.request_stop();
+        }
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
+    fn stop(&mut self) -> VideoTelemetry {
+        self.request_stop();
         self.forwarder.take();
         // Join without holding shared: an in-flight capture must finish first.
         let panicked = self.worker.take().is_some_and(|worker| {
-            worker.thread().unpark();
-            worker.join().is_err()
+            matches!(
+                worker.join(),
+                Ok(EncoderWorkerTerminal::CaughtPanic) | Err(_)
+            )
         });
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         shared.pipeline.stop();
@@ -1329,7 +1441,17 @@ impl ScreenShareSession {
 
 impl Drop for ScreenShareSession {
     fn drop(&mut self) {
-        self.stop();
+        // Once both original handles have been taken by retirement, Drop must
+        // not lock the encoder's shared pipeline during runtime cancellation.
+        // The retained path already requested stop; Drop never creates proof.
+        if self.worker.is_some()
+            || self
+                .forwarder
+                .as_ref()
+                .is_some_and(|forwarder| forwarder.worker.is_some())
+        {
+            self.stop();
+        }
     }
 }
 
@@ -1344,9 +1466,76 @@ struct ScreenShareManager {
     frame_timeline: FrameTimeline,
     owner: Option<lanvox_video::WgcCaptureOwner>,
     android_operation: Option<String>,
+    #[cfg(target_os = "linux")]
+    linux_operation: Option<u64>,
     gate: Option<CaptureGate>,
     source_authority: Option<Arc<MediaSendAuthority>>,
     last_telemetry: VideoTelemetry,
+}
+
+fn prepare_screen_pipeline(
+    descriptor: &CaptureSourceDescriptor,
+    capturer: Box<dyn FrameCapturer>,
+    config: VideoEncoderConfig,
+    gate: Option<&CaptureGate>,
+    frame_timeline: FrameTimeline,
+) -> Result<ScreenSharePipeline, String> {
+    let software_h264 = config.preferred_codecs.contains(&VideoCodec::H264);
+    let mut pipeline = if config.preferred_codecs.contains(&VideoCodec::H264) {
+        let encoder = lanvox_video::h264::H264ScreenEncoder::new(&config)
+            .map_err(|e| e.to_string())?
+            .with_frame_timeline(frame_timeline.clone());
+        ScreenSharePipeline::with_components(
+            capturer,
+            Box::new(encoder),
+            Box::new(lanvox_video::LanVoxScreenCodec::new()),
+            config,
+            lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+        )
+    } else {
+        ScreenSharePipeline::with_components(
+            capturer,
+            Box::new(lanvox_video::LanVoxScreenCodec::new().with_frame_timeline(frame_timeline)),
+            Box::new(lanvox_video::LanVoxScreenCodec::new()),
+            config,
+            lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    if software_h264 {
+        pipeline.set_codec_backends("software_openh264", "software_lanvox_screen_h264");
+    }
+    pipeline
+        .set_max_payload_bytes(QUIC_VIDEO_MAX_PAYLOAD_BYTES)
+        .map_err(|e| e.to_string())?;
+    pipeline.set_source(descriptor);
+    static SOURCE_GENERATION: AtomicU64 = AtomicU64::new(1);
+    let generation = SOURCE_GENERATION
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            old.checked_add(1)
+        })
+        .map_err(|_| "capture presentation generation exhausted".to_string())?;
+    pipeline.set_capture_identity(
+        if descriptor.kind == CaptureSourceKind::LinuxPortal {
+            "linux_portal_pipewire_cpu"
+        } else if descriptor.kind == CaptureSourceKind::AndroidProjection {
+            "android_mediaprojection_cpu"
+        } else if gate.is_some() {
+            "wgc_cpu"
+        } else {
+            match descriptor.kind {
+                CaptureSourceKind::Monitor => "desktop_compatible",
+                CaptureSourceKind::Window => "synthetic",
+                CaptureSourceKind::AndroidProjection => "android_mediaprojection_cpu",
+                CaptureSourceKind::LinuxPortal => "linux_portal_pipewire_cpu",
+            }
+        },
+        generation.to_string(),
+    );
+    if let Some(gate) = gate {
+        pipeline.set_capture_gate(gate.clone(), true);
+    }
+    Ok(pipeline)
 }
 
 impl ScreenShareManager {
@@ -1377,6 +1566,10 @@ impl ScreenShareManager {
         if self.owner.is_some() || self.android_operation.is_some() {
             return Err("previous capture owner cleanup is unconfirmed".into());
         }
+        #[cfg(target_os = "linux")]
+        if self.linux_operation.is_some() {
+            return Err("previous capture owner cleanup is unconfirmed".into());
+        }
         self.start_prepared(descriptor, capturer, config, forwarder)
     }
 
@@ -1392,60 +1585,13 @@ impl ScreenShareManager {
             .and_then(|forwarder| forwarder.publication.as_ref())
             .map(|publication| publication.frame_timeline())
             .unwrap_or_else(|| self.frame_timeline.clone());
-        let software_h264 = config.preferred_codecs.contains(&VideoCodec::H264);
-        let mut pipeline = if config.preferred_codecs.contains(&VideoCodec::H264) {
-            let encoder = lanvox_video::h264::H264ScreenEncoder::new(&config)
-                .map_err(|e| e.to_string())?
-                .with_frame_timeline(frame_timeline.clone());
-            ScreenSharePipeline::with_components(
-                capturer,
-                Box::new(encoder),
-                Box::new(lanvox_video::LanVoxScreenCodec::new()),
-                config,
-                lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
-            )
-        } else {
-            ScreenSharePipeline::with_components(
-                capturer,
-                Box::new(
-                    lanvox_video::LanVoxScreenCodec::new().with_frame_timeline(frame_timeline),
-                ),
-                Box::new(lanvox_video::LanVoxScreenCodec::new()),
-                config,
-                lanvox_core::VIDEO_MEDIA_STREAM_ID as u8,
-            )
-        }
-        .map_err(|e| e.to_string())?;
-        if software_h264 {
-            pipeline.set_codec_backends("software_openh264", "software_lanvox_screen_h264");
-        }
-        pipeline
-            .set_max_payload_bytes(QUIC_VIDEO_MAX_PAYLOAD_BYTES)
-            .map_err(|e| e.to_string())?;
-        pipeline.set_source(descriptor);
-        static SOURCE_GENERATION: AtomicU64 = AtomicU64::new(1);
-        let generation = SOURCE_GENERATION
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                old.checked_add(1)
-            })
-            .map_err(|_| "capture presentation generation exhausted".to_string())?;
-        pipeline.set_capture_identity(
-            if descriptor.kind == CaptureSourceKind::AndroidProjection {
-                "android_mediaprojection_cpu"
-            } else if self.gate.is_some() {
-                "wgc_cpu"
-            } else {
-                match descriptor.kind {
-                    CaptureSourceKind::Monitor => "desktop_compatible",
-                    CaptureSourceKind::Window => "synthetic",
-                    CaptureSourceKind::AndroidProjection => "android_mediaprojection_cpu",
-                }
-            },
-            generation.to_string(),
-        );
-        if let Some(gate) = &self.gate {
-            pipeline.set_capture_gate(gate.clone(), true);
-        }
+        let mut pipeline = prepare_screen_pipeline(
+            descriptor,
+            capturer,
+            config,
+            self.gate.as_ref(),
+            frame_timeline,
+        )?;
         let packetizer = self.forwarding_packetizer()?;
         pipeline.start();
         let (session, telemetry) = ScreenShareSession::start(pipeline, forwarder, packetizer)?;
@@ -1455,6 +1601,14 @@ impl ScreenShareManager {
     }
 
     fn stop(&mut self) -> VideoTelemetry {
+        #[cfg(target_os = "linux")]
+        if self.linux_operation.is_some() {
+            let mut telemetry = self.last_telemetry.clone();
+            telemetry.active = false;
+            telemetry.preview_valid = false;
+            telemetry.capture_cleanup_confirmed = false;
+            return telemetry;
+        }
         self.descriptor_source = None;
         self.descriptor_process = None;
         if let Some(source) = &self.source_authority {
@@ -1497,6 +1651,11 @@ impl ScreenShareManager {
             .as_ref()
             .map(ScreenShareSession::telemetry)
             .unwrap_or_else(|| self.last_telemetry.clone());
+        #[cfg(target_os = "linux")]
+        if self.linux_operation.is_some() {
+            telemetry.capture_cleanup_confirmed = false;
+            return telemetry;
+        }
         telemetry.capture_cleanup_confirmed = self.session.is_none()
             && self.owner.as_ref().is_none_or(|owner| owner.is_finished())
             && self.android_operation.is_none();
@@ -1517,6 +1676,8 @@ struct AppState {
     #[cfg_attr(all(test, not(target_os = "android")), allow(dead_code))]
     #[cfg(any(target_os = "android", test))]
     android_share: Arc<android_screen_share::AndroidScreenShareManager>,
+    #[cfg(target_os = "linux")]
+    linux_share: Arc<linux_child_lifetime::LinuxScreenShareManager>,
     #[cfg(windows)]
     native_viewer: Arc<native_viewer::NativeViewerManager>,
     #[cfg(target_os = "android")]
@@ -1536,6 +1697,11 @@ impl Default for AppState {
             game_audio,
             #[cfg(any(target_os = "android", test))]
             android_share: android_screen_share::AndroidScreenShareManager::new(
+                engine.clone(),
+                screen_share.clone(),
+            ),
+            #[cfg(target_os = "linux")]
+            linux_share: linux_child_lifetime::LinuxScreenShareManager::new(
                 engine.clone(),
                 screen_share.clone(),
             ),
@@ -1641,6 +1807,10 @@ impl AppState {
         // so concurrent starts cannot leave an older worker running.
         self.game_audio.revoke();
         let mut manager = self.screen_share.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "linux")]
+        if manager.linux_operation.is_some() {
+            return Err("cleanup_unconfirmed".into());
+        }
         if manager.android_operation.is_some() {
             return Err("previous capture owner cleanup is unconfirmed".into());
         }
@@ -1736,6 +1906,8 @@ impl AppState {
     }
 
     fn stop_screen_share(&self) -> VideoTelemetry {
+        #[cfg(target_os = "linux")]
+        self.linux_share.request_stop_current();
         self.game_audio.revoke();
         self.screen_share
             .lock()
@@ -2063,6 +2235,57 @@ async fn start_screen_share(
 }
 
 #[tauri::command]
+fn get_linux_screen_share_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<linux_screen_share_contract::Status, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "capture_unavailable")?;
+    #[cfg(target_os = "linux")]
+    return Ok(state.linux_share.status());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        Ok(linux_screen_share_contract::Status::unsupported())
+    }
+}
+
+#[tauri::command]
+fn start_linux_screen_share(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    config: linux_screen_share_contract::StartConfig,
+) -> Result<linux_screen_share_contract::Status, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "capture_unavailable")?;
+    if !config.validate() {
+        return Err("invalid_config".into());
+    }
+    #[cfg(target_os = "linux")]
+    return state.linux_share.start(window, config);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        Err("unsupported_platform".into())
+    }
+}
+
+#[tauri::command]
+fn stop_linux_screen_share(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    operation_id: String,
+    instance_id: String,
+) -> Result<linux_screen_share_contract::Status, String> {
+    credential_vault::authorize_main_window(&window).map_err(|_| "capture_unavailable")?;
+    #[cfg(target_os = "linux")]
+    return state.linux_share.stop(&instance_id, &operation_id);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, operation_id, instance_id);
+        Ok(linux_screen_share_contract::Status::unsupported())
+    }
+}
+
+#[tauri::command]
 fn get_android_screen_share_status(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -2343,6 +2566,11 @@ pub fn run() {
                 engine.clone(),
                 screen_share.clone(),
             ),
+            #[cfg(target_os = "linux")]
+            linux_share: linux_child_lifetime::LinuxScreenShareManager::new(
+                engine.clone(),
+                screen_share.clone(),
+            ),
             screen_share,
             #[cfg(windows)]
             native_viewer: Arc::default(),
@@ -2489,6 +2717,9 @@ pub fn run() {
             get_voice_codec_status,
             start_screen_share,
             stop_screen_share,
+            get_linux_screen_share_status,
+            start_linux_screen_share,
+            stop_linux_screen_share,
             get_android_screen_share_status,
             start_android_screen_share,
             stop_android_screen_share,

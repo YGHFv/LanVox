@@ -232,6 +232,9 @@ fn private_x11_parent_portal_production_positive() {
                 assert_eq!(actual.parent, ReleaseOutcome::Released);
                 combined_cleanup(actual, EndReason::Cancelled, &fake);
                 assert_eq!(custody.snapshot(), CustodyState::Completed);
+                assert_eq!(operation.original_cleanup_status(),
+                    crate::linux_portal_session::OriginalCleanupStatus::OriginalLifecycleComplete,
+                    "same actual operation must consume its own sealed lifecycle evidence");
                 assert_eq!(child::admitted_sessions(), 0);
                 assert!(closes.load(Ordering::SeqCst) >= 1);
                 // Only now stop the independently owned provider and require its wait.

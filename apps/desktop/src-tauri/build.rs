@@ -23,6 +23,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rerun-if-changed=src/native/production-node-identity.h");
         compile_fixture(
+            "lanvox_noarm_capture",
+            "lanvox-production-noarm-qualification",
+            "src/native/native-capture.c",
+            "src/native/native-capture.h",
+        );
+        compile_fixture(
             "lanvox_production_provider",
             "lanvox-production-source-qualification",
             "src/native/production-provider.c",

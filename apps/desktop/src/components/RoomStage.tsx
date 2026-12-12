@@ -36,6 +36,7 @@ import { useLanVoxStore, usePreference, type Preferences } from "../store/useLan
 import { VideoCanvas } from "./VideoCanvas";
 import { GameAudioPanel } from "./GameAudioPanel";
 import { RoomStageAndroid } from "./RoomStageAndroid";
+import { LinuxScreenShareControls } from "./LinuxScreenShareControls";
 import { openViewerWindow } from "../lib/viewerWindow";
 import { useViewerFullscreen } from "../lib/useViewerFullscreen";
 import { measuredRttLabel, recommendationLabel, selectedMediaLabel } from "../lib/mediaPath";
@@ -150,7 +151,7 @@ function ScreenStage() {
   const sharingRef = useRef(sharing);
   sharingRef.current = sharing;
   const live = sharing && videoTelemetry.capture_state === "active" && videoTelemetry.preview_valid === true;
-  const linuxCaptureUnavailable = isTauri && platformInfo?.os === "linux";
+  const linuxCapturePlatform = isTauri && platformInfo?.os === "linux";
 
   const watchedPeer = watchPeerId ? remoteVideoPeers.find((p) => p.peer_id === watchPeerId) ?? null : null;
 
@@ -164,9 +165,9 @@ function ScreenStage() {
     return () => {
       ++shareOperation.current;
       ++sourceRequest.current;
-      if (isTauri) void lanvoxApi.stopScreenShare().catch(() => {});
+      if (isTauri && !linuxCapturePlatform) void lanvoxApi.stopScreenShare().catch(() => {});
     };
-  }, []);
+  }, [linuxCapturePlatform]);
 
   useEffect(() => {
     if (!sharing) return;
@@ -209,7 +210,7 @@ function ScreenStage() {
   }, [sharing, preferences.fps]);
 
   async function beginShare(source: PreviewCaptureSource, settings = preferences) {
-    if (operationBusy.current) return;
+    if (linuxCapturePlatform || operationBusy.current) return;
     const operation = ++shareOperation.current;
     operationBusy.current = true;
     setShareBusy(true);
@@ -254,6 +255,7 @@ function ScreenStage() {
   }
 
   async function endShare() {
+    if (linuxCapturePlatform) return;
     const operation = ++shareOperation.current;
     ++sourceRequest.current;
     setSourcesLoading(false);
@@ -280,6 +282,7 @@ function ScreenStage() {
   }
 
   async function loadCaptureSources() {
+    if (linuxCapturePlatform) return;
     const request = ++sourceRequest.current;
     if (!isTauri) {
       setSources(fallbackPreviewSources);
@@ -607,17 +610,17 @@ function ScreenStage() {
         ) : (
           <div className="stage-placeholder">
             <ScreenShare size={24} className="muted-icon" />
-            <strong>暂无屏幕共享</strong>
+            <strong>{linuxCapturePlatform ? "屏幕共享" : "暂无屏幕共享"}</strong>
             <small>
-              {linuxCaptureUnavailable ? "此平台暂不支持屏幕发送；可观看队友共享。" : videoCapabilities
+              {linuxCapturePlatform ? "可在此观看队友共享。" : videoCapabilities
                 ? `系统候选采集接口：${videoCapabilities.capture_backends.join(" / ") || "未报告"}（以启动结果为准） · ${
                     "麦克风语音"
                   } · 上限 ${videoCapabilities.max_fps} FPS`
                   : "正在检测屏幕采集能力…"}
             </small>
-            <button type="button" className="btn btn-subtle btn-sm" disabled={linuxCaptureUnavailable} onClick={() => setPickerOpen(true)}>
+            {!linuxCapturePlatform && <button type="button" className="btn btn-subtle btn-sm" onClick={() => setPickerOpen(true)}>
               选择共享窗口 / 屏幕
-            </button>
+            </button>}
           </div>
         )}
         {!sharing && !selectedSource && (videoTelemetry.capture_state === "failed" || videoTelemetry.capture_state === "stopped") && <p role="status">
@@ -626,7 +629,7 @@ function ScreenStage() {
         </p>}
       </div>
 
-      <div className="stage-toolbar">
+      {linuxCapturePlatform ? <LinuxScreenShareControls /> : <div className="stage-toolbar">
         <div className="toolbar-field">
           <span>分辨率</span>
           <Select
@@ -671,7 +674,7 @@ function ScreenStage() {
             onChange={(codec) => setPreferences({ codec: codec as Preferences["codec"] })}
           />
         </div>
-      </div>
+      </div>}
       {fullscreen && <div className="viewer-hint">双击画面切换全屏 · Esc 退出全屏</div>}
     </section>
     <GameAudioPanel sharing={sharing} sourceId={selectedSource?.id ?? null} sourceGeneration={videoTelemetry.source_generation} shareBusy={shareBusy} />

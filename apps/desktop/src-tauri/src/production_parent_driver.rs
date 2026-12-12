@@ -1,3 +1,9 @@
+#[cfg(all(test, feature = "native-frame-fixture"))]
+#[path = "production_parent_fault.rs"]
+pub(super) mod fault;
+#[cfg(all(test, feature = "native-frame-fixture"))]
+#[path = "production_parent_inflight.rs"]
+pub(super) mod inflight;
 #[path = "production_parent_operation.rs"]
 mod operation;
 #[path = "production_transport.rs"]
@@ -5,8 +11,11 @@ mod production_transport;
 #[cfg(test)]
 #[path = "production_qualification_probe.rs"]
 pub(crate) mod qualification;
-pub(crate) use operation::{prepare_window, ProductionLaunch};
-// Owner-private trusted control parser, registered only in the qualification path.
+pub(crate) use operation::manager::LinuxScreenShareManager;
+#[cfg(all(test, feature = "fd-import-fixture"))]
+pub(crate) use operation::prepare_window;
+pub(crate) use operation::ProductionLaunch;
+// Owner-private trusted control parser consumed by the disabled application owner.
 #[path = "production_parent_binding.rs"]
 mod binding;
 #[path = "production_control_codec.rs"]
@@ -117,6 +126,8 @@ impl ProductionDriver {
     fn revoke_stop_and_cancel(&self) {
         self.publisher.abort();
         if !self.stop_attempted.swap(true, Ordering::AcqRel) {
+            #[cfg(all(test, feature = "native-frame-fixture"))]
+            inflight::stop_attempted();
             self.custody.production_stop_once(&self.access);
         }
         self.actual_owner.cancel();
@@ -215,6 +226,7 @@ impl ProductionDriver {
                 self.publisher
                     .validated_ready()
                     .map_err(|_| ParentError::Unavailable)?;
+                #[cfg(test)]
                 qualification::validated_ready();
                 self.phase = Phase::Live(accepted);
                 let now = Instant::now();
@@ -234,6 +246,7 @@ impl ProductionDriver {
                 self.publisher
                     .validated_pong(sequence.get())
                     .map_err(|_| ParentError::Protocol)?;
+                #[cfg(test)]
                 qualification::validated_pong();
             }
             (
@@ -264,6 +277,7 @@ impl ProductionDriver {
                 self.publisher
                     .successful_terminal(request.get(), SuccessfulTerminal::EmptyDisarmed)
                     .map_err(|_| ParentError::Unavailable)?;
+                #[cfg(test)]
                 qualification::checked_empty();
                 self.credit_pending = false;
             }
@@ -291,8 +305,14 @@ impl ProductionDriver {
             self.publisher
                 .successful_terminal(request.get(), SuccessfulTerminal::FrameSubmitted)
                 .map_err(|_| ParentError::Unavailable)?;
+            #[cfg(test)]
             qualification::actual_submission();
             self.credit_pending = false;
+        }
+        // The original production_data call has returned and released Slot.
+        #[cfg(all(test, feature = "native-frame-fixture"))]
+        if inflight::pending() {
+            return Ok(());
         }
         self.flush()?;
         let Phase::Live(accepted) = self.phase else {
@@ -367,6 +387,24 @@ impl ProductionDriver {
             if let Err(error) = self.turn() {
                 self.fail();
                 return Err(error);
+            }
+            // Only a successfully validated incomplete record can arm this.
+            // No Slot/raw/assembly borrow crosses this test-only await.
+            #[cfg(all(test, feature = "native-frame-fixture"))]
+            if inflight::pending() {
+                let paused = if inflight::stop_contention_enabled() {
+                    if self.custody.qualification_hold_stop_slot().is_err() {
+                        self.fail();
+                        return Err(ParentError::Unavailable);
+                    }
+                    inflight::wait_stop_outside_slot().await
+                } else {
+                    inflight::wait_outside_slot().await
+                };
+                if paused.is_err() {
+                    self.fail();
+                    return Err(ParentError::Unavailable);
+                }
             }
             tokio::select! {
                 biased;

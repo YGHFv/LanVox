@@ -10,17 +10,31 @@ use tokio::sync::watch;
 #[path = "linux_child_live_policy.rs"]
 mod live_policy; // private: only actual owner and its trusted driver descendants
 
-#[cfg(all(test, feature = "fd-import-fixture"))]
 #[path = "production_parent_driver.rs"]
 mod production_driver;
-#[cfg(all(test, feature = "fd-import-fixture"))]
 pub(crate) use production_driver::{
-    prepare_window as prepare_production_window, CloseOriginal, DriverAccess, FormatSnapshot,
-    Negotiated, ParentError, ProductionFrameBinding, ProductionLaunch, Reservation,
+    CloseOriginal, DriverAccess, FormatSnapshot, Negotiated, ParentError, ProductionFrameBinding,
+    ProductionLaunch, Reservation,
 };
 
 #[cfg(all(test, feature = "fd-import-fixture"))]
 pub(crate) use production_driver::qualification::install_positive_probe as production_qualification_install;
+
+#[cfg(all(test, feature = "native-frame-fixture"))]
+pub(crate) use production_driver::fault::install_control_disconnect as production_fault_install;
+
+#[cfg(all(test, feature = "native-frame-fixture"))]
+pub(crate) use production_driver::inflight::install_inflight_revoke as production_inflight_install;
+
+#[cfg(all(test, feature = "native-frame-fixture"))]
+pub(crate) use production_driver::inflight::{
+    install_stop_contention as production_stop_contention_install, stop_binding_entered,
+    stop_holder_state, stop_slot_busy, stop_slot_poisoned,
+};
+
+#[cfg(all(test, feature = "fd-import-fixture"))]
+pub(crate) use production_driver::prepare_window as prepare_production_window;
+pub(crate) use production_driver::LinuxScreenShareManager;
 
 const OWNER_LIMIT: usize = 32;
 static OWNERS: AtomicUsize = AtomicUsize::new(0);

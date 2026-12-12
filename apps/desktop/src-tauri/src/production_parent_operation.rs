@@ -45,6 +45,12 @@ pub(crate) struct ProductionOperation {
     session: child::DiagnosticSession,
 }
 impl ProductionOperation {
+    /// Own sealed lifecycle evidence only; not media join/manager confirmation.
+    pub(crate) fn original_cleanup_status(
+        &self,
+    ) -> crate::linux_portal_session::OriginalCleanupStatus {
+        self.session.original_cleanup_status()
+    }
     #[cfg(test)]
     pub(crate) fn qualification_child(&self) -> Option<crate::linux_child_lifetime::Observation> {
         self.session.child()
@@ -157,8 +163,13 @@ pub(crate) fn prepare_window(
     Ok((prepared, capturer, gate))
 }
 impl PreparedProduction {
-    pub(crate) fn start(mut self) -> Result<ProductionOperation, PreparationError> {
+    #[cfg(all(test, feature = "fd-import-fixture"))]
+    pub(crate) fn start(self) -> Result<ProductionOperation, PreparationError> {
         tokio::runtime::Handle::try_current().map_err(|_| PreparationError::Unavailable)?;
+        Ok(self.start_in_original_runtime())
+    }
+    // Caller has checked and retained the original runtime before dispatch.
+    fn start_in_original_runtime(mut self) -> ProductionOperation {
         let guard = crate::linux_capture_authority::AuthorityGuard::new(self.authority.clone());
         let PreparedResources {
             parent,
@@ -168,7 +179,7 @@ impl PreparedProduction {
         let session = child::begin_production(parent, permit, launch);
         drop(self.authority.take());
         guard.disarm();
-        Ok(ProductionOperation { session })
+        ProductionOperation { session }
     }
 }
 impl Drop for PreparedProduction {
@@ -256,3 +267,6 @@ impl ProductionLaunch {
         Ok((command, binding, access, self.identity))
     }
 }
+
+#[path = "linux_screen_share_manager.rs"]
+pub(crate) mod manager;

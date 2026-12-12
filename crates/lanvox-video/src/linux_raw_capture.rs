@@ -97,6 +97,26 @@ pub struct LinuxRawCaptureIngress {
 pub struct LinuxRawFrameCapturer {
     shared: Arc<Shared>,
 }
+impl LinuxRawFrameCapturer {
+    /// Weak clearing handle only; never ingress, layout, reserve or submit authority.
+    pub fn slot_handle(&self) -> LinuxRawCaptureSlot {
+        LinuxRawCaptureSlot {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+    /// Read-only original negotiated layout. This grants no ingress or ticket.
+    /// A terminal gate or poisoned state never produces an observation.
+    pub fn format_observation(&self) -> Option<(u64, CaptureSize)> {
+        if self.shared.gate.terminal_reason().is_some() {
+            return None;
+        }
+        let state = self.shared.state.lock().ok()?;
+        if state.phase != Phase::Ready {
+            return None;
+        }
+        Some((state.generation, state.negotiated?.0))
+    }
+}
 #[derive(Clone)]
 pub struct LinuxRawCaptureSlot {
     shared: Weak<Shared>,

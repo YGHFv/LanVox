@@ -1122,3 +1122,42 @@ fn checked_cancel_original_atomic_authority_revocation_preserves_pending_ticket(
     drop(returned); // final custody teardown only; no successful cancellation
     assert!(ingress.shared.state.lock().unwrap().inflight.is_none());
 }
+
+#[test]
+fn observation_tracks_only_original_ready_format_and_never_grants_a_ticket() {
+    let (capturer, ingress, gate) = prepare_linux_raw_capture(LinuxRawCaptureOptions {
+        max_native: size(),
+        max_fps: 15,
+    })
+    .unwrap();
+    assert_eq!(capturer.format_observation(), None);
+    let clear = ingress.slot_handle();
+    gate.install_observer(Arc::new(move |_| clear.clear()))
+        .unwrap();
+    ingress
+        .format_ready(1, size(), LinuxRawFormat::Rgbx)
+        .unwrap();
+    assert_eq!(capturer.format_observation(), Some((1, size())));
+    assert!(ingress.shared.state.lock().unwrap().inflight.is_none());
+    let next = ingress.begin_resize(1).unwrap();
+    assert_eq!(capturer.format_observation(), None);
+    ingress
+        .format_ready(next, size(), LinuxRawFormat::Bgrx)
+        .unwrap();
+    assert_eq!(capturer.format_observation(), Some((next, size())));
+    gate.cancel();
+    assert_eq!(capturer.format_observation(), None);
+}
+
+#[test]
+fn poisoned_original_format_cannot_be_observed_as_ready() {
+    let (capturer, ingress, _) = fixture(LinuxRawFormat::Bgrx);
+    let original = ingress.shared.clone();
+    assert!(std::thread::spawn(move || {
+        let _held = original.state.lock().unwrap();
+        panic!("original format poison");
+    })
+    .join()
+    .is_err());
+    assert_eq!(capturer.format_observation(), None);
+}

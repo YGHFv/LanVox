@@ -27,6 +27,10 @@ fn valid_stream() -> Results {
 
 #[test]
 fn untrusted_dynamic_structures_and_session_paths_fail_without_tuple_panics() {
+    assert!(
+        CleanupOutcome::default().evidence.is_none(),
+        "unknown/default is not no resources"
+    );
     assert!(owned_path(":1.23", "request", "lvx_1").is_ok());
     assert!(owned_path(":1.23", "request", "bad/token").is_err());
     assert!(owned_path("invalid", "request", "token").is_err());
@@ -337,6 +341,9 @@ struct Behavior {
     no_reply_close: bool,
     hold_close: bool,
     error: Option<(&'static str, &'static str)>,
+    /// Added cases only; default old fixture behavior remains unchanged.
+    deny: Option<(&'static str, u32)>,
+    deny_discloses_session: bool,
     remote_reply: RemoteReply,
 }
 impl Default for Behavior {
@@ -350,6 +357,8 @@ impl Default for Behavior {
             no_reply_close: false,
             hold_close: false,
             error: None,
+            deny: None,
+            deny_discloses_session: false,
             remote_reply: RemoteReply::Fd,
         }
     }
@@ -612,6 +621,56 @@ async fn fake_call(
         let mut release = state.release.subscribe();
         release.wait_for(|ready| *ready).await.unwrap();
     }
+    if let Some((_, code)) = behavior.deny.filter(|(stage, _)| *stage == member) {
+        assert!(matches!(code, 1 | 2));
+        // A real terminal Request.Response, not a method Error or a foreign signal.
+        // This added branch models Request auto-unexport; successful earlier
+        // Create's Session persists and must be closed in Select/Start cases.
+        let results = if behavior.deny_discloses_session {
+            state
+                .resources
+                .lock()
+                .unwrap()
+                .insert(request.to_string(), session.to_string());
+            HashMap::from([("session_handle".into(), string_value(session.as_str()))])
+        } else {
+            Results::new()
+        };
+        if behavior.response_first {
+            connection
+                .emit_signal(
+                    Some(sender),
+                    request.clone(),
+                    REQUEST,
+                    "Response",
+                    &(code, results),
+                )
+                .await
+                .unwrap();
+            connection
+                .reply(&header, &(request.clone(),))
+                .await
+                .unwrap();
+        } else {
+            connection
+                .reply(&header, &(request.clone(),))
+                .await
+                .unwrap();
+            connection
+                .emit_signal(
+                    Some(sender),
+                    request.clone(),
+                    REQUEST,
+                    "Response",
+                    &(code, results),
+                )
+                .await
+                .unwrap();
+        }
+        // Remove the terminal Request; retain any Session-grant bookkeeping.
+        state.resources.lock().unwrap().remove(request.as_str());
+        return;
+    }
     // A failed CreateSession has no session to disclose or clean up. Later
     // stages can fail after the known session's request has been registered.
     if let Some((_, error)) = behavior
@@ -726,6 +785,104 @@ async fn ready(operation: &OwnedScreenCast) {
     .expect("bounded fake portal result")
 }
 
+async fn genuine_terminal_response_evidence(address: &str) {
+    for response_first in [false, true] {
+        for (stage, index) in [("CreateSession", 0), ("SelectSources", 1), ("Start", 2)] {
+            for code in [1u32, 2] {
+                let fake = FakePortal::start(
+                    address,
+                    Behavior {
+                        response_first,
+                        deny: Some((stage, code)),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let operation =
+                    OwnedScreenCast::start(connect(address).await, "x11:123".into()).unwrap();
+                assert_eq!(
+                    ended(&operation).await,
+                    if code == 1 {
+                        PortalError::Cancelled
+                    } else {
+                        PortalError::Unavailable
+                    }
+                );
+                let proof = operation.cleanup_proof();
+                let outcome = operation.stop_and_wait().await;
+                assert!(
+                    proof.confirms(&outcome),
+                    "genuine terminal stage={stage} code={code}"
+                );
+                let evidence = outcome.evidence.expect("original Owner cleanup evidence");
+                assert_eq!(
+                    evidence.requests[index].response,
+                    if code == 1 {
+                        ResponseEvidence::Cancelled
+                    } else {
+                        ResponseEvidence::EndedOtherwise
+                    }
+                );
+                assert_eq!(evidence.methods[index], MethodEvidence::ValidatedReturn);
+                assert!(evidence.requests[index].dispatched);
+                assert_eq!(
+                    evidence.requests[index].close.last.status,
+                    CloseStatus::Unconfirmed
+                );
+                assert!(
+                    !outcome.request_closed,
+                    "Request auto-unexport is not a Close ack"
+                );
+                assert!(!evidence.protocol_conflict);
+                if index == 0 {
+                    assert_eq!(
+                        evidence.session,
+                        if code == 1 {
+                            SessionEvidence::ProtocolNoGrantCancelled
+                        } else {
+                            SessionEvidence::ProtocolNoGrantEndedOtherwise
+                        }
+                    );
+                    assert!(!outcome.session_closed);
+                    assert_eq!(evidence.session_close.last.status, CloseStatus::Unconfirmed);
+                    assert!(evidence.requests[1..]
+                        .iter()
+                        .all(|request| !request.dispatched));
+                } else {
+                    assert_eq!(evidence.session, SessionEvidence::Granted);
+                    assert!(outcome.session_closed);
+                    assert_eq!(
+                        evidence.session_close.last.status,
+                        CloseStatus::Acknowledged
+                    );
+                }
+                assert!(outcome.method_settled && outcome.client_disconnected);
+                assert!(fake.observed.resources.lock().unwrap().is_empty());
+                fake.close().await;
+            }
+        }
+    }
+    // Non-success plus any disclosed session_handle must not claim no grant.
+    let fake = FakePortal::start(
+        address,
+        Behavior {
+            deny: Some(("CreateSession", 1)),
+            deny_discloses_session: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let operation = OwnedScreenCast::start(connect(address).await, "x11:123".into()).unwrap();
+    assert_eq!(ended(&operation).await, PortalError::Cancelled);
+    let proof = operation.cleanup_proof();
+    let outcome = operation.stop_and_wait().await;
+    assert!(!proof.confirms(&outcome));
+    let evidence = outcome.evidence.unwrap();
+    assert_eq!(evidence.session, SessionEvidence::MayExist);
+    assert!(evidence.protocol_conflict);
+    fake.close().await;
+}
+
 async fn method_error_boundaries(address: &str) {
     for error in [
         "org.freedesktop.DBus.Error.NotSupported",
@@ -754,9 +911,34 @@ async fn method_error_boundaries(address: &str) {
                     }
                 }
                 assert!(!operation.is_current());
+                let proof = operation.cleanup_proof();
                 let outcome = operation.stop_and_wait().await;
+                assert!(
+                    !proof.confirms(&outcome),
+                    "genuine method Error is not settlement"
+                );
                 assert!(outcome.method_settled && outcome.client_disconnected);
                 assert_eq!(outcome.session_closed, stage != "CreateSession");
+                let evidence = outcome.evidence.unwrap();
+                assert_eq!(
+                    evidence.session,
+                    if stage == "CreateSession" {
+                        SessionEvidence::MayExist
+                    } else {
+                        SessionEvidence::Granted
+                    }
+                );
+                let index = match stage {
+                    "CreateSession" => 0,
+                    "SelectSources" => 1,
+                    "Start" => 2,
+                    _ => unreachable!(),
+                };
+                assert_eq!(evidence.methods[index], MethodEvidence::JoinedFailure);
+                assert_eq!(
+                    evidence.requests[index].response,
+                    ResponseEvidence::NoneValidated
+                );
                 assert!(fake.observed.resources.lock().unwrap().is_empty());
                 assert_eq!(
                     fake.observed.calls.load(Ordering::Relaxed),
@@ -787,6 +969,7 @@ async fn method_error_boundaries(address: &str) {
                 OwnedScreenCast::start(connect(address).await, "x11:123".into()).unwrap();
             fake.observed.entered.notified().await;
             operation.cancel();
+            let proof = operation.cleanup_proof();
             let stopping = tokio::spawn(operation.stop_and_wait());
             // Observe the provider receiving the first Close attempt while
             // the original method is still held, before its object exists.
@@ -796,6 +979,10 @@ async fn method_error_boundaries(address: &str) {
             assert!(!stopping.is_finished());
             fake.observed.release.send_replace(true);
             let outcome = stopping.await.unwrap();
+            assert!(
+                !proof.confirms(&outcome),
+                "late method Error cannot borrow Close acknowledgement"
+            );
             assert!(
                 outcome.method_settled
                     && outcome.request_closed
@@ -901,15 +1088,23 @@ async fn private_bus_owned_request_lifecycle() {
     assert!(absent.stop_and_wait().await.client_disconnected);
 
     method_error_boundaries(&address).await;
+    genuine_terminal_response_evidence(&address).await;
 
     // Current-thread runtime: no owner task can run between start and cancel.
     let fake = FakePortal::start(&address, Behavior::default()).await;
     let operation = OwnedScreenCast::start(connect(&address).await, "x11:123".into()).unwrap();
     operation.cancel();
+    let proof = operation.cleanup_proof();
     let outcome = operation.stop_and_wait().await;
+    assert!(proof.confirms(&outcome), "actual pre-dispatch cancellation");
     assert!(outcome.client_disconnected && outcome.method_settled);
     assert_eq!(fake.observed.calls.load(Ordering::Relaxed), 0);
     assert!(!outcome.session_closed && !outcome.request_closed);
+    let evidence = outcome.evidence.unwrap();
+    assert_eq!(evidence.session, SessionEvidence::CreateNotDispatched);
+    assert!(evidence.requests.iter().all(|request| !request.dispatched));
+    assert_eq!(evidence.methods, [MethodEvidence::NotDispatched; 4]);
+    assert_eq!(evidence.session_close.attempts, 0);
     fake.close().await;
 
     for response_first in [true, false] {
@@ -924,7 +1119,9 @@ async fn private_bus_owned_request_lifecycle() {
         let operation = OwnedScreenCast::start(connect(&address).await, "x11:123".into()).unwrap();
         ready(&operation).await;
         assert!(operation.is_current());
+        let proof = operation.cleanup_proof();
         let result = operation.stop_and_wait().await;
+        assert!(proof.confirms(&result));
         assert!(
             result.session_closed
                 && result.request_closed
@@ -949,6 +1146,7 @@ async fn private_bus_owned_request_lifecycle() {
             .await
             .unwrap();
         operation.cancel();
+        let proof = operation.cleanup_proof();
         let stopping = tokio::spawn(operation.stop_and_wait());
         tokio::time::timeout(Duration::from_secs(3), async {
             while fake.observed.request_closes.load(Ordering::Relaxed) == 0 {
@@ -967,7 +1165,24 @@ async fn private_bus_owned_request_lifecycle() {
             .unwrap()
             .unwrap();
         assert!(result.session_closed && result.client_disconnected && result.method_settled);
+        assert!(
+            proof.confirms(&result),
+            "late return requires the later actual Close"
+        );
         assert!(fake.observed.request_closes.load(Ordering::Relaxed) >= 2);
+        let evidence = result.evidence.unwrap();
+        let index = match stage {
+            "CreateSession" => 0,
+            "SelectSources" => 1,
+            "Start" => 2,
+            _ => unreachable!(),
+        };
+        let close = evidence.requests[index].close;
+        assert_eq!(close.attempts, 2);
+        assert_eq!(close.first.status, CloseStatus::Unconfirmed);
+        assert!(!close.first.after_local_join);
+        assert_eq!(close.last.status, CloseStatus::Acknowledged);
+        assert!(close.last.after_local_join);
         assert!(fake.observed.resources.lock().unwrap().is_empty());
         fake.close().await;
     }
@@ -1036,74 +1251,90 @@ async fn private_bus_owned_request_lifecycle() {
     .await;
     let operation = OwnedScreenCast::start(connect(&address).await, "x11:123".into()).unwrap();
     ready(&operation).await;
+    let proof = operation.cleanup_proof();
     let outcome = tokio::time::timeout(Duration::from_secs(7), operation.stop_and_wait())
         .await
         .unwrap();
+    assert!(
+        !proof.confirms(&outcome),
+        "Close timeout is not a remote acknowledgement"
+    );
     assert!(outcome.client_disconnected && outcome.method_settled);
     assert!(!outcome.request_closed && !outcome.session_closed);
+    let evidence = outcome.evidence.unwrap();
+    assert_eq!(evidence.session, SessionEvidence::Granted);
+    assert_eq!(evidence.session_close.last.status, CloseStatus::Unconfirmed);
+    assert_eq!(
+        evidence.requests[2].close.last.status,
+        CloseStatus::Unconfirmed
+    );
     assert!(!fake.observed.resources.lock().unwrap().is_empty());
     fake.close().await;
 
-    // A foreign connection cannot revoke or complete the pinned owner's lease.
-    // A second, conflicting Response from the pinned owner must revoke Ready,
-    // even after the first response results have been consumed.
-    let fake = FakePortal::start(&address, Behavior::default()).await;
-    let client = connect(&address).await;
-    let destination = client.unique_name().unwrap().to_string();
-    let operation = OwnedScreenCast::start(client, "x11:123".into()).unwrap();
-    ready(&operation).await;
-    let request = fake
-        .observed
-        .request_paths
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
-    let session = fake.observed.resources.lock().unwrap()[&request].clone();
-    let foreign = connect(&address).await;
-    foreign
-        .emit_signal(
-            Some(destination.as_str()),
-            request.as_str(),
-            REQUEST,
-            "Response",
-            &(2u32, Results::new()),
-        )
-        .await
-        .unwrap();
-    foreign
-        .emit_signal(
-            Some(destination.as_str()),
-            session.as_str(),
-            SESSION,
-            "Closed",
-            &(Results::new(),),
-        )
-        .await
-        .unwrap();
-    // Yield only provides scheduling opportunities, not a bus delivery barrier.
-    // The production sender check and the subsequent genuine duplicate are the
-    // stronger assertions; this observation cannot prove delivery ordering.
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
+    for historical in [false, true] {
+        // A foreign connection cannot revoke or complete the pinned owner's lease.
+        // A second, conflicting Response from the pinned owner must revoke Ready,
+        // even after the first response results have been consumed.
+        let fake = FakePortal::start(&address, Behavior::default()).await;
+        let client = connect(&address).await;
+        let destination = client.unique_name().unwrap().to_string();
+        let operation = OwnedScreenCast::start(client, "x11:123".into()).unwrap();
+        ready(&operation).await;
+        let request = {
+            let paths = fake.observed.request_paths.lock().unwrap();
+            paths[if historical { 0 } else { paths.len() - 1 }].clone()
+        };
+        let session = fake.observed.resources.lock().unwrap()[&request].clone();
+        let foreign = connect(&address).await;
+        foreign
+            .emit_signal(
+                Some(destination.as_str()),
+                request.as_str(),
+                REQUEST,
+                "Response",
+                &(2u32, Results::new()),
+            )
+            .await
+            .unwrap();
+        foreign
+            .emit_signal(
+                Some(destination.as_str()),
+                session.as_str(),
+                SESSION,
+                "Closed",
+                &(Results::new(),),
+            )
+            .await
+            .unwrap();
+        // Yield only provides scheduling opportunities, not a bus delivery barrier.
+        // The production sender check and the subsequent genuine duplicate are the
+        // stronger assertions; this observation cannot prove delivery ordering.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(operation.is_current());
+        assert!(matches!(operation.status(), PortalStatus::Ready(_)));
+        fake.connection
+            .emit_signal(
+                Some(destination.as_str()),
+                request.as_str(),
+                REQUEST,
+                "Response",
+                &(2u32, Results::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ended(&operation).await, PortalError::Protocol);
+        let proof = operation.cleanup_proof();
+        let cleanup = operation.stop_and_wait().await;
+        assert!(cleanup.client_disconnected);
+        assert!(
+            !proof.confirms(&cleanup),
+            "original duplicate Response conflicts with proof"
+        );
+        foreign.close().await.unwrap();
+        fake.close().await;
     }
-    assert!(operation.is_current());
-    assert!(matches!(operation.status(), PortalStatus::Ready(_)));
-    fake.connection
-        .emit_signal(
-            Some(destination.as_str()),
-            request.as_str(),
-            REQUEST,
-            "Response",
-            &(2u32, Results::new()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ended(&operation).await, PortalError::Protocol);
-    assert!(operation.stop_and_wait().await.client_disconnected);
-    foreign.close().await.unwrap();
-    fake.close().await;
     for behavior in [
         Behavior {
             mismatched_request: true,
@@ -1424,6 +1655,18 @@ async fn remote_peers_eof(fake: &FakePortal) {
 }
 
 fn remote_cleanup_complete(outcome: CleanupOutcome, fake: &FakePortal) {
+    // Reused by actual Session and child cleanup assertions: typed evidence must
+    // survive the existing nested Joined receipt, not a reconstructed wrapper.
+    let evidence = outcome.evidence.expect("original nested Owner evidence");
+    assert_ne!(evidence.operation, 0);
+    let token = format!("lvx_{}_", evidence.operation);
+    assert!(fake
+        .observed
+        .request_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|path| path.contains(&token)));
     assert!(
         outcome.method_settled
             && outcome.request_closed
@@ -1720,7 +1963,13 @@ async fn remote_success_and_unclaimed(address: &str) {
             socket.read_exact(&mut byte).await.unwrap();
             assert_eq!(&byte, b"B");
             drop(socket);
-            remote_cleanup_complete(remote.stop_and_wait().await, &fake);
+            let proof = remote.cleanup_proof();
+            let cleanup = remote.stop_and_wait().await;
+            assert!(
+                proof.confirms(&cleanup),
+                "original remote FD wrapper keeps the same Owner proof"
+            );
+            remote_cleanup_complete(cleanup, &fake);
             remote_eof(peer).await;
             assert!(!transferred_observer.is_current());
         } else if action == 1 {
@@ -2288,6 +2537,7 @@ fn portal_observer_drop_never_cancels_and_owner_drop_notifies_existing_observers
     let operation = OwnedScreenCast {
         authority: None,
         id: 99,
+        cleanup_proof: CleanupProof::new(99),
         acquisition: Acquisition::Remote,
         shared: shared.clone(),
         cancel,
@@ -2348,6 +2598,7 @@ async fn observed_actor_panic_notifies_even_with_retained_state_sender() {
     let operation = OwnedScreenCast {
         authority: None,
         id: 101,
+        cleanup_proof: CleanupProof::new(101),
         acquisition: Acquisition::Remote,
         shared,
         cancel,
@@ -2417,6 +2668,7 @@ async fn failed_transfer_returns_original_owner_for_explicit_join() {
     let operation = OwnedScreenCast {
         authority: None,
         id: 102,
+        cleanup_proof: CleanupProof::new(102),
         acquisition: Acquisition::Remote,
         shared,
         cancel,
@@ -2788,6 +3040,10 @@ async fn combined_ready_stop(application: &gtk::Application, abandon_wait: bool)
     };
     assert_eq!(receipt.snapshot(), Some(Ok(cleanup)));
     assert_eq!(
+        receipt.original_cleanup_status(),
+        crate::linux_portal_session::OriginalCleanupStatus::OriginalLifecycleComplete
+    );
+    assert_eq!(
         custody.snapshot(),
         super::super::linux_portal_session::CustodyState::Completed
     );
@@ -2976,6 +3232,81 @@ async fn combined_unpolled_stop_drop(application: &gtk::Application) {
     parent.finish();
 }
 
+// True original phases: no portal construction before dispatch, and genuine
+// unsuccessful Create responses without a disclosed Session. These use the
+// same GTK parent, connector, dedicated bus, retained Session and portal Owner.
+async fn combined_receipt_absence_and_no_grant(application: &gtk::Application) {
+    use crate::linux_portal_parent::{combined_fixture::TestParentOwner, ReleaseOutcome};
+    use crate::linux_portal_session::{
+        begin_with_test_parent, reserve_test_session, CustodyState, OriginalCleanupStatus,
+    };
+    for code in [None, Some(1u32), Some(2u32)] {
+        let permit = reserve_test_session().unwrap();
+        let (authority, _binding) = CaptureAuthority::pair();
+        let (mut parent, lease) =
+            TestParentOwner::begin_with_authority(application, Some(authority.clone()));
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        let fake = FakePortal::start_with_parent(
+            &address,
+            Behavior {
+                deny: code.map(|code| ("CreateSession", code)),
+                ..Default::default()
+            },
+            parent.expected_parent().to_owned(),
+        )
+        .await;
+        let session =
+            begin_with_test_parent(lease, async move { Ok(connect(&address).await) }, permit);
+        let mut completion = session.observe_cleanup();
+        let custody = session.observe_custody();
+        assert_eq!(
+            completion.original_cleanup_status(),
+            OriginalCleanupStatus::Pending
+        );
+        if code.is_none() {
+            // No await/GTK pump between actual begin and original cancellation.
+            session.cancel();
+        }
+        let cleanup = combined_drive(&mut parent, completion.wait())
+            .await
+            .unwrap();
+        assert!(!authority.is_current());
+        assert_eq!(custody.snapshot(), CustodyState::Completed);
+        assert_eq!(
+            completion.original_cleanup_status(),
+            OriginalCleanupStatus::OriginalLifecycleComplete
+        );
+        assert!(matches!(
+            cleanup.parent,
+            ReleaseOutcome::Released | ReleaseOutcome::WindowGone
+        ));
+        if let Some(code) = code {
+            assert_eq!(fake.observed.calls.load(Ordering::Relaxed), 1);
+            let Some(Ok(PortalJoinOutcome::Joined(portal))) = cleanup.portal else {
+                panic!("genuine no-grant needs the original joined portal actor")
+            };
+            assert!(!portal.session_closed && !portal.request_closed);
+            assert_eq!(
+                portal.evidence.unwrap().session,
+                if code == 1 {
+                    SessionEvidence::ProtocolNoGrantCancelled
+                } else {
+                    SessionEvidence::ProtocolNoGrantEndedOtherwise
+                }
+            );
+            assert_eq!(cleanup.connection_closed, Some(true));
+        } else {
+            assert_eq!(fake.observed.calls.load(Ordering::Relaxed), 0);
+            assert!(cleanup.portal.is_none() && cleanup.connection_closed.is_none());
+        }
+        assert!(fake.observed.resources.lock().unwrap().is_empty());
+        assert!(!parent.registered());
+        drop(session);
+        fake.close().await;
+        parent.finish();
+    }
+}
+
 async fn combined_owner_replacement(application: &gtk::Application) {
     use super::super::linux_portal_parent::combined_fixture::TestParentOwner;
     use super::super::linux_portal_session::{begin_with_test_parent, EndReason, SessionStatus};
@@ -3084,6 +3415,8 @@ async fn private_x11_parent_portal_session_lifecycle() {
     // Both fixture entry points check isolation before touching GTK.
     tokio::time::timeout(Duration::from_secs(60), async {
         let application = TestParentOwner::application();
+        combined_receipt_absence_and_no_grant(&application).await;
+        eprintln!("combined original receipt phase/no-grant cases: passed");
         combined_ready_stop(&application, false).await;
         eprintln!("combined case ready_stop: passed");
         combined_ready_stop(&application, true).await;
@@ -3124,6 +3457,7 @@ async fn authority_actor_outside_lock_panic_revokes_before_completion_closes() {
     let operation = OwnedScreenCast {
         authority: Some(authority.clone()),
         id: 1,
+        cleanup_proof: CleanupProof::new(1),
         acquisition: Acquisition::Remote,
         shared: Arc::new(Mutex::new(Shared {
             changed: watch::channel(()).0,
@@ -3255,6 +3589,10 @@ fn private_x11_parent_portal_session_runtime_custody() {
         assert!(!authority.is_current());
         assert_eq!(custody.snapshot(), CustodyState::Abandoned);
         assert!(matches!(receipt.snapshot(), Some(Err(_))));
+        assert_eq!(
+            receipt.original_cleanup_status(),
+            crate::linux_portal_session::OriginalCleanupStatus::Unconfirmed
+        );
         parent.pump();
         assert_eq!(
             parent.release_commands(),
@@ -3494,6 +3832,10 @@ fn private_x11_parent_portal_child_handoff() {
                 crate::linux_portal_session::EndReason::SupervisorFailed
             };
             combined_cleanup(cleanup, expected_reason, &fake);
+            assert_eq!(
+                session.original_cleanup_status(),
+                crate::linux_portal_session::OriginalCleanupStatus::OriginalLifecycleComplete
+            );
             assert_eq!(custody.snapshot(), CustodyState::Completed);
             assert_eq!(parent.release_commands(), 1);
             assert!(!parent.registered());
@@ -3543,6 +3885,10 @@ fn private_x11_parent_portal_child_handoff() {
                 result.cleanup.is_none(),
                 "unconfirmed wait cannot start portal cleanup"
             );
+            assert_eq!(
+                session.original_cleanup_status(),
+                crate::linux_portal_session::OriginalCleanupStatus::Unconfirmed
+            );
             assert_eq!(custody.snapshot(), CustodyState::Completed);
             assert!(!authority.is_current());
             assert!(parent.registered());
@@ -3569,6 +3915,10 @@ fn private_x11_parent_portal_child_handoff() {
             assert!(!authority.is_current());
             assert_eq!(custody.snapshot(), CustodyState::Abandoned);
             assert!(matches!(receipt.snapshot(), Some(Err(_))));
+            assert_eq!(
+                session.original_cleanup_status(),
+                crate::linux_portal_session::OriginalCleanupStatus::Unconfirmed
+            );
             let cleanup_runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -4050,3 +4400,18 @@ include!("linux_portal_owned_frame_test.rs");
 
 #[cfg(feature = "native-frame-fixture")]
 include!("production_live_qualification_test.rs");
+
+#[cfg(feature = "native-frame-fixture")]
+include!("production_fault_qualification_test.rs");
+
+#[cfg(feature = "native-frame-fixture")]
+include!("production_inflight_qualification_test.rs");
+
+#[cfg(feature = "native-frame-fixture")]
+include!("linux_screen_share_original_test.rs");
+
+#[cfg(all(test, feature = "native-frame-fixture"))]
+include!("production_noarm_qualification_test.rs");
+
+#[cfg(all(test, feature = "native-frame-fixture"))]
+include!("production_stop_contention_qualification_test.rs");

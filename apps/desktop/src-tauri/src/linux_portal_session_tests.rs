@@ -4,7 +4,12 @@ use std::task::{Context, Poll, Waker};
 use tokio::sync::oneshot;
 
 fn control() -> Arc<Shared> {
+    let receipt_identity = Arc::new(());
+    let mut proof = SessionProof::new(receipt_identity.clone());
+    proof.connection_acquired = None; // control sentinel is not an original Owner
     Arc::new(Shared {
+        receipt_identity,
+        cleanup_proof: Mutex::new(proof),
         authority: None,
         state: Mutex::new(State {
             status: SessionStatus::AcquiringParent,
@@ -145,7 +150,12 @@ async fn cleanup_observer_survives_cancelled_consuming_stop() {
 #[test]
 fn common_revocation_fails_closed_without_latching_an_invented_cause() {
     let (authority, _binding) = CaptureAuthority::pair();
+    let receipt_identity = Arc::new(());
+    let mut proof = SessionProof::new(receipt_identity.clone());
+    proof.connection_acquired = None; // control sentinel is not an original Owner
     let shared = Shared {
+        receipt_identity,
+        cleanup_proof: Mutex::new(proof),
         authority: Some(authority.clone()),
         state: Mutex::new(State {
             status: SessionStatus::AcquiringParent,
@@ -298,7 +308,12 @@ fn shared_admission_has_one_reservation_and_observer_does_not_keep_it() {
 #[test]
 fn frame_probe_does_not_publish_or_revoke_for_missing_original_capabilities() {
     let (authority, _binding) = CaptureAuthority::pair();
+    let receipt_identity = Arc::new(());
+    let mut proof = SessionProof::new(receipt_identity.clone());
+    proof.connection_acquired = None; // control sentinel is not an original Owner
     let shared = Shared {
+        receipt_identity,
+        cleanup_proof: Mutex::new(proof),
         authority: Some(authority.clone()),
         state: Mutex::new(State {
             status: SessionStatus::RemoteReady,
@@ -361,4 +376,22 @@ fn frame_probe_refuses_acquisition_and_preserves_original_sticky_reason() {
     );
     assert!(!changes.has_changed().unwrap());
     assert!(!cancellations.has_changed().unwrap());
+}
+
+#[test]
+fn copy_receipt_and_equal_numeric_fields_cannot_mint_original_cleanup_proof() {
+    let state = control();
+    let cleanup = SessionCleanup {
+        reason: EndReason::Cancelled,
+        portal: None,
+        connection_closed: None,
+        parent: ReleaseOutcome::Released,
+    };
+    assert!(!state.cleanup_confirmed(&cleanup));
+    let identity = Arc::new(());
+    let mut proof = SessionProof::new(identity.clone());
+    proof.final_cleanup = Some(cleanup);
+    assert!(!proof.confirms(&Arc::new(()), &cleanup));
+    proof.connection_acquired = None;
+    assert!(!proof.confirms(&identity, &cleanup));
 }
