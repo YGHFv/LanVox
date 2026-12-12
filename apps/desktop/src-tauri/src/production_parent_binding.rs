@@ -99,10 +99,13 @@ impl Reservation {
         self.ticket.is_some()
     }
 }
-pub(crate) struct CloseOriginal(LinuxRawCaptureIngress);
+pub(crate) struct CloseOriginal {
+    ingress: LinuxRawCaptureIngress,
+    reason: CaptureCloseReason,
+}
 impl CloseOriginal {
     pub(crate) fn publish(self) {
-        self.0.close(CaptureCloseReason::OwnerFailed);
+        self.ingress.close(self.reason);
     }
 }
 
@@ -161,7 +164,21 @@ impl ProductionFrameBinding {
         }
         self.failed = true;
         // No pending take, ticket Drop, successful cancellation or fake wait.
-        Ok(CloseOriginal(self.ingress.clone()))
+        Ok(self.original_failed_notice())
+    }
+    // Fixed terminal notices carry no ticket, endpoint or new authority. The
+    // original Session publishes only after its async cleanup, outside Slot.
+    pub(crate) fn original_cancelled_notice(&self) -> CloseOriginal {
+        CloseOriginal {
+            ingress: self.ingress.clone(),
+            reason: CaptureCloseReason::Cancelled,
+        }
+    }
+    pub(crate) fn original_failed_notice(&self) -> CloseOriginal {
+        CloseOriginal {
+            ingress: self.ingress.clone(),
+            reason: CaptureCloseReason::OwnerFailed,
+        }
     }
     /// Terminal-only exception: original sealed identity is sufficient after
     /// revocation. No caller bytes, labels, reason, timestamp or feed callback.
@@ -442,5 +459,106 @@ impl ProductionFrameBinding {
         self.retired = request.get();
         self.pending = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use lanvox_video::{
+        prepare_linux_raw_capture_with_authority, CaptureAuthority, CaptureEvent, CapturePoll,
+        FrameCapturer, LinuxRawCaptureOptions,
+    };
+    use std::sync::Mutex;
+
+    fn check_original_close(failure_first: bool) {
+        let (authority, original) = CaptureAuthority::pair();
+        let (mut capturer, ingress, gate) = prepare_linux_raw_capture_with_authority(
+            LinuxRawCaptureOptions {
+                max_native: CaptureSize {
+                    width: 2,
+                    height: 2,
+                },
+                max_fps: 15,
+            },
+            original,
+        )
+        .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let observed_gate = gate.clone();
+        let slot = ingress.slot_handle();
+        gate.install_observer(Arc::new(move |event| {
+            if let CaptureEvent::Closed(reason) = event {
+                // Reentry must observe the original gate without any gate,
+                // ingress or Slot lock held across this foreign callback.
+                assert_eq!(observed_gate.terminal_reason(), Some(reason));
+                slot.clear();
+                observed.lock().unwrap().push(reason);
+            }
+        }))
+        .unwrap();
+        ingress
+            .format_ready(
+                1,
+                CaptureSize {
+                    width: 2,
+                    height: 2,
+                },
+                LinuxRawFormat::Bgrx,
+            )
+            .unwrap();
+        assert!(matches!(
+            capturer.poll_capture().unwrap(),
+            CapturePoll::Pending
+        ));
+        let ticket = ingress.reserve_buffer(1).unwrap();
+        let (channels, helper) = super::super::production_transport::factory().unwrap();
+        let (mut binding, access) = ProductionFrameBinding::from_original_factory(
+            ingress,
+            Identity::new(7, 11).unwrap(),
+            9,
+            channels,
+        )
+        .unwrap();
+        binding.pending = Some(Pending {
+            ticket: Some(ticket),
+            credit: None,
+            assembly: None,
+            sent: false,
+            any_chunk: false,
+        });
+        authority.invalidate();
+        assert!(capturer.poll_capture().is_err());
+        assert!(events.lock().unwrap().is_empty());
+        if failure_first {
+            binding.fail(&access).unwrap().publish();
+        }
+        binding.original_cancelled_notice().publish();
+        binding.original_failed_notice().publish();
+        binding.original_cancelled_notice().publish();
+        let reason = if failure_first {
+            CaptureCloseReason::OwnerFailed
+        } else {
+            CaptureCloseReason::Cancelled
+        };
+        assert_eq!(*events.lock().unwrap(), vec![reason]);
+        assert_eq!(gate.terminal_reason(), Some(reason));
+        assert!(binding.pending.as_ref().unwrap().ticket.is_some());
+        drop(binding);
+        assert_eq!(*events.lock().unwrap(), vec![reason]);
+        drop(capturer);
+        assert_eq!(*events.lock().unwrap(), vec![reason]);
+        drop(helper);
+    }
+
+    #[test]
+    fn original_cancel_notice_closes_once_while_capturer_and_ticket_remain_alive() {
+        check_original_close(false);
+    }
+
+    #[test]
+    fn original_failure_notice_remains_first_after_later_cancel() {
+        check_original_close(true);
     }
 }

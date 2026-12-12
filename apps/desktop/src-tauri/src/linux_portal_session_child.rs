@@ -283,6 +283,15 @@ impl PortalChildBundle {
             frame,
         } = self;
         let result = resources.cleanup(reason, &shared).await;
+        if let Some(binding) = production_frame.as_ref() {
+            let notice = if reason == EndReason::Cancelled {
+                binding.original_cancelled_notice()
+            } else {
+                binding.original_failed_notice()
+            };
+            // Publish after async cleanup returned, with no custody/Session lock held.
+            notice.publish();
+        }
         // Keep original ingress/identity/parent endpoint through actual cleanup
         // awaits. Runtime loss retains this same captured work, not a facade.
         #[cfg(feature = "native-frame-fixture")]
