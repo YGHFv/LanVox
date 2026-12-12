@@ -117,122 +117,129 @@ fn private_x11_original_manager_pending_picker_cancel() {
         .xid();
     assert_ne!(xid, 0);
     let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+    let application = app.handle().clone();
     let worker = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let engine = original_manager_qualification::engine().await;
-            let screen = Arc::new(Mutex::new(crate::ScreenShareManager::default()));
-            let manager = LinuxScreenShareManager::new(engine.clone(), screen.clone());
-            let fake = FakePortal::start_with_parent(
-                &address,
-                Behavior {
-                    // The ScreenCast picker is presented by Start, after a
-                    // successful CreateSession and SelectSources response.
-                    hold: Some("Start"),
-                    deny: Some(("Start", 1)),
-                    ..Default::default()
-                },
-                format!("x11:{xid:x}"),
-            )
-            .await;
-            let binding_deadline = Instant::now() + Duration::from_secs(3);
-            while engine.try_native_screen_share_binding().is_none() {
-                assert!(Instant::now() < binding_deadline);
-                tokio::task::yield_now().await;
-            }
-            let first = manager.qualification_reserve(window.clone()).unwrap();
-            assert_eq!(first.phase, "preparing");
-            assert_eq!(first.cleanup, "pending");
-            assert!(!first.can_start);
-            assert_eq!(first.publication, "none");
-            assert!(
-                manager.qualification_reserve(window).is_err(),
-                "duplicate cannot replace original"
-            );
-            let operation = first.operation_id.as_ref().unwrap();
-            let entered = Instant::now() + Duration::from_secs(5);
-            while fake.observed.held_call.lock().unwrap().is_none() {
-                assert!(Instant::now() < entered, "original ScreenCast picker dispatch");
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            let held_call = fake.observed.held_call.lock().unwrap().clone().unwrap();
-            assert_eq!(
-                held_call.header().member().unwrap().as_str(),
-                "Start",
-                "picker is pending only after original ScreenCast Start dispatch"
-            );
-            assert_eq!(
-                fake.observed.calls.load(Ordering::SeqCst),
-                3,
-                "CreateSession and SelectSources succeeded before the held picker request"
-            );
-            let waiting_format = Instant::now() + Duration::from_secs(3);
-            let pending = loop {
-                let status = manager.qualification_snapshot();
-                if status.phase == "waiting_format" {
-                    break status;
-                }
-                assert!(
-                    Instant::now() < waiting_format,
-                    "held picker remains attached to the original manager before format"
-                );
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            };
-            assert_eq!(pending.instance_id, first.instance_id);
-            assert_eq!(pending.operation_id.as_deref(), Some(operation.as_str()));
-            assert_eq!(pending.cleanup, "pending");
-            assert_eq!(pending.publication, "none");
-            assert!(!pending.can_start);
-            let stopped = manager.stop(&first.instance_id, operation).unwrap();
-            assert_eq!(stopped.phase, "stopping");
-            assert_eq!(stopped.cleanup, "pending");
-            assert!(screen.lock().unwrap().linux_operation.is_some());
-            assert!(manager.stop("foreign-instance", operation).is_err());
-            // A real typed denial settles the held original method; neither
-            // cancelling nor joining a local task manufactures remote absence.
-            fake.observed.release.send_replace(true);
-            let until = Instant::now() + Duration::from_secs(10);
-            loop {
-                let status = manager.qualification_snapshot();
-                assert_ne!(
-                    status.phase, "blocked",
-                    "original cleanup remained unconfirmed"
-                );
-                if status.cleanup == "confirmed" {
-                    assert_eq!(status.phase, "stopped");
-                    assert_eq!(status.publication, "none");
-                    break;
-                }
-                assert!(Instant::now() < until, "original manager cleanup deadline");
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            {
-                let share = screen.lock().unwrap();
-                assert!(share.linux_operation.is_none());
-                assert!(share.session.is_none());
-            }
-            assert_eq!(
-                fake.observed.opens.load(Ordering::SeqCst),
-                0,
-                "no remote/helper import on genuine denied picker"
-            );
-            fake.close().await;
-            engine.leave_room().await.unwrap();
-        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                tokio::time::timeout(Duration::from_secs(25), async move {
+                    let engine = original_manager_qualification::engine().await;
+                    let screen = Arc::new(Mutex::new(crate::ScreenShareManager::default()));
+                    let manager = LinuxScreenShareManager::new(engine.clone(), screen.clone());
+                    let fake = FakePortal::start_with_parent(
+                        &address,
+                        Behavior {
+                            // The ScreenCast picker is presented by Start, after a
+                            // successful CreateSession and SelectSources response.
+                            hold: Some("Start"),
+                            deny: Some(("Start", 1)),
+                            ..Default::default()
+                        },
+                        format!("x11:{xid:x}"),
+                    )
+                    .await;
+                    let binding_deadline = Instant::now() + Duration::from_secs(3);
+                    while engine.try_native_screen_share_binding().is_none() {
+                        assert!(Instant::now() < binding_deadline);
+                        tokio::task::yield_now().await;
+                    }
+                    let first = manager.qualification_reserve(window.clone()).unwrap();
+                    assert_eq!(first.phase, "preparing");
+                    assert_eq!(first.cleanup, "pending");
+                    assert!(!first.can_start);
+                    assert_eq!(first.publication, "none");
+                    assert!(
+                        manager.qualification_reserve(window).is_err(),
+                        "duplicate cannot replace original"
+                    );
+                    let operation = first.operation_id.as_ref().unwrap();
+                    let entered = Instant::now() + Duration::from_secs(5);
+                    while fake.observed.held_call.lock().unwrap().is_none() {
+                        assert!(
+                            Instant::now() < entered,
+                            "original ScreenCast picker dispatch"
+                        );
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    let held_call = fake.observed.held_call.lock().unwrap().clone().unwrap();
+                    assert_eq!(
+                        held_call.header().member().unwrap().as_str(),
+                        "Start",
+                        "picker is pending only after original ScreenCast Start dispatch"
+                    );
+                    assert_eq!(
+                        fake.observed.calls.load(Ordering::SeqCst),
+                        3,
+                        "CreateSession and SelectSources succeeded before the held picker request"
+                    );
+                    let waiting_format = Instant::now() + Duration::from_secs(3);
+                    let pending = loop {
+                        let status = manager.qualification_snapshot();
+                        if status.phase == "waiting_format" {
+                            break status;
+                        }
+                        assert!(
+                            Instant::now() < waiting_format,
+                            "held picker remains attached to the original manager before format"
+                        );
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    };
+                    assert_eq!(pending.instance_id, first.instance_id);
+                    assert_eq!(pending.operation_id.as_deref(), Some(operation.as_str()));
+                    assert_eq!(pending.cleanup, "pending");
+                    assert_eq!(pending.publication, "none");
+                    assert!(!pending.can_start);
+                    let stopped = manager.stop(&first.instance_id, operation).unwrap();
+                    assert_eq!(stopped.phase, "stopping");
+                    assert_eq!(stopped.cleanup, "pending");
+                    assert!(screen.lock().unwrap().linux_operation.is_some());
+                    assert!(manager.stop("foreign-instance", operation).is_err());
+                    // A real typed denial settles the held original method; neither
+                    // cancelling nor joining a local task manufactures remote absence.
+                    fake.observed.release.send_replace(true);
+                    let until = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        let status = manager.qualification_snapshot();
+                        assert_ne!(
+                            status.phase, "blocked",
+                            "original cleanup remained unconfirmed"
+                        );
+                        if status.cleanup == "confirmed" {
+                            assert_eq!(status.phase, "stopped");
+                            assert_eq!(status.publication, "none");
+                            break;
+                        }
+                        assert!(Instant::now() < until, "original manager cleanup deadline");
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    {
+                        let share = screen.lock().unwrap();
+                        assert!(share.linux_operation.is_none());
+                        assert!(share.session.is_none());
+                    }
+                    assert_eq!(
+                        fake.observed.opens.load(Ordering::SeqCst),
+                        0,
+                        "no remote/helper import on genuine denied picker"
+                    );
+                    fake.close().await;
+                    engine.leave_room().await.unwrap();
+                })
+                .await
+                .expect("original coordinator qualification bound");
+            });
+        }));
+        application.exit(if result.is_ok() { 0 } else { 1 });
+        result
     });
-    let until = Instant::now() + Duration::from_secs(25);
-    while !worker.is_finished() {
-        assert!(
-            Instant::now() < until,
-            "original coordinator qualification bound"
-        );
-        gtk::glib::MainContext::default().iteration(false);
-        std::thread::yield_now();
+    let status = app.run_return(|_, _| {});
+    if let Err(error) = worker.join().unwrap() {
+        std::panic::resume_unwind(error);
     }
-    worker.join().unwrap();
+    assert_eq!(status, 0);
     drop(app);
     println!("\nmanager-cancel-case-complete:pending-picker-cancel");
 }
