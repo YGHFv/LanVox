@@ -798,16 +798,17 @@ mod tests {
         assert!(engine.snapshot().room_state.members["local"]
             .active_stream
             .is_none());
-        let screen = screen.lock().unwrap();
-        assert!(screen.session.is_none());
-        assert!(screen.descriptor_source.is_none());
-        assert_eq!(
-            screen.linux_operation,
-            Some(key.sequence()),
-            "portal cleanup is still separate"
-        );
-        assert!(!screen.last_telemetry.capture_cleanup_confirmed);
-        drop(screen);
+        {
+            let screen = screen.lock().unwrap();
+            assert!(screen.session.is_none());
+            assert!(screen.descriptor_source.is_none());
+            assert_eq!(
+                screen.linux_operation,
+                Some(key.sequence()),
+                "portal cleanup is still separate"
+            );
+            assert!(!screen.last_telemetry.capture_cleanup_confirmed);
+        }
         engine.leave_room().await.unwrap();
     }
     #[tokio::test]
