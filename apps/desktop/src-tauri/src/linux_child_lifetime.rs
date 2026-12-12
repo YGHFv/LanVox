@@ -486,18 +486,14 @@ impl FixtureOwner {
         self.announced
             .recv_timeout(Duration::from_secs(2))
             .map_err(|error| match error {
-                std::sync::mpsc::RecvTimeoutError::Timeout => {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "fixture child announcement timed out",
-                    )
-                }
-                std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                    std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "fixture child announcement channel disconnected",
-                    )
-                }
+                std::sync::mpsc::RecvTimeoutError::Timeout => std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "fixture child announcement timed out",
+                ),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "fixture child announcement channel disconnected",
+                ),
             })
     }
 }
