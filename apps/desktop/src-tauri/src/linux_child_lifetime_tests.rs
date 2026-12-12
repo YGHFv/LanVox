@@ -110,6 +110,7 @@ fn start(
             command,
             deadline,
             fault,
+            #[cfg(feature = "owner-lifecycle-fixture")]
             announce_fixture_child: None,
         },
         authority.clone(),

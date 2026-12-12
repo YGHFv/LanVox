@@ -64,6 +64,7 @@ fn fixture(mode: &str, fault: TestFault) -> Fixture {
         plan: Plan {
             command,
             deadline: Duration::from_secs(5),
+            #[cfg(feature = "owner-lifecycle-fixture")]
             announce_fixture_child: None,
             fault,
         },
