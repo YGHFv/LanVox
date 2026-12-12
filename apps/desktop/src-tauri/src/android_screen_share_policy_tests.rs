@@ -291,10 +291,25 @@ async fn exact_nonce_wrong_generation_consumes_original_and_wrong_nonce_preserve
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resize_preserves_old_ticket_until_drop_and_never_rebinds_it_to_new_epoch() {
+    async fn reserve_current(f: &Fixture, id: &str, generation: u64) -> u64 {
+        let mut reserved = None;
+        // The real encoder polls the same ingress state. A nonblocking reserve
+        // may return None while it holds that lock; require eventual success
+        // within the existing bound without changing operation or generation.
+        progress(|| {
+            let op = f.manager.operation(id).expect("original operation disappeared");
+            assert!(f.manager.current(&op));
+            assert!(op.gate.terminal_reason().is_none());
+            assert_eq!(op.state.lock().unwrap().generation, generation);
+            reserved = f.manager.reserve(id, generation).expect("current reservation failed");
+            reserved.is_some()
+        }).await;
+        reserved.expect("current generation ticket was never reserved")
+    }
     let f = Fixture::new().await;
     let id = f.start();
     assert!(f.manager.ready(&id, 1, 160, 90).unwrap());
-    let nonce = f.manager.reserve(&id, 1).unwrap().unwrap();
+    let nonce = reserve_current(&f, &id, 1).await;
     let next = f.manager.resize(&id, 1).unwrap().unwrap();
     assert_eq!(next, 2);
     assert!(!f.manager.status().telemetry.preview_valid);
@@ -306,7 +321,8 @@ async fn resize_preserves_old_ticket_until_drop_and_never_rebinds_it_to_new_epoc
         pixel_stride: 4, offset: 0,
     }, &vec![255; 160 * 90 * 4], 1_000_000).unwrap());
     assert!(f.manager.reserve(&id, 1).unwrap().is_none());
-    let fresh = f.manager.reserve(&id, next).unwrap().unwrap();
+    let fresh = reserve_current(&f, &id, next).await;
+    assert_ne!(fresh, nonce);
     f.manager.drop_ticket(&id, nonce);
     assert!(f.manager.reserve(&id, next).unwrap().is_none());
     f.manager.drop_ticket(&id, fresh);
