@@ -321,10 +321,30 @@ mod tests;
 // implement the sealed lifecycle or supply a cleanup-success boolean.
 mod original_adapter {
     use super::super::OperationBundle;
+    #[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+    use super::Arc;
     use super::{sealed, Key, Manager, OriginalCleanup, OriginalLifecycle, Phase};
     // Reads only the same concrete bundle's cached original-media observation.
     // Stop/Blocked are terminal against late format/IDR progress.
     impl Manager<OperationBundle> {
+        #[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+        pub(in super::super) fn qualification_observe(
+            &self,
+            key: &Key,
+        ) -> Option<OriginalObservation> {
+            let slot = self.slot.as_ref()?;
+            if !slot.key.matches(key) {
+                return None;
+            }
+            let operation = slot.operation.as_ref()?;
+            Some(OriginalObservation {
+                cleanup: operation.cleanup.clone(),
+                custody: operation.original.qualification_custody(),
+                child: operation.original.qualification_child(),
+                media: operation.media.clone(),
+            })
+        }
+
         pub(in super::super) fn original_media_progress(&mut self, key: &Key) {
             let Some(slot) = self.slot.as_mut() else {
                 return;
@@ -347,6 +367,16 @@ mod original_adapter {
             };
         }
     }
+
+    #[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+    pub(in super::super) struct OriginalObservation {
+        pub(in super::super) cleanup: crate::linux_retained_task::RetainedTask<
+            crate::linux_portal_session::child::ChildCleanup,
+        >,
+        pub(in super::super) custody: crate::linux_portal_session::CustodyObservation,
+        pub(in super::super) child: Option<crate::linux_child_lifetime::Observation>,
+        pub(in super::super) media: Arc<super::super::media::OriginalMedia>,
+    }
     impl sealed::Sealed for OperationBundle {}
     impl OriginalLifecycle for OperationBundle {
         fn request_stop(&mut self) {
@@ -357,3 +387,6 @@ mod original_adapter {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+pub(super) use original_adapter::OriginalObservation;

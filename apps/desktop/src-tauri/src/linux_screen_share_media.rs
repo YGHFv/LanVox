@@ -132,6 +132,80 @@ impl OriginalMedia {
     pub(super) fn progress(&self) -> u8 {
         self.progress.load(Ordering::Acquire)
     }
+    #[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+    pub(super) fn qualification_projection(&self) -> QualificationProjection {
+        // Clone only read-only evidence while holding stage. Receipt validation
+        // may touch core/publication state, so it must run after this guard drops.
+        let (stage, confirmed) = {
+            let Ok(stage) = self.stage.lock() else {
+                return QualificationProjection::unavailable(self.progress());
+            };
+            match &*stage {
+                Stage::RawOnly(_) => ("raw-only", None),
+                Stage::ReservationUnconfirmed(_) => ("reservation-unconfirmed", None),
+                Stage::CoreReserved(_) => ("core-reserved", None),
+                Stage::ForwarderOwned(_) => ("forwarder-owned", None),
+                Stage::Installed(_) => ("installed", None),
+                Stage::Retiring { .. } => ("retiring", None),
+                Stage::RetainedFailure(_) => ("retained-failure", None),
+                Stage::Confirmed(Receipt::RawDestroyed) => ("confirmed-raw", None),
+                Stage::Confirmed(Receipt::Core { .. }) => ("confirmed-core", None),
+                Stage::Confirmed(Receipt::Session {
+                    _publication,
+                    _outcome,
+                }) => (
+                    "confirmed-session",
+                    Some((_publication.clone(), _outcome.clone())),
+                ),
+                Stage::Working => ("working", None),
+            }
+        };
+        let Some((publication, outcome)) = confirmed else {
+            return QualificationProjection {
+                progress: self.progress(),
+                stage,
+                publication_confirmed: false,
+                publication_failed: false,
+                panicked: false,
+                encoder_join: None,
+                forwarder_join: None,
+                encoded_frames: None,
+                keyframes_sent: None,
+                telemetry_active: None,
+                preview_valid: None,
+                capture_cleanup_confirmed: None,
+            };
+        };
+        let publication_confirmed = outcome.confirms(&publication);
+        let telemetry = outcome.telemetry();
+        QualificationProjection {
+            progress: self.progress(),
+            stage,
+            publication_confirmed,
+            publication_failed: outcome.publication_failure().is_some(),
+            panicked: outcome.panicked(),
+            encoder_join: Some(match outcome.encoder() {
+                crate::media_retirement::EncoderJoin::Returned => "returned",
+                crate::media_retirement::EncoderJoin::NeverSpawned => "never-spawned",
+                crate::media_retirement::EncoderJoin::CaughtPanic => "caught-panic",
+                crate::media_retirement::EncoderJoin::UncaughtPanic => "uncaught-panic",
+                crate::media_retirement::EncoderJoin::Missing => "missing",
+                crate::media_retirement::EncoderJoin::ReaperFailed => "reaper-failed",
+            }),
+            forwarder_join: Some(match outcome.forwarder() {
+                crate::media_retirement::ForwarderJoin::Returned => "returned",
+                crate::media_retirement::ForwarderJoin::Cancelled => "cancelled",
+                crate::media_retirement::ForwarderJoin::Panicked => "panicked",
+                crate::media_retirement::ForwarderJoin::Missing => "missing",
+                crate::media_retirement::ForwarderJoin::Failed => "failed",
+            }),
+            encoded_frames: Some(telemetry.encoded_frames),
+            keyframes_sent: Some(telemetry.keyframes_sent),
+            telemetry_active: Some(telemetry.active),
+            preview_valid: Some(telemetry.preview_valid),
+            capture_cleanup_confirmed: Some(telemetry.capture_cleanup_confirmed),
+        }
+    }
     pub(super) fn snapshot(&self) -> super::policy::OriginalCleanup {
         match self.cleanup.load(Ordering::Acquire) {
             1 => super::policy::OriginalCleanup::Confirmed,
@@ -509,6 +583,42 @@ impl OriginalMedia {
             self.blocked();
         }
         Stage::Confirmed(receipt)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+pub(crate) struct QualificationProjection {
+    pub(crate) progress: u8,
+    pub(crate) stage: &'static str,
+    pub(crate) publication_confirmed: bool,
+    pub(crate) publication_failed: bool,
+    pub(crate) panicked: bool,
+    pub(crate) encoder_join: Option<&'static str>,
+    pub(crate) forwarder_join: Option<&'static str>,
+    pub(crate) encoded_frames: Option<u64>,
+    pub(crate) keyframes_sent: Option<u64>,
+    pub(crate) telemetry_active: Option<bool>,
+    pub(crate) preview_valid: Option<bool>,
+    pub(crate) capture_cleanup_confirmed: Option<bool>,
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+impl QualificationProjection {
+    fn unavailable(progress: u8) -> Self {
+        Self {
+            progress,
+            stage: "observation-unavailable",
+            publication_confirmed: false,
+            publication_failed: true,
+            panicked: false,
+            encoder_join: None,
+            forwarder_join: None,
+            encoded_frames: None,
+            keyframes_sent: None,
+            telemetry_active: None,
+            preview_valid: None,
+            capture_cleanup_confirmed: None,
+        }
     }
 }
 impl Drop for OriginalMedia {

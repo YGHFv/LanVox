@@ -375,6 +375,11 @@ jobs:
           bash scripts/test-linux-portal-request.sh --native-no-arm \
             "$evidence/installed-manifest.json" native-no-arm3s "$evidence/native-no-arm3s" \
             2>&1 | tee .packaging/linux-logs/production-native-no-arm3s.log
+          for case in before-first-frame after-first-idr; do
+            bash scripts/test-linux-portal-request.sh --manager-success \
+              "$evidence/installed-manifest.json" "$case" "$evidence/manager-success-$case" \
+              2>&1 | tee ".packaging/linux-logs/manager-success-$case.log"
+          done
           git diff --exit-code HEAD --
       - name: Verify lockfiles stayed unchanged
         if: always()

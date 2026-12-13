@@ -4410,6 +4410,9 @@ include!("production_inflight_qualification_test.rs");
 #[cfg(feature = "native-frame-fixture")]
 include!("linux_screen_share_original_test.rs");
 
+#[cfg(feature = "native-frame-fixture")]
+include!("linux_screen_share_success_test.rs");
+
 #[cfg(all(test, feature = "native-frame-fixture"))]
 include!("production_noarm_qualification_test.rs");
 

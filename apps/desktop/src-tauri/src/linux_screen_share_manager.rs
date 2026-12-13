@@ -186,6 +186,61 @@ impl LinuxScreenShareManager {
     pub(crate) fn qualification_snapshot(&self) -> Status {
         self.snapshot()
     }
+    #[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+    pub(crate) fn qualification_observe(
+        &self,
+        instance: &str,
+        operation: &str,
+    ) -> Option<QualificationObservation> {
+        let operation = decimal(operation).filter(|id| *id != 0)?;
+        let state = self.state.lock().ok()?;
+        if self.instance != instance {
+            return None;
+        }
+        let key = state
+            .key
+            .as_ref()
+            .filter(|key| key.sequence() == operation)?;
+        let original = state.policy.qualification_observe(key)?;
+        Some(QualificationObservation {
+            instance: self.instance.clone(),
+            operation,
+            key: key.clone(),
+            original,
+        })
+    }
+    #[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+    pub(crate) fn qualification_screen_observe(
+        &self,
+        observation: &QualificationObservation,
+    ) -> Option<QualificationScreenObservation> {
+        let state = self.state.lock().ok()?;
+        if self.instance != observation.instance {
+            return None;
+        }
+        if !state
+            .key
+            .as_ref()
+            .is_some_and(|key| key.matches(&observation.key))
+        {
+            return None;
+        }
+        let screen = self.screen.lock().ok()?;
+        let session = screen.session.as_ref();
+        Some(QualificationScreenObservation {
+            reservation_held: screen.linux_operation == Some(observation.operation),
+            session_present: session.is_some(),
+            encoder_installed: session.is_some_and(|session| session.worker.is_some()),
+            forwarder_installed: session.is_some_and(|session| {
+                session
+                    .forwarder
+                    .as_ref()
+                    .and_then(|forwarder| forwarder.worker.as_ref())
+                    .is_some()
+            }),
+            capture_cleanup_confirmed: screen.last_telemetry.capture_cleanup_confirmed,
+        })
+    }
     fn context(&self) -> Option<NativeScreenShareBinding> {
         let old = self.state.lock().ok()?.binding.clone();
         if let Some(old) = old {
@@ -501,6 +556,77 @@ impl LinuxScreenShareManager {
         next
     }
 }
+
+/// Read-only observation of the exact held manager slot. It carries no stop,
+/// join, media turn, or resource-take capability.
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+pub(crate) struct QualificationObservation {
+    instance: String,
+    operation: u64,
+    key: Key,
+    original: policy::OriginalObservation,
+}
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+pub(crate) struct QualificationScreenObservation {
+    pub(crate) reservation_held: bool,
+    pub(crate) session_present: bool,
+    pub(crate) encoder_installed: bool,
+    pub(crate) forwarder_installed: bool,
+    pub(crate) capture_cleanup_confirmed: bool,
+}
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+impl QualificationObservation {
+    pub(crate) fn labels(&self) -> (&str, u64) {
+        debug_assert!(self.key.sequence() == self.operation);
+        (&self.instance, self.operation)
+    }
+    pub(crate) fn cleanup(
+        &self,
+    ) -> crate::linux_retained_task::RetainedTask<crate::linux_portal_session::child::ChildCleanup>
+    {
+        self.original.cleanup.clone()
+    }
+    pub(crate) fn custody(&self) -> crate::linux_portal_session::CustodyObservation {
+        self.original.custody.clone()
+    }
+    pub(crate) fn child(&self) -> Option<crate::linux_child_lifetime::Observation> {
+        self.original.child.clone()
+    }
+    pub(crate) fn media(&self) -> QualificationMediaObservation {
+        let projection = self.original.media.qualification_projection();
+        QualificationMediaObservation {
+            progress: projection.progress,
+            stage: projection.stage,
+            publication_confirmed: projection.publication_confirmed,
+            publication_failed: projection.publication_failed,
+            panicked: projection.panicked,
+            encoder_join: projection.encoder_join,
+            forwarder_join: projection.forwarder_join,
+            encoded_frames: projection.encoded_frames,
+            keyframes_sent: projection.keyframes_sent,
+            telemetry_active: projection.telemetry_active,
+            preview_valid: projection.preview_valid,
+            capture_cleanup_confirmed: projection.capture_cleanup_confirmed,
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "native-frame-fixture"))]
+pub(crate) struct QualificationMediaObservation {
+    pub(crate) progress: u8,
+    pub(crate) stage: &'static str,
+    pub(crate) publication_confirmed: bool,
+    pub(crate) publication_failed: bool,
+    pub(crate) panicked: bool,
+    pub(crate) encoder_join: Option<&'static str>,
+    pub(crate) forwarder_join: Option<&'static str>,
+    pub(crate) encoded_frames: Option<u64>,
+    pub(crate) keyframes_sent: Option<u64>,
+    pub(crate) telemetry_active: Option<bool>,
+    pub(crate) preview_valid: Option<bool>,
+    pub(crate) capture_cleanup_confirmed: Option<bool>,
+}
+
 impl Drop for LinuxScreenShareManager {
     fn drop(&mut self) {
         self.request_stop_current();
