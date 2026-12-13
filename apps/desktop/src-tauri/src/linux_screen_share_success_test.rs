@@ -158,7 +158,10 @@ fn private_x11_original_manager_success_stop() {
                 let ready_deadline = (Instant::now() + Duration::from_secs(7)).min(deadline);
                 let mut missing_pong_logged = false;
                 loop {
-                    assert!(Instant::now() < ready_deadline, "original helper Ready/Link deadline");
+                    assert!(
+                        Instant::now() < ready_deadline,
+                        "original helper Ready/Pong/Link deadline"
+                    );
                     let probe = evidence.snapshot();
                     assert!(probe.helper > 1);
                     assert_eq!(probe.ready, 1);
@@ -184,6 +187,15 @@ fn private_x11_original_manager_success_stop() {
                             media_state.preview_valid,
                             media_state.capture_cleanup_confirmed,
                         );
+                    }
+                    if probe.pong == 0 {
+                        assert_eq!(
+                            child_observation.snapshot(),
+                            crate::linux_child_lifetime::State::Running
+                        );
+                        assert_eq!(custody.snapshot(), CustodyState::Pending);
+                        tokio::time::sleep(Duration::from_millis(3)).await;
+                        continue;
                     }
                     assert!(probe.pong >= 1);
                     assert_eq!(child_observation.snapshot(), crate::linux_child_lifetime::State::Running);
