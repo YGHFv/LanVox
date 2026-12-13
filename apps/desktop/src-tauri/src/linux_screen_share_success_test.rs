@@ -156,11 +156,35 @@ fn private_x11_original_manager_success_stop() {
                 let custody = observation.custody();
                 let mut cleanup = observation.cleanup();
                 let ready_deadline = (Instant::now() + Duration::from_secs(7)).min(deadline);
+                let mut missing_pong_logged = false;
                 loop {
                     assert!(Instant::now() < ready_deadline, "original helper Ready/Link deadline");
                     let probe = evidence.snapshot();
                     assert!(probe.helper > 1);
                     assert_eq!(probe.ready, 1);
+                    if probe.pong == 0 && !missing_pong_logged {
+                        missing_pong_logged = true;
+                        let manager_state = manager.qualification_snapshot();
+                        let child_state = child_observation.snapshot();
+                        let custody_state = custody.snapshot();
+                        let cleanup_state = cleanup.snapshot();
+                        let media_state = observation.media();
+                        eprintln!(
+                            "manager-success-no-pong-observation:probe={probe:?};manager={manager_state:?};child={child_state:?};custody={custody_state:?};cleanup={cleanup_state:?};media_progress={};media_stage={};publication_confirmed={};publication_failed={};media_panicked={};encoder_join={:?};forwarder_join={:?};encoded_frames={:?};keyframes_sent={:?};telemetry_active={:?};preview_valid={:?};capture_cleanup_confirmed={:?}",
+                            media_state.progress,
+                            media_state.stage,
+                            media_state.publication_confirmed,
+                            media_state.publication_failed,
+                            media_state.panicked,
+                            media_state.encoder_join,
+                            media_state.forwarder_join,
+                            media_state.encoded_frames,
+                            media_state.keyframes_sent,
+                            media_state.telemetry_active,
+                            media_state.preview_valid,
+                            media_state.capture_cleanup_confirmed,
+                        );
+                    }
                     assert!(probe.pong >= 1);
                     assert_eq!(child_observation.snapshot(), crate::linux_child_lifetime::State::Running);
                     assert_eq!(custody.snapshot(), CustodyState::Pending);

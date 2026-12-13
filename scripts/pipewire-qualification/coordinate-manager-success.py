@@ -71,8 +71,9 @@ def receive(channel, deadline, magic, kind):
     require(not ancillary and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and len(payload) == 64,
             'fixture record/ancillary invalid')
     actual_magic, version, actual_kind, op, epoch, reserved, body = RECORD.unpack(payload)
-    require((actual_magic, version, actual_kind, op, epoch, reserved) == (magic, 1, kind, 7, 11, bytes(8)),
+    require((actual_magic, version, op, epoch, reserved) == (magic, 1, 7, 11, bytes(8)),
             'fixture exact phase identity required')
+    require(actual_kind == kind, f'fixture phase kind mismatch expected={kind} actual={actual_kind}')
     require(time.monotonic() < deadline, 'late fixture record')
     return body
 
@@ -206,10 +207,23 @@ def coordinate(root, command, env, log, spawn_test, source_binary, source_sha, o
             send(bridge, record(b'LVPQ', 6, stopped))
             receipt.update(stage='complete', passed=True)
         return test
+    except Exception as error:
+        # Preserve the first protocol/test failure in the owned receipt. The
+        # exact record kind is included by receive() when a terminal record
+        # arrives where the arm request was expected.
+        receipt['failure_type'] = type(error).__name__
+        receipt['failure'] = str(error)[:512]
+        raise
     finally:
-        if source is not None and source.poll() is None:
-            receipt['source_rescue_kill'] = True
-            source.kill(); source.wait(timeout=2)  # exact owned Popen only
+        if source is not None:
+            if source.poll() is None:
+                receipt['source_rescue_kill'] = True
+                source.kill()  # exact owned Popen only
+            try:
+                receipt['source_failure_wait_exit'] = source.wait(timeout=2)
+                receipt['source_failure_wait'] = True
+            except subprocess.TimeoutExpired:
+                receipt['source_failure_wait'] = False
         for channel in (bridge, passed_bridge, control, passed_control):
             channel.close()
         (output / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
