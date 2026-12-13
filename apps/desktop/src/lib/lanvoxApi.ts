@@ -445,6 +445,7 @@ export interface SelectedMediaPath {
 
 export interface RoomSnapshot {
   connected: boolean;
+  room_id?: string | null;
   room_name: string | null;
   ticket_uri: string | null;
   mode: NetworkMode;
@@ -474,6 +475,8 @@ export interface CreateRoomOptions {
 export interface JoinRoomOptions {
   ticketUri: string;
   displayName: string;
+  configuredBootstrapPeers?: string[];
+  hostInvite?: boolean;
   extraBootstrapPeers?: string[];
 }
 

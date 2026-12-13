@@ -1238,6 +1238,41 @@ async fn ipv6_assist_status_tracks_preferences_capabilities_and_refreshed_listen
 }
 
 #[tokio::test]
+async fn join_with_configured_nodes_keeps_room_identity_and_filters_member_hints() {
+    let adapter = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
+    let engine = LanVoxEngine::new(adapter, EngineConfig::default());
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "persistent");
+    let joined = engine
+        .join_room_with_bootstrap_sources(
+            &ticket.to_uri().unwrap(),
+            "Alice",
+            vec![
+                "tcp://node.example:11010".into(),
+                "udp://192.0.2.1:11010".into(),
+            ],
+            vec![
+                "tcp://untrusted.example:1234".into(),
+                "udp://[240e::2]:4567".into(),
+            ],
+            false,
+        )
+        .await
+        .unwrap();
+    let enriched = joined.ticket.unwrap();
+    assert_eq!(enriched.room_id, ticket.room_id);
+    assert_eq!(enriched.master_secret, ticket.master_secret);
+    assert_eq!(
+        enriched.bootstrap_peers,
+        [
+            "tcp://node.example:11010",
+            "udp://192.0.2.1:11010",
+            "udp://[240e::2]:4567"
+        ]
+    );
+    assert_eq!(engine.ipv6_assist_status().await.active_helper_count, 1);
+}
+
+#[tokio::test]
 async fn join_with_extra_bootstrap_connects_the_enriched_ticket_and_counts_only_admitted_helpers() {
     let adapter = Arc::new(TestAdapter::new(NetworkMode::EasyTier, 16));
     let engine = LanVoxEngine::new(adapter.clone(), EngineConfig::default());
@@ -1418,6 +1453,48 @@ fn member_states_still_use_lww_versions() {
     newer.is_muted = true;
     assert!(room.merge_member_state(newer));
     assert!(room.members["p"].is_muted);
+}
+
+#[tokio::test]
+async fn join_with_shared_server_ticket_discovers_both_real_easytier_peers() {
+    let ticket = RoomTicket::generate(NetworkMode::EasyTier, "Hosted room");
+    let uri = ticket.to_uri().unwrap();
+    let host = LanVoxEngine::default();
+    let guest = LanVoxEngine::default();
+    let created = host
+        .join_room_with_bootstrap_sources(&uri, "Alice", vec![], vec![], true)
+        .await
+        .unwrap();
+    let endpoint = created.local_endpoint.unwrap();
+    let listener = endpoint
+        .listen_urls
+        .iter()
+        .find(|url| url.starts_with("tcp://[::1]:"))
+        .unwrap();
+    let joined = guest
+        .join_room_with_bootstrap_sources(&uri, "Bob", vec![listener.clone()], vec![], false)
+        .await
+        .unwrap();
+    assert_ne!(joined.ticket_uri.as_deref(), Some(uri.as_str()));
+    let guest_id = joined.local_endpoint.unwrap().peer_id;
+    let discovered = timeout(Duration::from_secs(40), async {
+        loop {
+            if host.snapshot().room_state.members.contains_key(&guest_id)
+                && guest
+                    .snapshot()
+                    .room_state
+                    .members
+                    .contains_key(&endpoint.peer_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    guest.leave_room().await.unwrap();
+    host.leave_room().await.unwrap();
+    discovered.expect("both peers must discover each other from the same server ticket");
 }
 
 #[tokio::test]

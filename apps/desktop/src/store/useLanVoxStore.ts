@@ -214,7 +214,7 @@ interface LanVoxStore {
   updateDockerAssistConfig: (
     patch: Partial<Pick<DockerAssistState, "serverUrl" | "autoInjectRelay" | "sfuFallbackEnabled">>,
   ) => void;
-  joinDockerRoom: (roomId: string) => Promise<void>;
+  joinDockerRoom: (roomId: string, manual?: string[]) => Promise<void>;
   createPersistentDockerRoom: (
     roomName: string,
     mode: NetworkMode,
@@ -953,11 +953,67 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       // Permission UI may remain pending. Leaving must not wait for it; the
       // native supervisor owns and revokes this operation independently.
       if (snapshot.connected && busy !== "leave") void get().startVoice();
+      return snapshot;
     } catch (error) {
-      if (!expected || isDockerCurrent(expected)) set({ error: describeError(error) });
+      if (!expected || !handleDockerAuthFailure(error, expected)) set({ error: describeError(error) });
     } finally {
       set({ busy: null });
     }
+  };
+
+  const matchesRoom = (snapshot: RoomSnapshot, room: DockerLobbyRoom) => snapshot.connected && (
+    snapshot.room_id ? snapshot.room_id === room.roomId && snapshot.mode === room.mode
+      : snapshot.ticket_uri === room.ticketUri
+  );
+
+  const joinHostedRoom = async (room: DockerLobbyRoom, displayName: string, expected: Stamp, manual: string[] = []) => {
+    const { dockerServer } = get();
+    const configured = room.mode === "easytier" ? Array.from(new Set([
+      ...manual, ...(dockerServer.autoInjectRelay ? dockerServer.assistEasyTierNodes : []),
+    ])).slice(0, 24) : [];
+    let helpers: string[] = [];
+    if (room.mode === "easytier" && isLiveDocker(dockerServer)) {
+      try {
+        const pool = await lanvoxApi.fetchDockerRoomIpv6Helpers(dockerServer.serverUrl, dockerServer.token, room.roomId);
+        if (pool.roomId === room.roomId) {
+          helpers = Array.from(new Set(pool.helpers.filter(helper => helper.username !== dockerServer.account?.username)
+            .flatMap(helper => helper.ipv6Urls))).slice(0, 8);
+        }
+      } catch (error) {
+        if (handleDockerAuthFailure(error, expected)) throw error;
+      }
+    }
+    if (!isDockerCurrent(expected)) throw new Error("账户会话已改变，请重试。");
+    const snapshot = await lanvoxApi.joinRoom({
+      ticketUri: room.ticketUri, displayName,
+      hostInvite: room.mode === "easytier" && room.members.some(member =>
+        member.role === "owner" && member.username === dockerServer.account?.username),
+      configuredBootstrapPeers: configured.length ? configured : undefined,
+      extraBootstrapPeers: helpers.length ? helpers : undefined,
+    });
+    if (!matchesRoom(snapshot, room)) throw new Error("加入的房间与服务器记录不符，请刷新房间列表。");
+    return snapshot;
+  };
+
+  const syncJoinedRoom = async (expected: Stamp, joined: RoomSnapshot, roomId?: string) => {
+    const current = () => {
+      const { snapshot } = get();
+      return isDockerCurrent(expected) && snapshot.connected && snapshot.local_peer_id === joined.local_peer_id
+        && (joined.room_id ? snapshot.room_id === joined.room_id : snapshot.ticket_uri === joined.ticket_uri);
+    };
+    if (!current()) return;
+    const previous = get().dockerServer.activeRoomId;
+    if (previous && previous !== roomId) {
+      await syncRoomIpv6Assist(previous, false);
+      if (!current()) return;
+      await markMemberPresence(previous, false);
+      if (!current()) return;
+    }
+    if (!roomId) return;
+    await markMemberPresence(roomId, true);
+    if (!current() || get().dockerServer.activeRoomId !== roomId) return;
+    if (joined.mode === "easytier") void syncRoomIpv6Assist(roomId, get().preferences.ipv6AssistEnabled);
+    void syncRoomVoiceAnnouncements(roomId, true);
   };
 
   return {
@@ -1264,55 +1320,15 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
       persistDocker();
     },
 
-    joinDockerRoom: async (roomId) => {
+    joinDockerRoom: async (roomId, manual) => {
       const expected = stamp();
       const { dockerServer, displayName, snapshot } = get();
       const room = dockerServer.lobbyRooms.find((r) => r.roomId === roomId);
       if (!room) return;
-      if (snapshot.connected && dockerServer.activeRoomId === roomId) return;
-      const prevRoomId = dockerServer.activeRoomId;
+      if (snapshot.connected && dockerServer.activeRoomId === roomId && (room.mode !== "easytier" || snapshot.peers.length)) return;
       const nickname = displayName.trim() || dockerServer.account?.displayName || "Player One";
-      let extraBootstrapPeers: string[] = [];
-      if (room.mode === "easytier" && dockerServer.autoInjectRelay && dockerServer.assistEasyTierNodes.length > 0) {
-        extraBootstrapPeers.push(...dockerServer.assistEasyTierNodes);
-      }
-      if (isLiveDocker(dockerServer)) {
-        try {
-          const pool = await lanvoxApi.fetchDockerRoomIpv6Helpers(
-            dockerServer.serverUrl,
-            dockerServer.token,
-            roomId,
-          );
-          if (!isDockerCurrent(expected)) return;
-          set({ roomIpv6Helpers: pool.helpers });
-          extraBootstrapPeers.push(...pool.helpers.flatMap((h) => h.ipv6Urls).slice(0, 8));
-        } catch {
-          /* proceed with base ticket bootstrap peers */
-        }
-      }
-      extraBootstrapPeers = Array.from(new Set(extraBootstrapPeers)).slice(0, 24);
-      if (!isDockerCurrent(expected)) return;
-      await roomAction("join", () =>
-        lanvoxApi.joinRoom({
-          ticketUri: room.ticketUri,
-          displayName: nickname,
-          extraBootstrapPeers: extraBootstrapPeers.length > 0 ? extraBootstrapPeers : undefined,
-        }),
-        expected,
-      );
-      if (!isDockerCurrent(expected)) return;
-      if (get().snapshot.connected && get().snapshot.ticket_uri === room.ticketUri) {
-        if (prevRoomId && prevRoomId !== roomId) {
-          await syncRoomIpv6Assist(prevRoomId, false);
-          if (!isDockerCurrent(expected)) return;
-          await markMemberPresence(prevRoomId, false);
-          if (!isDockerCurrent(expected)) return;
-        }
-        await markMemberPresence(roomId, true);
-        if (!isDockerCurrent(expected)) return;
-        void syncRoomIpv6Assist(roomId, get().preferences.ipv6AssistEnabled);
-        void syncRoomVoiceAnnouncements(roomId, true);
-      }
+      const joined = await roomAction("join", () => joinHostedRoom(room, nickname, expected, manual), expected);
+      if (joined) await syncJoinedRoom(expected, joined, roomId);
     },
 
     createPersistentDockerRoom: async (roomName, mode) => {
@@ -1646,70 +1662,32 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
     createRoom: async (options) => {
       const expected = stamp();
       const hosted = get().dockerServer;
-      if (options.mode === "docker") {
-        if (!isLiveDocker(hosted) || !hosted.relayV2Endpoint) {
-          set({ error: "创建中继房间需要先登录已启用加密中继的自建服务器；已有房间可使用邀请码加入" });
-          return;
-        }
-        let created: DockerLobbyRoom | null = null;
-        await roomAction("create", async () => {
-          // The relay admits only provisioned rooms. Use the server's exact
-          // ticket before opening any media or replacing the current room.
+      if (options.mode === "docker" && (!isLiveDocker(hosted) || !hosted.relayV2Endpoint)) {
+        set({ error: "创建中继房间需要先登录已启用加密中继的自建服务器；已有房间可使用邀请码加入" });
+        return;
+      }
+      if (isLiveDocker(hosted)) {
+        let createdId: string | undefined;
+        const joined = await roomAction("create", async () => {
           const room = await lanvoxApi.createDockerRoom(hosted.serverUrl, hosted.token, {
-            roomName: options.roomName, mode: "docker", maxMembers: 24,
+            roomName: options.roomName, mode: options.mode, maxMembers: options.mode === "docker" ? 24 : 12,
           });
           if (!isDockerCurrent(expected)) throw new Error("账户会话已改变，请重试。");
-          created = room;
+          createdId = room.roomId;
           upsertRoomInState(room);
-          return lanvoxApi.joinRoom({ ticketUri: room.ticketUri, displayName: options.displayName });
+          return joinHostedRoom(room, options.displayName, expected, options.bootstrapPeers);
         }, expected);
-        if (!isDockerCurrent(expected)) return;
-        const joined = created as DockerLobbyRoom | null;
-        if (joined && get().snapshot.connected && get().snapshot.ticket_uri === joined.ticketUri) {
-          if (hosted.activeRoomId && hosted.activeRoomId !== joined.roomId) {
-            await markMemberPresence(hosted.activeRoomId, false);
-            if (!isDockerCurrent(expected)) return;
-          }
-          await markMemberPresence(joined.roomId, true);
-          if (!isDockerCurrent(expected)) return;
-          void syncRoomVoiceAnnouncements(joined.roomId, true);
-        }
+        if (joined && createdId) await syncJoinedRoom(expected, joined, createdId);
         return;
       }
       const prevRoomId = get().dockerServer.activeRoomId;
-      await roomAction("create", () => lanvoxApi.createRoom(options));
-      if (!isDockerCurrent(expected)) return;
-      const { snapshot, dockerServer, displayName } = get();
+      const snapshot = await roomAction("create", () => lanvoxApi.createRoom(options));
+      if (!snapshot || !isDockerCurrent(expected)) return;
+      const { dockerServer, displayName } = get();
       if (snapshot.connected && snapshot.ticket_uri && dockerServer.connected && dockerServer.account) {
         if (prevRoomId) await markMemberPresence(prevRoomId, false);
         if (!isDockerCurrent(expected)) return;
         const existing = dockerServer.lobbyRooms.find((r) => r.roomName === options.roomName);
-
-        if (isLiveDocker(dockerServer)) {
-          if (existing) {
-            await markMemberPresence(existing.roomId, true);
-            if (!isDockerCurrent(expected)) return;
-            void syncRoomIpv6Assist(existing.roomId, get().preferences.ipv6AssistEnabled);
-            void syncRoomVoiceAnnouncements(existing.roomId, true);
-          } else {
-            try {
-              const created = await lanvoxApi.createDockerRoom(dockerServer.serverUrl, dockerServer.token, {
-                roomName: options.roomName,
-                mode: options.mode,
-                maxMembers: 12,
-              });
-              if (!isDockerCurrent(expected)) return;
-              upsertRoomInState(created, created.roomId);
-              await markMemberPresence(created.roomId, true);
-              if (!isDockerCurrent(expected)) return;
-              void syncRoomIpv6Assist(created.roomId, get().preferences.ipv6AssistEnabled);
-              void syncRoomVoiceAnnouncements(created.roomId, true);
-            } catch (error) {
-              handleDockerAuthFailure(error, expected);
-            }
-          }
-          return;
-        }
 
         const uname = dockerServer.account.username;
         if (existing) {
@@ -1762,26 +1740,17 @@ export const useLanVoxStore = create<LanVoxStore>((set, get) => {
 
     joinRoom: async (options) => {
       const expected = stamp();
-      const prevRoomId = get().dockerServer.activeRoomId;
-      await roomAction("join", () => lanvoxApi.joinRoom(options));
-      if (!isDockerCurrent(expected)) return;
-      const { snapshot, dockerServer } = get();
+      const known = get().dockerServer.lobbyRooms.find(room => room.ticketUri === options.ticketUri);
+      const snapshot = await roomAction("join", () => known
+        ? joinHostedRoom(known, options.displayName, expected)
+        : lanvoxApi.joinRoom(options), expected);
+      if (!snapshot || !isDockerCurrent(expected)) return;
+      const { dockerServer } = get();
       if (snapshot.connected && dockerServer.connected && dockerServer.account) {
-        const matched = dockerServer.lobbyRooms.find(
-          (r) => r.ticketUri === options.ticketUri || (snapshot.room_name && r.roomName === snapshot.room_name),
-        );
-        if (prevRoomId && prevRoomId !== matched?.roomId) {
-          await syncRoomIpv6Assist(prevRoomId, false);
-          if (!isDockerCurrent(expected)) return;
-          await markMemberPresence(prevRoomId, false);
-          if (!isDockerCurrent(expected)) return;
-        }
-        if (matched) {
-          await markMemberPresence(matched.roomId, true);
-          if (!isDockerCurrent(expected)) return;
-          void syncRoomIpv6Assist(matched.roomId, get().preferences.ipv6AssistEnabled);
-          void syncRoomVoiceAnnouncements(matched.roomId, true);
-        } else if (!isLiveDocker(dockerServer) && snapshot.room_name && snapshot.ticket_uri) {
+        const matched = dockerServer.lobbyRooms.find(room => matchesRoom(snapshot, room));
+        await syncJoinedRoom(expected, snapshot, matched?.roomId);
+        if (!isDockerCurrent(expected)) return;
+        if (!matched && !isLiveDocker(dockerServer) && snapshot.room_name && snapshot.ticket_uri) {
           const newId = `room-${Date.now()}`;
           const remembered: DockerLobbyRoom = {
             roomId: newId,

@@ -975,16 +975,38 @@ impl LanVoxEngine {
         display_name: &str,
         extra_bootstrap_peers: Vec<String>,
     ) -> Result<RoomSnapshot, CoreError> {
+        self.join_room_with_bootstrap_sources(
+            ticket_uri,
+            display_name,
+            Vec::new(),
+            extra_bootstrap_peers,
+            false,
+        )
+        .await
+    }
+
+    pub async fn join_room_with_bootstrap_sources(
+        &self,
+        ticket_uri: &str,
+        display_name: &str,
+        configured_peers: Vec<String>,
+        ipv6_helpers: Vec<String>,
+        host_invite: bool,
+    ) -> Result<RoomSnapshot, CoreError> {
         // Decode before changing sessions: a malformed invite must not evict the
         // user from a healthy room or leak its URI into the diagnostics log.
         let mut ticket = RoomTicket::from_uri(ticket_uri)?;
+        if ticket.mode != NetworkMode::EasyTier {
+            return self
+                .connect_ticket(ticket, display_name.into(), false, 0)
+                .await;
+        }
+        ticket.bootstrap_peers.extend(configured_peers);
         let base = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(&ticket.bootstrap_peers, &[]);
-        ticket.bootstrap_peers = lanvox_net::merge_bootstrap_peers_with_ipv6_assist(
-            &ticket.bootstrap_peers,
-            &extra_bootstrap_peers,
-        );
+        ticket.bootstrap_peers =
+            lanvox_net::merge_bootstrap_peers_with_ipv6_assist(&base, &ipv6_helpers);
         let helper_count = ticket.bootstrap_peers.len().saturating_sub(base.len());
-        self.connect_ticket(ticket, display_name.into(), false, helper_count)
+        self.connect_ticket(ticket, display_name.into(), host_invite, helper_count)
             .await
     }
 
@@ -1146,7 +1168,11 @@ impl LanVoxEngine {
                 .insert(endpoint.peer_id.clone(), member);
             state.replace_peers(peers);
             state.replan(self.config.video.max_bitrate_kbps);
-            state.log("info", format!("Joined room as {}", endpoint.peer_id));
+            let discovered = state.peers.len();
+            state.log(
+                "info",
+                format!("Room started locally; discovered {discovered} peers"),
+            );
             state.publish(&self.snapshots_tx)
         };
         let state = self.state.clone();

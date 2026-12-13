@@ -82,6 +82,7 @@ test.beforeAll(async () => {
 });
 
 test.beforeEach(async () => {
+  Object.assign(api.lanvoxApi, originalApi);
   pending = []; subscriptions = []; registered = []; withdrawals = 0;
   nativePttStatus = { ...closedPttStatus({ enabled: false, scope: "local", key: store.getState().preferences.pttKey }),
     supported: true, registration: "disabled", hold: "idle", reason: null, effective_muted: false, revision: "1" };
@@ -139,6 +140,87 @@ test.afterAll(() => {
   else Reflect.deleteProperty(globalThis, "window");
   if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
   else Reflect.deleteProperty(globalThis, "localStorage");
+});
+
+test("assisted joins and retries retain presence and publish voice for the server room", async () => {
+  await login();
+  const target = { ...room("A"), mode: "easytier" as const };
+  const node = "tcp://bootstrap.example:11010";
+  const manual = "udp://alternate.example:11010";
+  store.setState(state => ({ dockerServer: { ...state.dockerServer, lobbyRooms: [target], assistEasyTierNodes: [node] } }));
+  let hints: string[] = [];
+  const published: string[] = [];
+  const presence: string[] = [];
+  api.lanvoxApi.fetchDockerRoomIpv6Helpers = async () => ({ roomId: "A", helpers: [
+    { ...helper("alice"), ipv6Urls: ["tcp://[240e::1]:1234"] }, { ...helper("bob"), ipv6Urls: hints },
+  ] });
+  api.lanvoxApi.joinRoom = async options => {
+    expect(options.ticketUri).toBe(target.ticketUri);
+    expect(options.configuredBootstrapPeers).toEqual(hints.length ? [manual, node] : [node]);
+    expect(options.hostInvite).toBe(false);
+    expect(options.extraBootstrapPeers ?? []).toEqual(hints);
+    return { ...api.emptySnapshot(), connected: true, room_id: "A", mode: "easytier", local_peer_id: "self",
+      ticket_uri: `enriched:${hints.length}` };
+  };
+  api.lanvoxApi.setDockerRoomPresence = async (_url, _token, roomId, online) => {
+    if (online) presence.push(roomId);
+    return target;
+  };
+  api.lanvoxApi.getLocalVoiceAnnouncement = async () => ({ fixture: true });
+  api.lanvoxApi.publishDockerRoomAnnouncement = async (_url, _token, roomId) => {
+    published.push(roomId);
+    return { roomId, announcements: [] };
+  };
+  await store.getState().joinDockerRoom("A");
+  await flush();
+  hints = ["udp://[240e::2]:4567"];
+  await store.getState().joinDockerRoom("A", [manual]);
+  await flush();
+  expect(store.getState().error).toBeNull();
+  expect(store.getState().dockerServer.activeRoomId).toBe("A");
+  expect(presence).toEqual(["A", "A"]);
+  expect(published).toEqual(["A", "A"]);
+});
+
+test("hosted EasyTier creation joins the server ticket instead of generating another network", async () => {
+  await login();
+  const created: DockerLobbyRoom = { ...room("new"), mode: "easytier", roomName: "A", members: [
+    { username: "alice", displayName: "Alice", online: false, role: "owner", invitedBy: null, joinedAt: 1 },
+  ] };
+  api.lanvoxApi.createDockerRoom = async () => created;
+  api.lanvoxApi.createRoom = async () => { throw new Error("unexpected local network"); };
+  api.lanvoxApi.joinRoom = async options => {
+    expect(options.ticketUri).toBe(created.ticketUri);
+    expect(options.hostInvite).toBe(true);
+    expect(options.configuredBootstrapPeers).toContain("tcp://node.example:11010");
+    return { ...api.emptySnapshot(), connected: true, mode: "easytier", room_id: "new", local_peer_id: "self", ticket_uri: "enriched" };
+  };
+  await store.getState().createRoom({ mode: "easytier", displayName: "Alice", roomName: "A",
+    bootstrapPeers: ["tcp://node.example:11010"], sfuAddr: null });
+  expect(store.getState().error).toBeNull();
+  expect(store.getState().dockerServer.activeRoomId).toBe("new");
+});
+
+test("a refreshed host invite matches the server room by ID without matching its original ticket", async () => {
+  await login();
+  api.lanvoxApi.joinRoom = async () => ({ ...api.emptySnapshot(), connected: true, mode: "docker", room_id: "A",
+    local_peer_id: "self", room_name: "different name", ticket_uri: "refreshed" });
+  await store.getState().joinRoom({ ticketUri: "refreshed", displayName: "Alice" });
+  expect(store.getState().dockerServer.activeRoomId).toBe("A");
+});
+
+test("same-name foreign invites and failed joins do not mark a saved room online", async () => {
+  await login();
+  const presence: string[] = [];
+  api.lanvoxApi.setDockerRoomPresence = async (_url, _token, roomId) => { presence.push(roomId); return room(roomId); };
+  api.lanvoxApi.joinRoom = async () => ({ ...api.emptySnapshot(), connected: true, room_id: "foreign",
+    local_peer_id: "self", room_name: "A", ticket_uri: "foreign" });
+  await store.getState().joinRoom({ ticketUri: "foreign", displayName: "Alice" });
+  expect(store.getState().dockerServer.activeRoomId).toBeNull();
+  api.lanvoxApi.joinRoom = async () => { throw new Error("join failed"); };
+  await store.getState().joinDockerRoom("A");
+  expect(store.getState().error).toContain("join failed");
+  expect(presence).toEqual([]);
 });
 
 test("connected/global invalidations are GET-only, single flight with one trailing pass per class", async () => {

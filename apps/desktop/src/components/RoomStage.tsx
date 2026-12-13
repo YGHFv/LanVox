@@ -704,12 +704,16 @@ export function RoomStage() {
     pressPtt,
     volumes,
     setVolume,
+    joinDockerRoom,
     remoteVideoPeers,
   } = useLanVoxStore();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
   const [inviteError, setInviteError] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [retryWithLocalNodes, setRetryWithLocalNodes] = useState(false);
+  const localNodes = preferences.bootstrap.split(/[\n,，]+/).map(node => node.trim()).filter(Boolean);
+  useEffect(() => setRetryWithLocalNodes(false), [snapshot.local_peer_id, preferences.bootstrap]);
   const [volPeerId, setVolPeerId] = useState<string | null>(null);
   const nativeAndroidVoice = platformInfo?.os === "android" && isTauri;
   const mediaRunning = nativeAndroidVoice ? voiceLifecycle?.phase === "media_running" : audioTelemetry.running;
@@ -767,7 +771,17 @@ export function RoomStage() {
         {snapshot.peers.length === 0 && (
           <div className="alert-bar" role="status">
             <Radio size={15} />
-            <span>房间已在本机启动，尚未连接到队友。若双方都只看到自己，请让电脑重新复制最新邀请码，并确认引导节点或房主地址可达。</span>
+            {activeDockerRoom?.mode === "easytier" && snapshot.mode === "easytier" ? <>
+              <div className="alert-text">尚未发现队友。请一端重新组网。若仍无连接，双方可勾选相同的引导节点再重试。
+                {localNodes.length > 0 && <div><label>
+                  <input type="checkbox" checked={retryWithLocalNodes} disabled={Boolean(busy)}
+                    onChange={event => setRetryWithLocalNodes(event.target.checked)} />
+                  本次也连接：{localNodes.join("、")}
+                </label></div>}
+              </div>
+              <button type="button" className="btn btn-subtle btn-sm" disabled={Boolean(busy)}
+                onClick={() => void joinDockerRoom(activeDockerRoom.roomId, retryWithLocalNodes ? localNodes : [])}>重新组网</button>
+            </> : <span>房间已在本机启动，尚未连接到队友。请确认双方使用同一张最新房票，并检查网络是否可达。</span>}
           </div>
         )}
         {showVoiceStatus && !isBrowserDemo && (

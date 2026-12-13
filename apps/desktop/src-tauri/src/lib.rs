@@ -126,6 +126,7 @@ pub struct TopologyRecommendationDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomSnapshotDto {
     pub connected: bool,
+    pub room_id: Option<String>,
     pub room_name: Option<String>,
     pub ticket_uri: Option<String>,
     pub mode: NetworkMode,
@@ -177,6 +178,7 @@ impl From<RoomSnapshot> for RoomSnapshotDto {
 
         Self {
             connected: s.local_endpoint.is_some(),
+            room_id: s.ticket.as_ref().map(|ticket| ticket.room_id_hex()),
             room_name: s.ticket.as_ref().map(|t| t.room_name.clone()),
             ticket_uri: s.ticket_uri,
             mode,
@@ -1999,6 +2001,8 @@ async fn join_room(
     ticket_uri: String,
     display_name: String,
     extra_bootstrap_peers: Option<Vec<String>>,
+    configured_bootstrap_peers: Option<Vec<String>>,
+    host_invite: Option<bool>,
 ) -> Result<RoomSnapshotDto, String> {
     state.overlay.revoke("room_changed");
     state.game_audio.revoke();
@@ -2011,10 +2015,12 @@ async fn join_room(
         .map(|voice| voice.transition());
     state
         .engine
-        .join_room_with_extra_bootstrap(
+        .join_room_with_bootstrap_sources(
             &ticket_uri,
             &display_name,
+            configured_bootstrap_peers.unwrap_or_default(),
             extra_bootstrap_peers.unwrap_or_default(),
+            host_invite.unwrap_or_default(),
         )
         .await
         .map(RoomSnapshotDto::from)
@@ -3944,6 +3950,7 @@ mod tests {
                 "noise_suppression",
                 "peers",
                 "privilege_mode",
+                "room_id",
                 "room_name",
                 "selected_media_path",
                 "ticket_uri",
@@ -3953,6 +3960,7 @@ mod tests {
             ]
         );
         assert_eq!(json["connected"], false);
+        assert!(json["room_id"].is_null());
         assert_eq!(json["mode"], "easytier");
         assert_eq!(json["privilege_mode"], "UserspaceNoTun");
         assert_eq!(json["topology_mode"], "MeshDirect");
